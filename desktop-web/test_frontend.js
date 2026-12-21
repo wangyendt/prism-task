@@ -22,6 +22,7 @@ class Element {
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   setAttribute(name,value) { this.attributes[name]=String(value); }
+  removeAttribute(name) { delete this.attributes[name];delete this[name]; }
   setPointerCapture() {}
   addEventListener(name, handler) {
     const previous=this.listeners[name];
@@ -55,7 +56,7 @@ const context = vm.createContext({
     removeEventListener(name,fn){documentListeners.get(name)?.delete(fn);}},
   navigator:{}, window:{location:{origin:'http://127.0.0.1:1234',href:'http://127.0.0.1:1234/'}}, URL, crypto:require('node:crypto').webcrypto,
   setInterval(){}, clearInterval(){}, setTimeout(){}, clearTimeout(){}, Blob,
-  fetch: async()=>({ok:true,json:async()=>({
+  fetch: async url=>({ok:true,blob:async()=>new Blob([url]),json:async()=>({
     config:{hasCodexToken:true,hasMediaToken:true,hasStudioToken:true,llmReuseMedia:true},
     jobs:[],characters:{groups:[],items:[]},storageBytes:0
   })})
@@ -112,6 +113,41 @@ test('script parser handles fenced JSON, role names and plain-text scenes',()=>{
   assert.equal(plain.structured,false);
   assert.equal(plain.shots.length,2);
   assert.equal(plain.shots[0].characterIds[0],'deer');
+  assert.equal(result.shots[0].prompt,'<Picture 1>跑过森林');
+  assert.equal(plain.shots[0].prompt,'<Picture 1>跑');
+});
+
+test('director binding remaps once in active order, binds literal names and guarantees selected tags',()=>{
+  const cast=[{id:'l',name:'landiy'},{id:'m',name:'manping'},{id:'a',name:'Al'},{id:'c',name:'小鹿'}];
+  const bind=(prompt,ids)=>run(`bindDirectorPrompt(${JSON.stringify(prompt)},${JSON.stringify(cast)},${JSON.stringify(ids)})`);
+  assert.equal(bind('LANDIY and manping wave',['l','m']),'<Picture 1> and <Picture 2> wave');
+  assert.equal(bind('<Picture 2> greets <Picture 1>',['m']),'<Picture 1> greets landiy');
+  assert.equal(bind('<Picture 1> greets <Picture 2>',['m','l']),'<Picture 2> greets <Picture 1>');
+  assert.equal(bind('Al walks with al; walk, Aladdin, _Al',['a']),'<Picture 1> walks with <Picture 1>; walk, Aladdin, _Al');
+  assert.equal(bind('小鹿在森林里',['c']),'<Picture 1>在森林里');
+  assert.equal(bind('<Picture 1> and <Picture 2>',['l','m']),'<Picture 1> and <Picture 2>');
+  assert.equal(bind('A forest',['missing','m','l']),'本镜参考人物：<Picture 1>、<Picture 2>。A forest');
+  assert.equal(bind('landiy sees <Picture 2>',[]),'landiy sees <Picture 2>');
+  const parsed=run(`parseScript('manping walks',${JSON.stringify(cast)},5)`);
+  assert.equal(parsed.shots[0].prompt,'<Picture 2> walks');
+  assert.equal(bind(parsed.shots[0].prompt,['m']),'<Picture 1> walks');
+  assert.match(run(`scriptPrompt('story',${JSON.stringify(cast)},10)`),/"prompt":"中景：<Picture 1> 和 <Picture 2>/);
+});
+
+test('character prompt uses visual description for Codex and keeps names for local or empty appearance',()=>{
+  for(const engine of ['codex','media']){
+    const prompt=run(`characterPrompt('汪汪队','阿奇（Chase）','蓝色制服','turnaround',true,'${engine}')`);
+    assert.match(prompt,/蓝色制服/);assert.match(prompt,/三视图/);assert.match(prompt,/唯一身份依据/);
+    if(engine==='codex')assert.doesNotMatch(prompt,/汪汪队|阿奇|Chase/);
+    else assert.match(prompt,/汪汪队.*阿奇（Chase）/);
+  }
+  assert.match(run("characterPrompt('汪汪队','阿奇','  ','single',false,'codex')"),/汪汪队.*阿奇/);
+});
+
+test('failed Codex job shows the exact error code and upstream explanation',()=>{
+  run(`showJob({localId:'failed-binding',kind:'codex',status:'failed',errorMessage:'生成失败 · 上游说明：图片请求被拦截',result:{errorCode:'DIRECT_EMPTY_IMAGE'}})`);
+  const modal=byId('dialog');assert.match(modal.text(),/DIRECT_EMPTY_IMAGE/);assert.match(modal.text(),/图片请求被拦截/);
+  modal.close();
 });
 
 test('model profile, slot and authorization defaults match Android',()=>{
@@ -316,6 +352,38 @@ function descendants(node,tag){
 }
 const findText=(node,value)=>node.textContent===value?node:node.children.map(c=>findText(c,value)).find(Boolean);
 const findClass=(node,cls)=>node.className?.split(' ').includes(cls)?node:node.children.map(c=>findClass(c,cls)).find(Boolean);
+test('shot editor updates the binding hint live and insertion auto-selects the cast member',async()=>{
+  context.bindingDraft={cast:[{id:'l',name:'landiy'},{id:'m',name:'manping'}],shots:[{prompt:'manping walks',frames:73,characterIds:['m']}]};
+  try{
+    const box=run('shotEditor(bindingDraft)'),notice=findClass(box,'binding-hint'),input=box.querySelector('textarea');
+    assert.equal(notice.hidden,false);assert.match(notice.textContent,/manping → <Picture 2>/);
+    input.value='<Picture 2> walks';input.listeners.input();assert.equal(notice.hidden,true);
+    input.value='manping walks';input.listeners.input();assert.equal(notice.hidden,false);
+    await findText(box,'+ 插入 <Picture 1> landiy').listeners.click();
+    assert.equal(context.bindingDraft.shots[0].prompt,'manping walks <Picture 1>');
+    assert.deepEqual(context.bindingDraft.shots[0].characterIds,['m','l']);
+  }finally{delete context.bindingDraft;}
+});
+
+test('submitted director prompts use shot-local numbers; history continuation restores global numbers',async()=>{
+  const oldApi=run('api'),oldFiles=run('mediaFiles'),oldDirector=run('({...director})');
+  context.localBindingDraft={width:832,height:480,seed:'',cast:[{id:'l',name:'landiy',image:{}},{id:'m',name:'manping',image:{}}],shots:[{prompt:'<Picture 2> walks',frames:73,characterIds:['m']}]};
+  let sent;context.captureBinding=async(route,body)=>{sent=body;return body;};
+  try{
+    run('api=captureBinding;mediaFiles=async()=>({})');
+    await run('submitDirector(localBindingDraft,"导演模式")');
+    assert.equal(sent.job.shots[0].prompt,'<Picture 1> walks');
+    assert.deepEqual(Array.from(sent.job.shots[0].images),['m']);
+    assert.equal(context.localBindingDraft.shots[0].prompt,'<Picture 2> walks');
+    context.localBindingJob={kind:'media',workflowDraft:sent.workflowDraft,retry:{job:sent.job}};
+    await run('restoreWorkflow(localBindingJob,localBindingJob.retry,localBindingJob.retry.job,"")');
+    assert.equal(run('director.shots[0].prompt'),'<Picture 2> walks');
+  }finally{
+    context.oldApiBinding=oldApi;context.oldFilesBinding=oldFiles;context.oldDirectorBinding=oldDirector;
+    run('api=oldApiBinding;mediaFiles=oldFilesBinding;Object.assign(director,oldDirectorBinding)');
+    for(const key of ['localBindingDraft','captureBinding','localBindingJob','oldApiBinding','oldFilesBinding','oldDirectorBinding'])delete context[key];
+  }
+});
 test('prompt editor toggles raw text, renders rich blur, and protects toolbar and submit clicks',async()=>{
   const oldSet=context.setTimeout,oldClear=context.clearTimeout;
   let pending;context.setTimeout=(fn,ms)=>{assert.equal(ms,180);pending=fn;return 1;};
@@ -728,7 +796,9 @@ test('Studio video and named paired slots render compact horizontal and grid car
     const player=matchingNodes(horizontal,n=>n.tagName==='video')[0];
     assert.equal(player.controls,true);
     const controls=cls(horizontal,'actions')[0];
-    for(const name of ['裁剪 / 压缩','替换','抖音提取','相机录像','移除'])assert.equal(caption(controls,name).length,1,name);
+    for(const name of ['裁剪 / 压缩','替换','相机录像','移除'])assert.equal(caption(controls,name).length,1,name);
+    assert.equal(cls(video,'inline-extract-input').length,1);
+    assert.equal(caption(video,'提取').length,1);
     player.videoWidth=624;player.videoHeight=832;player.duration=39.6;player.onloadedmetadata();
     assert.equal(cls(horizontal,'warn').length,0);
     assert.match(horizontal.text(),/624×832 · 39.6 秒/);
@@ -867,6 +937,8 @@ test('byte progress is accurate, updates in-place, and uses fast transfer pollin
   assert.match(block.text(),/100%/);
   const downloading=run("state.jobs=[{...testJob,status:'downloading',transferBytes:4.8*1048576,transferTotal:11.2*1048576}];jobProgress(state.jobs[0])");
   assert.match(downloading.text(),/下载作品 · 4.8 \/ 11.2 MiB · 43%/);
+  const waiting=run("state.jobs=[{...testJob,status:'downloading',stage:'排队下载结果',transferBytes:0}];jobProgress(state.jobs[0])");
+  assert.match(waiting.text(),/排队下载结果 · 0.0 \/ 14.1 MiB · 0%/);
   assert.equal(run("pollInterval('uploading')"),350);
   assert.equal(run("pollInterval('downloading')"),350);
   assert.equal(run("pollInterval('queued')"),2000);
@@ -904,6 +976,39 @@ test('submission immediately reports loopback upload then opens the uploading jo
   }
 });
 
+test('download failures prefer re-download on history and result without resubmitting',async()=>{
+  const oldFetch=context.fetch, calls=[];
+  const nodes=node=>[node,...node.children.flatMap(nodes)];
+  const buttons=surface=>nodes(surface).filter(n=>n.tagName==='button');
+  context.testJob={localId:'download-failed',kind:'studio',status:'failed',stage:'下载失败',canRetry:true,canRedownload:true,
+    created:Date.now(),artifacts:[],references:[],result:{}};
+  const next={...context.testJob,status:'downloading',canRetry:false,canRedownload:false,stage:'正在下载结果',transferBytes:0,transferTotal:100};
+  context.fetch=async(url,options)=>{
+    calls.push([url,options.method]);
+    return {ok:true,json:async()=>next};
+  };
+  try{
+    for(const modal of [false,true]){
+      run("state.jobs=[testJob];page='history';filter='all';closeDialog()");
+      const history=run('historyView()');
+      run('showJob(testJob)');
+      for(const surface of [history,byId('dialog')]){
+        const download=buttons(surface).find(b=>b.textContent==='重新下载');
+        const generate=buttons(surface).find(b=>b.textContent==='重新生成');
+        assert.match(download.className,/\bprimary\b/);
+        assert.doesNotMatch(generate.className,/\bprimary\b/);
+      }
+      await buttons(modal?byId('dialog'):history).find(b=>b.textContent==='重新下载').listeners.click();
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(run('state.jobs[0].status'),'downloading');
+      assert.equal(run('state.jobs[0].localId'),'download-failed');
+    }
+    assert.equal(calls.filter(([url,method])=>url==='/api/jobs/download-failed/redownload'&&method==='POST').length,2);
+    assert.ok(calls.some(([url])=>url.endsWith('/poll')));
+    assert.ok(calls.every(([url])=>/\/(redownload|poll)$/.test(url)));
+  }finally{context.fetch=oldFetch;run('closeDialog();state.jobs=[]');}
+});
+
 test('explicit retry sends one request, studio requires consent, legacy offers edit',async()=>{
   const oldFetch=context.fetch, oldConfirm=context.confirm, oldScroll=context.window.scrollTo;
   const calls=[];
@@ -933,7 +1038,82 @@ test('explicit retry sends one request, studio requires consent, legacy offers e
   }finally{context.fetch=oldFetch;context.confirm=oldConfirm;context.window.scrollTo=oldScroll;run('closeDialog()');}
 });
 
-test('edit-retry restores surviving reference files independently of exact replay',()=>{
+test('continued drafts survive source job deletion and can submit the original bytes',async()=>{
+  const oldFetch=context.fetch,oldReader=context.FileReader,oldScroll=context.window.scrollTo;
+  const oldPrepare=run('imagePrepared'),oldApi=run('api');
+  const ref={name:'ref0',filename:'old.png',mime:'image/png',size:14,url:'/media/references/old.png'};
+  const bytes='original image',files=new Map([[ref.url,new Blob([bytes],{type:ref.mime})]]),sent=[];
+  context.window.scrollTo=()=>{};
+  context.fetch=async url=>({ok:files.has(url),blob:async()=>files.get(url)});
+  context.FileReader=class{readAsDataURL(blob){blob.arrayBuffer().then(data=>{this.result='data:'+blob.type+';base64,'+Buffer.from(data).toString('base64');this.onload();});}};
+  context.captureSubmit=async (route,body)=>{sent.push(body);return {status:'queued'};};
+  try{
+    run('imagePrepared=async b=>b;api=captureSubmit');
+    context.directorJob={kind:'media',references:[ref],retry:{job:{capability:'director',characters:[{id:'hero',name:'Hero',slot:'ref0'}],shots:[{prompt:'<Picture 1>',frames:73,images:['hero']}]}}};
+    context.mediaJob={kind:'media',references:[{...ref,name:'image'}],retry:{job:{capability:'image_to_image',profile:'flux',prompt:'scene'}}};
+    context.codexJob={kind:'codex',references:[ref],retry:{mode:'vision',model:'known',prompt:'scene'}};
+    await run('continueJob(directorJob)');
+    await run('continueJob(mediaJob)');
+    await run('continueJob(codexJob)');
+    files.delete(ref.url); // History has unlinked the original file.
+    for(const expression of ['director.cast[0].image','draft("image_to_image").slots.image','codex.images[0]']){
+      const asset=run(expression);
+      assert.ok(asset.blob instanceof Blob);
+      assert.match(asset.url,/^blob:/);
+      assert.equal(asset.filename,ref.filename);
+      assert.equal(asset.size,ref.size);
+      assert.equal(await (await fetch(asset.url)).text(),bytes);
+    }
+    await run('submitDirector(director,"导演模式")');
+    await run('submitMedia("image_to_image",draft("image_to_image"))');
+    await run('submitCodex(codex)');
+    const encoded=Buffer.from(bytes).toString('base64');
+    assert.equal(sent[0].files.ref0.data,encoded);
+    assert.equal(sent[1].files.image.data,encoded);
+    assert.equal(sent[2].images[0].dataBase64,encoded);
+    await run('continueJob(directorJob)');assert.equal(run('director.cast[0].image'),null);
+    await run('continueJob(mediaJob)');assert.equal(run('draft("image_to_image").slots.image'),undefined);
+    await run('continueJob(codexJob)');assert.equal(run('codex.images.length'),0);
+  }finally{
+    context.fetch=oldFetch;context.FileReader=oldReader;context.window.scrollTo=oldScroll;
+    context.oldPrepare=oldPrepare;context.oldApi=oldApi;run('imagePrepared=oldPrepare;api=oldApi;closeDialog()');
+  }
+});
+
+test('restored script and kids cast assets survive deletion and transfer to Director',async()=>{
+  const oldFetch=context.fetch,oldScroll=context.window.scrollTo;
+  const photo={slot:'cast0',filename:'custom.png',name:'custom.png',mime:'image/png',url:'/media/references/custom.png'};
+  const audio={name:'audio',filename:'voice.wav',mime:'audio/wav',voiceId:'original-voice',url:'/media/references/voice.wav'};
+  const sources=new Map([[photo.url,new Blob(['custom'],{type:photo.mime})],[audio.url,new Blob(['voice'],{type:audio.mime})]]);
+  context.window.scrollTo=()=>{};
+  context.fetch=async url=>({ok:sources.has(url),blob:async()=>sources.get(url)});
+  try{
+    const cast=[{id:'hero',name:'Hero',draftSlot:photo.slot}];
+    const job={engineTag:'workflow',kind:'codex',status:'completed',draftReferences:[photo],result:{text:'{"shots":[{"prompt":"<Picture 1>","frames":73,"characters":["Hero"]}]}'}};
+    context.testJob={...job,taskLabel:'剧本生成',workflowDraft:{tab:'script',cast}};
+    await run('continueJob(testJob)');
+    context.testJob={...job,taskLabel:'小朋友扩展剧情',workflowDraft:{tab:'kids',kidsTab:'story',cast}};
+    await run('continueJob(testJob)');
+    context.testJob={kind:'local_asr',references:[audio]};await run('continueJob(testJob)');
+    context.testJob={kind:'studio',retry:{job:{task:'audio.clone'}},references:[audio]};await run('continueJob(testJob)');
+    sources.clear();
+    for(const d of ['script','kids']){
+      assertDetached(run(d+'.cast[0].image'),photo);
+      await run(`toDirector(${d}.cast,${d}.shots)`);
+      assert.equal(run('director.cast[0].image.blob'),run(d+'.cast[0].image.blob'));
+      assert.equal(await (await fetch(run('director.cast[0].image.url'))).text(),'custom');
+    }
+    for(const task of ['asr','tts']){
+      const asset=run(`draft('${task}').slots.audio`);
+      assertDetached(asset,audio);assert.equal(await asset.blob.text(),'voice');
+    }
+    const broken=run('mediaPreview({url:"/missing.png"},"image")');let fallback;
+    broken.replaceWith=node=>{fallback=node;};broken.onerror();
+    assert.equal(fallback.textContent,'图片已不可用');
+  }finally{context.fetch=oldFetch;context.window.scrollTo=oldScroll;run('closeDialog()');}
+});
+
+test('edit-retry restores surviving reference files independently of exact replay',async()=>{
   const oldScroll=context.window.scrollTo;
   context.window.scrollTo=()=>{};
   const video={name:'video',mime:'video/mp4',filename:'old-0.mp4',url:'/media/references/old-0.mp4'};
@@ -941,39 +1121,48 @@ test('edit-retry restores surviving reference files independently of exact repla
   const second={...photo,name:'ref1',filename:'old-2.png',url:'/media/references/old-2.png'};
   try{
     context.testJob={kind:'studio',status:'failed',canRetry:false,taskLabel:'视频换脸',references:[video,photo,second]};
-    run("draft('video.studio').consent=true;editRetry(testJob,true)");
+    await run("draft('video.studio').consent=true;editRetry(testJob,true)");
     assert.equal(run('mediaTask'),'video.studio');
     assert.equal(run('draft(mediaTask).mode'),'swap');
     assert.equal(run('draft(mediaTask).consent'),false);
-    assert.deepEqual(JSON.parse(run('JSON.stringify(draft(mediaTask).slots)')),{video,ref0:photo,ref1:second});
+    assertDetachedSlots(run('draft(mediaTask).slots'),{video,ref0:photo,ref1:second});
     assert.match(byId('toast').textContent,/已自动回填原素材/);
     context.testJob.references=[video,{...photo,available:false},second];
-    run('editRetry(testJob,true)');
-    assert.deepEqual(JSON.parse(run('JSON.stringify(draft(mediaTask).slots)')),{video,ref1:second});
+    await run('editRetry(testJob,true)');
+    assertDetachedSlots(run('draft(mediaTask).slots'),{video,ref1:second});
     assert.match(byId('toast').textContent,/补充缺失/);
     context.testJob.references=[video];
-    run('editRetry(testJob,true)');
+    await run('editRetry(testJob,true)');
     assert.equal(run('draft(mediaTask).mode'),'upscale');
     context.testJob={kind:'media',status:'failed',canRetry:false,taskLabel:'图生图',model:'flux',prompt:'hello',
       references:[{...photo,name:'image'},second]};
-    run('editRetry(testJob,true)');
+    await run('editRetry(testJob,true)');
     assert.equal(run('mediaTask'),'image_to_image');
-    assert.deepEqual(JSON.parse(run('JSON.stringify(draft(mediaTask).slots)')),{image:{...photo,name:'image'}});
+    assertDetachedSlots(run('draft(mediaTask).slots'),{image:{...photo,name:'image'}});
     context.testJob={kind:'codex',status:'failed',canRetry:false,taskLabel:'识图',model:'legacy-model',prompt:'hello',
       references:[{...photo,name:'original.png'},{...second,available:false}]};
-    run('editRetry(testJob,true)');
+    await run('editRetry(testJob,true)');
     assert.equal(run('codex.mode'),'vision');
     assert.equal(run('codex.images[0].name'),'original.png');
     assert.equal(run('codex.images.length'),1);
     context.testJob={...context.testJob,canRetry:true,references:[photo,second],retry:{mode:'image',size:'1536x1024'}};
-    run('editRetry(testJob)');
+    await run('editRetry(testJob)');
     assert.equal(run('codex.mode'),'image');
     assert.equal(run('codex.size'),'1536x1024');
     assert.equal(run('codex.images.length'),2);
   }finally{context.window.scrollTo=oldScroll;run('closeDialog()');}
 });
 const plain=value=>JSON.parse(JSON.stringify(value));
-test('universal continue routes and restores workflow drafts, legacy scripts and generated shots',()=>{
+function assertDetached(asset,source){
+  assert.ok(asset.blob instanceof Blob);
+  assert.match(asset.url,/^blob:/);
+  for(const [key,value] of Object.entries(source))if(key!=='url')assert.equal(asset[key],value,key);
+}
+function assertDetachedSlots(slots,source){
+  assert.deepEqual(Object.keys(slots).sort(),Object.keys(source).sort());
+  for(const [key,value] of Object.entries(source))assertDetached(slots[key],value);
+}
+test('universal continue routes and restores workflow drafts, legacy scripts and generated shots',async()=>{
   const oldScroll=context.window.scrollTo;context.window.scrollTo=()=>{};
   const oldState=run('state.characters'),oldCatalog=run('state.codexCatalog');
   const library={id:'lib',name:'Landiy',group:'IP',url:'/media/characters/landiy.png',mime:'image/png'};
@@ -984,19 +1173,19 @@ test('universal continue routes and restores workflow drafts, legacy scripts and
     const cast=[{id:'hero',name:'Landiy',libraryId:'lib'},{id:'friend',name:'Manping',draftSlot:'cast1'}];
     const text={engine:'codex',model:'known',manual:true,effort:'high',maxTokens:4096,thinking:true};
     const result={text:JSON.stringify({title:'Velvet Tides',shots:[{prompt:'<Picture 1> meets <Picture 2>',frames:124,characters:['Landiy','Manping']}]})};
-    const resume=j=>{context.testJob=j;run('continueJob(testJob)');};
-    resume({engineTag:'workflow',kind:'codex',taskLabel:'剧本生成',status:'completed',workflowDraft:{tab:'script',target:'director',premise:'Velvet Tides',style:'soft',seconds:15,count:3,text,cast},draftReferences:[custom],result});
+    const resume=async j=>{context.testJob=j;await run('continueJob(testJob)');};
+    await resume({engineTag:'workflow',kind:'codex',taskLabel:'剧本生成',status:'completed',workflowDraft:{tab:'script',target:'director',premise:'Velvet Tides',style:'soft',seconds:15,count:3,text,cast},draftReferences:[custom],result});
     assert.equal(run('page+":"+workflowTab'),'workflows:script');
     assert.equal(run('script.premise'),'Velvet Tides');assert.equal(run('script.style'),'soft');
     assert.equal(run('script.seconds'),15);assert.equal(run('script.count'),3);
     assert.deepEqual(plain(run('script.text')),{...text,manual:false});
-    assert.equal(run('script.cast[0].image.url'),library.url);assert.equal(run('script.cast[1].image.url'),custom.url);
+    assert.equal(run('script.cast[0].image.url'),library.url);assertDetached(run('script.cast[1].image'),custom);
     assert.deepEqual(plain(run('script.shots[0].characterIds')),['hero','friend']);
     assert.equal(run('script.title'),'Velvet Tides');assert.equal(run('script.raw'),result.text);assert.equal(run('script.structured'),true);
     // Both real legacy prompt forms: with a cast roster, and without reference roles.
     for(const [premise,roster] of [['Landiy & Manping','<Picture 1> landiy\n<Picture 2> Manping'],['Velvet Tides','']]){
       const prompt='编写连贯的导演分镜剧本。\n故事创意：'+premise+'\n风格：\n参考角色（按素材顺序）：\n'+roster+'\n仅输出一个 JSON 对象，不要 Markdown 或解释：{}\n目标 20 秒，24fps；使用 4 个镜头';
-      resume({engineTag:'workflow',kind:'llm',taskLabel:'剧本生成',status:'completed',prompt,model:'local',retry:{job:{profile:'local',prompt,max_tokens:4096,enable_thinking:true}},result});
+      await resume({engineTag:'workflow',kind:'llm',taskLabel:'剧本生成',status:'completed',prompt,model:'local',retry:{job:{profile:'local',prompt,max_tokens:4096,enable_thinking:true}},result});
       assert.equal(run('page+":"+workflowTab'),'workflows:script');assert.equal(run('script.premise'),premise);
       assert.equal(run('script.style'),'');assert.equal(run('script.seconds'),20);assert.equal(run('script.count'),4);
       assert.equal(run('script.text.engine'),'llm');assert.equal(run('script.text.maxTokens'),4096);assert.equal(run('script.text.thinking'),true);
@@ -1004,29 +1193,29 @@ test('universal continue routes and restores workflow drafts, legacy scripts and
       if(roster)assert.equal(run('script.cast[0].image.url'),library.url);
     }
     const story={tab:'kids',kidsTab:'story',premise:'Story',seconds:5,expand:true,text:{...text,engine:'llm',model:'local'},width:480,height:832,upscale:true,upscaleMode:'fast',seed:'42',cast};
-    resume({engineTag:'workflow',kind:'llm',taskLabel:'小朋友扩展剧情',status:'completed',retry:{workflowDraft:story},draftReferences:[custom],result});
+    await resume({engineTag:'workflow',kind:'llm',taskLabel:'小朋友扩展剧情',status:'completed',retry:{workflowDraft:story},draftReferences:[custom],result});
     assert.equal(run('page+":"+workflowTab+":"+kids.tab'),'workflows:kids:story');assert.equal(run('kids.premise'),'Story');
-    assert.equal(run('kids.cast[1].image.url'),custom.url);assert.deepEqual(plain(run('kids.shots[0].characterIds')),['hero','friend']);
+    assertDetached(run('kids.cast[1].image'),custom);assert.deepEqual(plain(run('kids.shots[0].characterIds')),['hero','friend']);
     assert.equal(run('kids.width'),480);assert.equal(run('kids.height'),832);assert.equal(run('kids.upscaleMode'),'fast');
-    resume({engineTag:'workflow',kind:'codex',taskLabel:'小朋友扩展剧情',status:'completed',prompt:'扩写适合儿童观看的故事。\n故事创意：legacy\n风格：动画\n参考角色（按素材顺序）：\n<Picture 1> Landiy\n目标 5 秒；使用 1 个镜头',model:'unknown',result});
+    await resume({engineTag:'workflow',kind:'codex',taskLabel:'小朋友扩展剧情',status:'completed',prompt:'扩写适合儿童观看的故事。\n故事创意：legacy\n风格：动画\n参考角色（按素材顺序）：\n<Picture 1> Landiy\n目标 5 秒；使用 1 个镜头',model:'unknown',result});
     assert.equal(run('kids.premise'),'legacy');assert.equal(run('kids.text.manual'),true);
     const ref0={name:'ref0',filename:'reference-0.png',mime:'image/png',url:'/media/references/reference-0.png'};
     const ref1={...ref0,name:'not-slot-name',filename:'reference-1.png',url:'/media/references/reference-1.png'};
     const job={capability:'director',width:480,height:832,seed:17,characters:[{id:'hero',name:'Landiy',slot:'ref0'},{id:'friend',name:'Manping',slot:'ref1'}],shots:[{prompt:'<Picture 2>',frames:73,images:['friend','missing']}]};
     const meta={cast:[{id:'hero',name:'Landiy',slot:'ref0',libraryId:'lib'},{id:'friend',name:'Manping',slot:'ref1'}]};
     for(const isKids of [false,true]){
-      resume({engineTag:'workflow',kind:'media',taskLabel:isKids?'小朋友模式':'导演模式',workflowDraft:{...(isKids?story:{tab:'director',upscale:true,upscaleMode:'alternate'}),...meta},
+      await resume({engineTag:'workflow',kind:'media',taskLabel:isKids?'小朋友模式':'导演模式',workflowDraft:{...(isKids?story:{tab:'director',upscale:true,upscaleMode:'alternate'}),...meta},
         references:[ref0,ref1],retry:{job,fileSlots:{ref0,ref1}}});
       assert.equal(run('workflowTab'),isKids?'kids':'director');const d=isKids?'kids':'director';
-      assert.equal(run(d+'.cast[0].image.url'),library.url);assert.equal(run(d+'.cast[1].image.url'),ref1.url);
+      assert.equal(run(d+'.cast[0].image.url'),library.url);assertDetached(run(d+'.cast[1].image'),ref1);
       assert.deepEqual(plain(run(d+'.shots[0].characterIds')),['friend']);
       assert.equal(run(d+'.width'),480);assert.equal(run(d+'.height'),832);
       assert.equal(run(d+'.seed'),isKids?'42':17);assert.equal(run(d+'.upscale'),true);
     }
-    resume({engineTag:'workflow',kind:'media',taskLabel:'导演模式',references:[ref0,ref1],retry:{job,fileSlots:{ref0,ref1},upscale:{enabled:true,mode:'fast'}}});
-    assert.equal(run('director.cast[0].image.url'),ref0.url);assert.equal(run('director.upscaleMode'),'fast');
+    await resume({engineTag:'workflow',kind:'media',taskLabel:'导演模式',references:[ref0,ref1],retry:{job,fileSlots:{ref0,ref1},upscale:{enabled:true,mode:'fast'}}});
+    assertDetached(run('director.cast[0].image'),ref0);assert.equal(run('director.upscaleMode'),'fast');
     for(const imageEngine of ['codex','media']){
-      resume({engineTag:'workflow',kind:imageEngine,taskLabel:'IP 角色生成',workflowDraft:{tab:'kids',kidsTab:'library',group:'IP',name:'Hero',appearance:'blue',imageEngine,model:'known',manual:true,effort:'high',size:'1536x1024',quality:'high',imageProfile:'flux',imageWidth:768,imageHeight:896,imageUpscale:true,imageUpscaleMode:'alternate'}});
+      await resume({engineTag:'workflow',kind:imageEngine,taskLabel:'IP 角色生成',workflowDraft:{tab:'kids',kidsTab:'library',group:'IP',name:'Hero',appearance:'blue',imageEngine,model:'known',manual:true,effort:'high',size:'1536x1024',quality:'high',imageProfile:'flux',imageWidth:768,imageHeight:896,imageUpscale:true,imageUpscaleMode:'alternate'}});
       assert.equal(run('workflowTab+":"+kids.tab'),'kids:library');assert.equal(run('kids.imageEngine'),imageEngine);
       assert.equal(run('kids.name'),'Hero');assert.equal(run('kids.appearance'),'blue');assert.equal(run('kids.group'),'IP');
       assert.equal(run('kids.manual'),false);assert.equal(run('kids.imageWidth'),768);assert.equal(run('kids.imageUpscaleMode'),'alternate');
@@ -1035,19 +1224,19 @@ test('universal continue routes and restores workflow drafts, legacy scripts and
   }finally{context.oldCharacters=oldState;context.oldCatalog=oldCatalog;run('state.characters=oldCharacters;state.codexCatalog=oldCatalog;closeDialog()');context.window.scrollTo=oldScroll;}
 });
 
-test('universal continue restores creation engines, media slots and extract text',()=>{
+test('universal continue restores creation engines, media slots and extract text',async()=>{
   const oldScroll=context.window.scrollTo;context.window.scrollTo=()=>{};
   const oldCatalog=run('state.codexCatalog');
   const ref=(name,mime='image/png')=>({name,mime,filename:name+'.file',url:'/media/references/'+name});
-  const resume=j=>{context.testJob=j;run('continueJob(testJob)');};
+  const resume=async j=>{context.testJob=j;await run('continueJob(testJob)');};
   try{
     run("state.codexCatalog={models:[{id:'known'}]}");
     for(const mode of ['text','image','vision']){
-      resume({kind:'codex',references:[ref('original')],retry:{mode,model:mode==='vision'?'unknown':'known',prompt:'hello',effort:'high',size:'1536x1024',quality:'high'}});
+      await resume({kind:'codex',references:[ref('original')],retry:{mode,model:mode==='vision'?'unknown':'known',prompt:'hello',effort:'high',size:'1536x1024',quality:'high'}});
       assert.equal(run('page+":"+engine'),'create:codex');assert.equal(run('codex.mode'),mode);assert.equal(run('codex.manual'),mode==='vision');
       assert.equal(run('codex.prompt'),'hello');assert.equal(run('codex.effort'),'high');assert.equal(run('codex.quality'),'high');assert.equal(run('codex.images.length'),1);
     }
-    resume({kind:'llm',retry:{job:{profile:'local',prompt:'ask',system_prompt:'system',max_tokens:4096,enable_thinking:true}}});
+    await resume({kind:'llm',retry:{job:{profile:'local',prompt:'ask',system_prompt:'system',max_tokens:4096,enable_thinking:true}}});
     assert.equal(run('page+":"+engine'),'create:llm');assert.deepEqual(plain(run('llm')),{model:'local',prompt:'ask',system:'system',maxTokens:4096,thinking:true});
     const cases=[
       ['image_to_image',{profile:'flux'},['image']],['first_last',{profile:'h3'},['first','last']],
@@ -1057,19 +1246,89 @@ test('universal continue restores creation engines, media slots and extract text
     ];
     for(const [task,spec,slots] of cases){
       const fileSlots=Object.fromEntries(slots.map(s=>[s,ref(s,s==='video'||s==='audio_source'?'video/mp4':s==='audio'?'audio/wav':'image/png')]));
-      resume({kind:task==='video.studio'?'studio':'media',references:Object.values(fileSlots),retry:{job:{capability:task,prompt:'create',width:480,height:832,seed:123,frames:73,voice:'voice',...spec},fileSlots,upscale:{enabled:true,mode:'fast'}}});
+      await resume({kind:task==='video.studio'?'studio':'media',references:Object.values(fileSlots),retry:{job:{capability:task,prompt:'create',width:480,height:832,seed:123,frames:73,voice:'voice',...spec},fileSlots,upscale:{enabled:true,mode:'fast'}}});
       assert.equal(run('page+":"+engine+":"+mediaTask'),'create:media:'+task);
       const restored=plain(run('draft(mediaTask)'));
-      assert.deepEqual(restored.slots,fileSlots);assert.equal(restored.seed,123);assert.equal(restored.width,480);assert.equal(restored.upscaleMode,'fast');assert.equal(restored.consent,false);
+      assertDetachedSlots(run('draft(mediaTask).slots'),fileSlots);assert.equal(restored.seed,123);assert.equal(restored.width,480);assert.equal(restored.upscaleMode,'fast');assert.equal(restored.consent,false);
       if(task==='video.studio'){assert.equal(restored.mode,'refine');assert.equal(restored.activeFrames,34);assert.equal(restored.algorithm,'fast');assert.equal(restored.variant,'1c');}
     }
-    resume({kind:'local_asr',references:[ref('audio','audio/wav')],autoPolish:true});
+    await resume({kind:'local_asr',references:[ref('audio','audio/wav')],autoPolish:true});
     assert.equal(run('page+":"+engine+":"+mediaTask'),'create:media:asr');
     assert.equal(run('draft(mediaTask).profile'),run('LOCAL_ASR'));assert.equal(run('draft(mediaTask).autoPolish'),true);assert.equal(run('draft(mediaTask).slots.audio.name'),'audio');
-    resume({kind:'extract',retry:{text:'https://example.test/video'}});
-    assert.equal(run('page+":"+engine'),'create:media');assert.match(byId('dialog').text(),/提取/);
-    assert.equal(byId('dialog').querySelector('textarea').value,'https://example.test/video');
+    await resume({kind:'extract',retry:{text:'https://example.test/video'}});
+    assert.equal(run('page+":"+engine+":"+mediaTask'),'create:media:extend_video');
+    assert.equal(cls(byId('workspace'),'inline-extract-input')[0].value,'https://example.test/video');
+    assert.equal(byId('dialog').open,false);
   }finally{context.oldCatalog=oldCatalog;run('state.codexCatalog=oldCatalog;closeDialog()');context.window.scrollTo=oldScroll;}
+});
+test('inline extraction stays in its video slot, reports provider block, and attaches the MP4',async()=>{
+  const oldFetch=context.fetch,oldTimeout=context.setTimeout;
+  const expected='抖音限制了无登录自动提取（需要登录或验证），请先在抖音保存视频后直接导入';
+  const id='a'.repeat(32),calls=[];
+  const beforeJobs=plain(run('state.jobs'));
+  let fail=true,polls=0;
+  context.setTimeout=(fn)=>{queueMicrotask(fn);return 1;};
+  context.fetch=async(url,opts={})=>{
+    calls.push([url,opts.method||'GET']);
+    if(url.endsWith('/file'))return {ok:true,blob:async()=>new Blob(['video'],{type:'video/mp4'})};
+    if(opts.method==='DELETE')return {ok:true,json:async()=>({ok:true})};
+    if(url==='/api/extract/inline'){
+      assert.match(JSON.parse(opts.body).text,/douyin/);polls=0;
+      return {ok:true,json:async()=>({id,status:'running',stage:'正在提取抖音视频…'})};
+    }
+    assert.equal(url,'/api/extract/inline/'+id);
+    return {ok:true,json:async()=>fail?{id,status:'failed',errorCode:'EXTRACT_CHALLENGE_OR_BLOCKED',errorMessage:expected}:
+      ++polls===1?{id,status:'downloading',transferBytes:4,transferTotal:5}:{id,status:'completed',filename:'抖音视频.mp4'}};
+  };
+  try{
+    for(const task of ['video.studio','extend_video','motion_transfer','video_upscale']){
+      run(`delete drafts['${task}'];draft('${task}').mode='refine'`);
+      const view=run(`mediaSlots('${task}',draft('${task}'))`);
+      assert.equal(cls(view,'inline-extract-row').length,task==='video.studio'?2:1);
+    }
+    run("engine='media';page='create';mediaTask='extend_video';render()");
+    const slot=()=>cls(byId('workspace'),'video-slot-card')[0];
+    const input=cls(slot(),'inline-extract-input')[0];
+    input.value='https://v.douyin.com/demo/';input.oninput();
+    await caption(slot(),'提取')[0].listeners.click();
+    assert.match(slot().text(),new RegExp('EXTRACT_CHALLENGE_OR_BLOCKED'));
+    assert.ok(slot().text().includes(expected));
+    assert.equal(run('draft(mediaTask).slots.video'),undefined);
+    fail=false;
+    await input.onkeydown({key:'Enter',preventDefault(){}});
+    assert.equal(run('draft(mediaTask).slots.video.mime'),'video/mp4');
+    assert.equal(await run('draft(mediaTask).slots.video.blob.text()'),'video');
+    assert.equal(cls(slot(),'media-horizontal').length,1);
+    assert.deepEqual(plain(run('state.jobs')),beforeJobs);
+    assert.ok(calls.every(([url])=>url.startsWith('/api/extract/inline')));
+    assert.ok(calls.some(([url,method])=>url.endsWith(id)&&method==='DELETE'));
+  }finally{context.fetch=oldFetch;context.setTimeout=oldTimeout;run("delete drafts.extend_video");}
+});
+test('inline extraction survives rendering and cancellation during acceptance',async()=>{
+  const oldFetch=context.fetch,calls=[],id='b'.repeat(32);
+  let accept;
+  context.fetch=async(url,options={})=>{
+    calls.push([url,options.method]);
+    if(url==='/api/extract/inline')return new Promise(resolve=>{accept=()=>resolve({
+      ok:true,json:async()=>({id,status:'running'})});});
+    return {ok:true,json:async()=>({ok:true})};
+  };
+  try{
+    run("delete drafts['video.studio'];engine='media';page='create';mediaTask='video.studio';draft(mediaTask).mode='refine';render()");
+    const slots=()=>cls(byId('workspace'),'video-slot-card');
+    const input=cls(slots()[0],'inline-extract-input')[0];
+    input.value='https://v.douyin.com/demo/';input.oninput();
+    const starting=caption(slots()[0],'提取')[0].listeners.click();
+    assert.equal(caption(slots()[0],'取消').length,1);
+    run('render()');
+    assert.equal(caption(slots()[0],'取消').length,1);
+    assert.equal(caption(slots()[1],'提取').length,1);
+    await caption(slots()[0],'取消')[0].listeners.click();
+    accept();await starting;
+    assert.match(slots()[0].text(),/已取消/);
+    assert.equal(run('draft(mediaTask).slots.video'),undefined);
+    assert.deepEqual(calls,[['/api/extract/inline','POST'],['/api/extract/inline/'+id+'/cancel','POST'],['/api/extract/inline/'+id,'DELETE']]);
+  }finally{context.fetch=oldFetch;run("delete drafts['video.studio']");}
 });
 test('workflow text draft serializes only custom local materials and captures story settings',async()=>{
   const reader=context.FileReader;
@@ -1194,7 +1453,7 @@ test('discovery review does not submit images; one-click uses discovered roster 
   }
 });
 
-test('continue IP discovery history restores settings and editable roster without submitting images',()=>{
+test('continue IP discovery history restores settings and editable roster without submitting images',async()=>{
   const oldScroll=context.window.scrollTo;context.window.scrollTo=()=>{};
   try{
     for(const engine of ['codex','llm']){
@@ -1202,14 +1461,14 @@ test('continue IP discovery history restores settings and editable roster withou
         workflowDraft:{tab:'kids',kidsTab:'library',ipName:'小马宝莉',ipNotes:'3D 动画',ipCount:8,sheetStyle:'turnaround',
           discoverText:{engine,model:'custom',effort:'high',maxTokens:4096,thinking:true}},
         result:{text:'{"ip":"小马宝莉","characters":[{"name":"云宝","role":"主角","appearance":"蓝色"}]}'}};
-      run('continueJob(testJob)');
+      await run('continueJob(testJob)');
       assert.equal(run('page+":"+workflowTab+":"+kids.tab'),'workflows:kids:library');
       assert.equal(run('kids.ipName'),'小马宝莉');assert.equal(run('kids.ipNotes'),'3D 动画');
       assert.equal(run('kids.ipCount'),8);assert.equal(run('kids.sheetStyle'),'turnaround');
       assert.equal(run('kids.discoverText.engine'),engine);assert.equal(run('kids.discoverText.maxTokens'),4096);
       assert.equal(run('kids.roster[0].name'),'云宝');assert.equal(run('kids.roster[0].selected'),true);
       assert.equal(run('kidsBatch.active'),false);
-      context.testJob.status='failed';run('continueJob(testJob)');assert.equal(run('kids.roster.length'),0);
+      context.testJob.status='failed';await run('continueJob(testJob)');assert.equal(run('kids.roster.length'),0);
     }
   }finally{context.window.scrollTo=oldScroll;run('closeDialog()');}
 });
@@ -1282,7 +1541,7 @@ test('reference voice import, pairing, selection and continued clone jobs', asyn
     assert.equal(run('draft("tts").slots.audio.voiceId'),'speaker');
     run('selectVoice(draft("tts"),state.voices[0])');
     assert.equal(run('draft("tts").slots.audio'),undefined);
-    run('continueJob({kind:"studio",retry:{job:{task:"audio.clone",prompt:"朗读",prompt_text:"参考",seed:7},fileSlots:{audio:{filename:"audio.wav"}}},references:[{name:"audio",filename:"audio.wav",url:"/media/references/audio.wav",mime:"audio/wav"}]})');
+    await run('continueJob({kind:"studio",retry:{job:{task:"audio.clone",prompt:"朗读",prompt_text:"参考",seed:7},fileSlots:{audio:{filename:"audio.wav"}}},references:[{name:"audio",filename:"audio.wav",url:"/media/references/audio.wav",mime:"audio/wav"}]})');
     assert.equal(run('page+":"+engine+":"+mediaTask'),'create:media:tts');
     assert.equal(run('draft("tts").ttsMode'),'clone');
     assert.equal(run('draft("tts").slots.audio.filename'),'audio.wav');
