@@ -1,0 +1,5 @@
+pywebview==6.2.1
+pyinstaller==6.22.3
+pillow>=10.0.0
+imageio-ffmpeg>=0.5.1
+sherpa-onnx==2.0.4

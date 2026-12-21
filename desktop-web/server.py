@@ -1,0 +1,1528 @@
+#!/usr/bin/env python3
+"""Prism Task desktop: loopback-only, standard-library service bridge."""
+import argparse
+import base64
+import binascii
+import copy
+import json
+import io
+import http.client
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from local_asr import AUDIO_FORMATS, AsrError, LocalAsrManager, StreamingSessionManager
+from local_polish import LocalPolishManager
+
+MIB = 1024 * 1024
+MAX_BODY = 128 * MIB
+MAX_ARTIFACT = 512 * MIB
+DIRECTOR_MAX_SHOTS = 120
+DIRECTOR_MAX_FRAMES = 14400
+MAX_BINARY = 92 * MIB
+MAX_TRIM_VIDEO = 90 * MIB
+STUDIO_SECONDS = 300
+STUDIO_FRAMES = 9000
+HERE = Path(__file__).resolve().parent
+STATIC = (Path(getattr(sys, "_MEIPASS", HERE)) if getattr(sys, "frozen", False) else HERE) / "static"
+DEFAULTS = dict(codexBase="https://wangye.xin/services/codex-task",
+                mediaBase="https://wangye.xin/services/media", llmBase="",
+                llmReuseMedia=True, keepAllJobs=False,
+                codexToken="", mediaToken="", studioToken="", llmToken="")
+TOKENS = ("codexToken", "mediaToken", "studioToken", "llmToken")
+TERMINAL = {"completed", "failed", "cancelled", "needs_input"}
+STATUS = TERMINAL | {"queued", "running", "upscaling"}
+ID = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
+NAME = re.compile(r"[A-Za-z0-9_.-]+\Z")
+MODES = {"restore", "alternate", "fast"}
+# Legacy history saved the UI label rather than the gateway capability.
+# Keep these labels and slot requirements in sync with static/app.js.
+LEGACY_MEDIA_TASKS = {
+    "语音识别 (ASR)": "asr", "语音合成 (TTS)": "tts", "文生图": "text_to_image",
+    "图生图": "image_to_image", "双图分镜": "multi_image", "文生视频": "text_to_video",
+    "单图生视频": "image_to_video", "首尾帧": "first_last", "多图生视频": "reference_video",
+    "视频续写": "extend_video", "动作迁移": "motion_transfer", "图片超分": "image_upscale",
+    "视频超分": "video_upscale", "深度图": "depth", "姿态图": "pose", "物体分割": "segment",
+}
+LEGACY_VIDEO_TASKS = {"text_to_video", "image_to_video", "first_last", "reference_video",
+                      "extend_video", "motion_transfer"}
+LEGACY_GENERATION_TASKS = LEGACY_VIDEO_TASKS | {"text_to_image", "image_to_image", "multi_image"}
+LEGACY_REQUIRED_SLOTS = {
+    "asr": {"audio"}, "image_to_image": {"image"}, "image_to_video": {"image"},
+    "image_upscale": {"image"}, "depth": {"image"}, "pose": {"image"}, "segment": {"image"},
+    "first_last": {"first", "last"}, "multi_image": {"actor", "partner"}, "extend_video": {"video"},
+    "video_upscale": {"video"}, "motion_transfer": {"actor", "video"},
+}
+RETRY_UNAVAILABLE = "原任务的输入素材已不可用，请前往创作页重新选择后提交"
+MIME_EXT = {
+    "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
+    "image/gif": ".gif", "audio/wav": ".wav", "audio/x-wav": ".wav",
+    "audio/mpeg": ".mp3", "audio/mp3": ".mp3", "audio/flac": ".flac",
+    "audio/mp4": ".m4a", "audio/m4a": ".m4a", "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac", "audio/ogg": ".ogg", "audio/amr": ".amr",
+    "audio/webm": ".webm", "video/mp4": ".mp4", "video/webm": ".webm",
+    "video/quicktime": ".mov",
+}
+ERRORS = {
+    401: "凭证无效，请更新连接设置", 403: "凭证权限不匹配，请检查连接设置",
+    404: "任务或产物不存在或已过期", 410: "任务或产物已过期",
+    413: "上传内容过大，请压缩或减少素材", 429: "服务繁忙，请稍后重试",
+    400: "请求参数有误，请检查模型和素材", 422: "请求参数有误，请检查模型和素材",
+    503: "服务暂不可用，已保留本地目录",
+}
+STUDIO_ERRORS = {
+    "REF_NO_FACE": "参考图未检测到清晰人脸，请更换正面清晰单人照",
+    "REF_MULTIPLE_FACES": "参考图检测到多张人脸，请使用单人参考照",
+    "REF_OVERSIZE": "参考图分辨率超过 800 万像素上限，请压缩后重试",
+    "VIDEO_NO_FACE": "视频中未检测到可用人脸，请检查源视频画面",
+    "VIDEO_LIMIT": "视频超过允许的分辨率、帧数或时长限制，请先裁剪压缩",
+    "OUTPUT_LIMIT": "成片体积超过网关上限，请缩短时长或关闭超清后重试",
+}
+TRANSFERS = {"uploading", "downloading"}
+STAGES = {
+    "queued": "等待处理", "running": "正在处理", "generating": "正在处理",
+    "inference": "正在处理", "media": "正在处理", "studio": "正在处理",
+    "llm": "正在处理", "extract": "正在提取视频", "extracting": "正在提取视频",
+    "upscaling": "正在提升画质", "upscale": "正在提升画质", "completed": "已完成",
+    "done": "已完成", "failed": "处理失败", "cancelled": "已取消", "needs_input": "需要补充信息",
+}
+
+
+class Error(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def require(condition, message="请求参数无效", status=400):
+    if not condition:
+        raise Error(message, status)
+
+
+def catalog_limit(catalog, name, default):
+    limits = (catalog or {}).get("limits")
+    value = limits.get(name) if isinstance(limits, dict) else None
+    return value if type(value) is int and value > 0 else default
+
+
+def video_limits(catalog, studio_mode):
+    if studio_mode == "wan_refine":
+        return 20, 480, 2073600, 2048
+    if studio_mode in {"swap", "refine", "upscale"}:
+        return min(STUDIO_SECONDS, catalog_limit(catalog, "studio_max_seconds", STUDIO_SECONDS)), STUDIO_FRAMES, 2073600, 2048
+    return 250/24, 250, 1250000, 2048
+
+
+def resolve_ffmpeg(*, with_source=False):
+    """Prefer an explicit executable, then PATH, then the wheel's static binary."""
+    def executable(value):
+        return bool(value and os.path.isfile(value) and os.access(value, os.X_OK))
+
+    path = os.environ.get("FFMPEG_BIN")
+    source = "system"
+    if not executable(path):
+        path = shutil.which("ffmpeg")
+    if not executable(path):
+        try:
+            import imageio_ffmpeg
+            path = imageio_ffmpeg.get_ffmpeg_exe()
+            if executable(path):
+                # Use the package-relative path: macOS bundles may symlink data
+                # and executables into different physical app directories.
+                bundled = Path(imageio_ffmpeg.__file__).absolute().parent / "binaries"
+                source = "bundled" if Path(path).absolute().is_relative_to(bundled) else "system"
+            else:
+                path = None
+        except (ImportError, OSError, RuntimeError, ValueError):
+            path = None
+    if not path:
+        source = "none"
+    else:
+        path = str(Path(path).absolute())
+    return (path, source) if with_source else path
+
+
+def safe_base(value):
+    try:
+        require(isinstance(value, str))
+        value = value.strip().rstrip("/")
+        u = urllib.parse.urlsplit(value)
+        require(u.scheme == "https" and u.hostname and not u.username and
+                u.password is None and "@" not in u.netloc and not u.query and
+                not u.fragment and "?" not in value and "#" not in value and
+                not re.search(r"[\s\\%]", value) and "//" not in u.path and
+                all(s not in {".", ".."} for s in u.path.split("/")))
+        _ = u.port
+        return value
+    except (ValueError, Error):
+        raise Error("请输入完整 HTTPS 服务地址，不含用户名、查询参数或片段") from None
+
+
+def service_link(base, link):
+    """Root-relative /v1 paths are relative to the configured service."""
+    base = safe_base(base)
+    try:
+        require(isinstance(link, str) and link and
+                not re.search(r"[\s\\%?#]", link))
+        require(all(p not in {".", ".."} for p in urllib.parse.urlsplit(link).path.split("/")))
+        if link.startswith(("/v1/", "v1/")):
+            candidate = base + "/" + link.lstrip("/")
+        else:
+            candidate = urllib.parse.urljoin(base + "/", link)
+        a, b = urllib.parse.urlsplit(base), urllib.parse.urlsplit(candidate)
+        require((a.scheme, a.hostname, a.port) == (b.scheme, b.hostname, b.port)
+                and b.username is None and b.password is None and not b.query
+                and not b.fragment and "//" not in b.path
+                and b.path.startswith(a.path + "/v1/jobs/"))
+        return candidate
+    except (ValueError, Error):
+        raise Error("服务返回了不可信的下载或任务地址", 502) from None
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class ChunkedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(http.client.HTTPSConnection, req, context=self._context, blocksize=65536)
+
+
+class _ProgressBytesIO(io.BytesIO):
+    def __init__(self, data, on_progress):
+        super().__init__(data)
+        self.total = len(data)
+        self.on_progress = on_progress
+
+    def read(self, size=-1):
+        chunk = super().read(65536 if size < 0 else min(size, 65536))
+        if chunk:
+            self.on_progress(self.tell(), self.total)
+        return chunk
+
+
+def exchange(url, method, token, body=None, expected=200, limit=8*MIB, destination=None,
+             on_upload=None, on_download=None):
+    """Stream fixed-length request bodies and artifacts; never expose raw errors."""
+    require(urllib.parse.urlsplit(url).scheme == "https", "仅允许 HTTPS 服务")
+    data = None if body is None else pack_json(body)
+    require(data is None or len(data) <= MAX_BODY, "上传内容过大", 413)
+    headers = {"Accept": "application/json" if destination is None else "*/*",
+               "Accept-Encoding": "identity", "Authorization": "Bearer " + token}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(data))
+        if on_upload is not None:
+            on_upload(0, len(data))
+            data = _ProgressBytesIO(data, on_upload)
+    request = urllib.request.Request(url, data, headers, method=method)
+    try:
+        with urllib.request.build_opener(NoRedirect(), ChunkedHTTPSHandler()).open(request, timeout=180 if data is not None or destination is not None else 45) as response:
+            require(response.status == expected, "服务返回了异常状态", 502)
+            length = response.headers.get("Content-Length")
+            require(length is None or 0 <= int(length) <= limit, "服务返回内容过大", 502)
+            if destination is None:
+                raw = response.read(limit+1)
+                require(len(raw) <= limit, "服务返回内容过大", 502)
+                require(length is None or len(raw) == int(length), "服务响应不完整", 502)
+                result = json.loads(raw)
+                require(isinstance(result, dict), "服务响应格式无效", 502)
+                return result
+            total = 0
+            if on_download:
+                on_download(0, int(length) if length is not None else 0)
+            with destination.open("wb") as out:
+                while chunk := response.read(65536):
+                    total += len(chunk)
+                    require(total <= limit, "产物超过大小限制", 502)
+                    out.write(chunk)
+                    if on_download:
+                        on_download(total, int(length) if length is not None else 0)
+            require(total > 0 and (length is None or total == int(length)), "产物下载不完整", 502)
+            return total
+    except urllib.error.HTTPError as exc:
+        message = ERRORS.get(exc.code, "服务请求失败，请检查连接")
+        try:
+            if exc.code in {400, 413, 422}:
+                raw = json.loads(exc.read(8192))
+                if isinstance(raw, dict):
+                    error = raw.get("error")
+                    code = error.get("code") if isinstance(error, dict) else raw.get("code")
+                    if isinstance(code, str):
+                        message = STUDIO_ERRORS.get(code, message)
+        except (OSError, ValueError, TypeError):
+            pass
+        finally:
+            exc.close()
+        raise Error(message, 502) from None
+    except (OSError, ValueError, TypeError):
+        raise Error("服务连接或响应异常，请检查连接后重试", 502) from None
+
+
+def atomic(path, data):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".prism-", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(name, path)
+        if os.name == "posix":
+            path.chmod(0o600)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def read_json(path, default):
+    if not path.exists():
+        atomic(path, json.dumps(default, ensure_ascii=False).encode())
+        return copy.deepcopy(default)
+    with path.open(encoding="utf-8") as stream:
+        return json.load(stream)
+
+
+def decoded(data, mime, limit=None):
+    require(mime in MIME_EXT and isinstance(data, str), "素材格式不支持")
+    limit = limit or (20*MIB if mime.startswith("image/") else MAX_BINARY if mime.startswith("video/") else 48*MIB)
+    require(len(data) <= 4*((limit+2)//3), "素材超过大小限制", 413)
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except (ValueError, binascii.Error):
+        raise Error("素材编码无效") from None
+    require(0 < len(raw) <= limit, "素材超过大小限制", 413)
+    return raw
+
+
+def media_name(name):
+    require(isinstance(name, str) and NAME.fullmatch(name) and name not in {".", ".."},
+            "文件名无效", 404)
+    return name
+
+
+def pack_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def nonblank(value, message="请输入内容"):
+    require(isinstance(value, str) and value.strip(), message)
+    return value.strip()
+
+
+def valid_dimensions(width, height):
+    return (type(width) is int and type(height) is int and
+            320 <= width <= 1536 and 320 <= height <= 1536 and
+            width % 32 == height % 32 == 0 and width * height <= 1250000)
+
+
+def valid_frames(frames, wan=False, replacement=False):
+    return type(frames) is int and (
+        41 <= frames <= (81 if replacement else 177) and (frames - 1) % 4 == 0 if wan
+        else 39 <= frames <= 243 and (frames - 5) % 17 == 0)
+
+
+def audio_mime(mime):
+    return isinstance(mime, str) and mime in AUDIO_FORMATS and mime in MIME_EXT
+
+
+def validate_media_job(kind, job, files):
+    require(job.get("task") != "audio.clone" or kind == "studio", "参考音色需要高级视频工坊凭证")
+    if kind == "llm":
+        require(job.get("max_tokens", 1024) in {512,1024,2048,4096,8192,16384}, "生成长度无效")
+        require(isinstance(job.get("enable_thinking", False), bool), "推理设置无效")
+        return
+    if "width" in job or "height" in job:
+        require(valid_dimensions(job.get("width"), job.get("height")), "画面尺寸不符合要求")
+    if "frames" in job:
+        wan = kind == "studio" or "wan" in str(job.get("profile", "")).lower()
+        require(valid_frames(job["frames"], wan, kind == "studio"), "请检查帧数")
+    if "active_frames" in job:
+        require(type(job["active_frames"]) is int and 1 <= job["active_frames"] <= job.get("frames", 0),
+                "有效动作帧数无效")
+    if kind == "studio":
+        if job.get("task") == "audio.clone":
+            require(job.get("consent") is True, "请确认参考音色的使用授权")
+            prompt = job.get("prompt")
+            require(isinstance(prompt, str) and prompt.strip() and len(prompt) <= 500, "朗读文本须为 1–500 字")
+            transcript = job.get("prompt_text", "")
+            require(isinstance(transcript, str) and len(transcript) <= 1000, "参考音频原文最多 1000 字")
+            require("seed" not in job or type(job["seed"]) is int, "随机种子无效")
+            require(set(files) == {"audio"} and isinstance(files["audio"], dict)
+                    and audio_mime(files["audio"].get("mime")), "请选择参考音频")
+            return
+        required = {"video"}
+        if job["mode"] != "upscale":
+            required.add("ref0")
+        if job["mode"] == "wan_refine":
+            required.add("actor")
+            nonblank(job.get("prompt"), "请输入提示词")
+            require("frames" in job, "请选择帧数")
+        require(required <= files.keys(), "请添加视频与必需的参考素材")
+        return
+    capability = job.get("capability")
+    if capability == "director":
+        shots, characters = job.get("shots"), job.get("characters", [])
+        require(isinstance(shots, list) and 1 <= len(shots) <= DIRECTOR_MAX_SHOTS and
+                all(isinstance(s, dict) and valid_frames(s.get("frames")) and
+                    isinstance(s.get("prompt"), str) and s["prompt"].strip() for s in shots) and
+                sum(s["frames"] for s in shots) <= DIRECTOR_MAX_FRAMES, "请选择 1–120 个有效镜头，合计不超过 14,400 帧")
+        require(isinstance(characters, list) and len(characters) <= 8, "最多八位参考角色")
+        ids = set()
+        for index, c in enumerate(characters):
+            require(isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"] and
+                    c["id"] not in ids and isinstance(c.get("name"), str) and c["name"].strip() and
+                    c.get("slot") == "ref"+str(index) and c["slot"] in files,
+                    "每位角色需要唯一 ID、名称与参考图片")
+            ids.add(c["id"])
+        require(job.get("profile") == ("h3md_ref" if characters else "h3md"), "导演模型无效")
+        for shot in shots:
+            require(isinstance(shot.get("images", []), list) and
+                    all(x in ids for x in shot.get("images", [])), "镜头包含未添加的角色")
+    elif capability == "tts":
+        require(len(nonblank(job.get("prompt"), "请输入朗读文本")) <= 500, "朗读文本最多 500 字")
+
+
+class Store:
+    def __init__(self, home, transport=exchange):
+        self.home = Path(home).expanduser().resolve()
+        self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.transport = transport
+        self.polling = set()
+        self.asr = LocalAsrManager(self.home, resolve_ffmpeg)
+        self.streaming = StreamingSessionManager(self.home, self.asr)
+        self.polish = LocalPolishManager(self.home)
+        for directory in ("artifacts", "references", "characters", "voices"):
+            (self.home / directory).mkdir(mode=0o700, exist_ok=True)
+        for part in (self.home / "artifacts").glob(".download-*.part"):
+            part.unlink(missing_ok=True)
+        self.config = {**DEFAULTS, **read_json(self.home / "config.json", DEFAULTS)}
+        if os.name == "posix":
+            (self.home / "config.json").chmod(0o600)
+        self.jobs = read_json(self.home / "jobs.json", [])
+        for job in self.jobs:
+            if job["status"] == "uploading":
+                job.update(status="failed", stage="上传中断", errorMessage="上传已中断，请重试",
+                           finished=int(time.time()*1000), transferBytes=0, transferTotal=0)
+            elif job["status"] == "downloading":
+                job.update(status="running", stage="等待恢复下载", transferBytes=0, transferTotal=0)
+        self.characters = read_json(self.home / "characters.json", {"groups": [], "items": []})
+        self.voices = read_json(self.home / "voices.json", [])
+        self.catalogs = read_json(self.home / "catalogs.json",
+                                  dict(codexCatalog=None, mediaCatalog=None, llmCatalog=None))
+        self.trim()
+
+    def save(self, name, value):
+        atomic(self.home / (name + ".json"), pack_json(value))
+
+    def scrub(self, value, key=False):
+        # Redact credentials even if an upstream mistakenly includes them in a success response.
+        if isinstance(value, str):
+            for k in TOKENS:
+                token = self.config.get(k)
+                if token:
+                    # Structural keys must survive short fixture credentials; free-form
+                    # output is always redacted (including an echoed short credential).
+                    if not key or len(token) >= 8 or value == token:
+                        value = value.replace(token, "••••")
+            return value
+        if isinstance(value, list):
+            return [self.scrub(v) for v in value]
+        if isinstance(value, dict):
+            return {self.scrub(k, key=True): self.scrub(v) for k, v in value.items()
+                    if k.casefold() not in {"token", "authorization", *(t.casefold() for t in TOKENS)}}
+        return value
+
+    def credentials(self, slot):
+        c = self.config
+        if slot == "llm" and c["llmReuseMedia"]:
+            base, token = c["mediaBase"], c["mediaToken"]
+        else:
+            base = c["mediaBase"] if slot == "studio" else c[slot+"Base"]
+            token = c[slot+"Token"]
+        require(bool(base and token), "请先在连接页配置服务地址和密钥")
+        return safe_base(base), token
+
+    def state(self):
+        config = {k: self.config[k] for k in DEFAULTS if k not in TOKENS}
+        config.update({"has"+k[0].upper()+k[1:]: bool(self.config[k]) for k in TOKENS})
+        size = sum(p.stat().st_size for d in ("artifacts", "references", "characters", "voices")
+                   for p in (self.home/d).iterdir() if p.is_file())
+        ffmpeg, source = resolve_ffmpeg(with_source=True)
+        characters = dict(self.characters, items=[
+            dict(item, available=(self.home/"characters"/item["filename"]).is_file()
+                 and not (self.home/"characters"/item["filename"]).is_symlink())
+            for item in self.characters["items"]])
+        return self.scrub(dict(config=config, jobs=[self.public_job(j) for j in self.jobs], characters=characters, voices=self.voices,
+                               storageBytes=size, ffmpegAvailable=bool(ffmpeg), ffmpegSource=source,
+                               asr=self.asr_status(), polish=self.polish.status(), **self.catalogs))
+
+    def refresh(self, slot, force=False):
+        base, token = self.credentials(slot)
+        route = {"codex": "v1/models" + ("?refresh=true" if force else ""),
+                 "media": "v1/catalog", "llm": "v1/llm/models"}[slot]
+        result = self.transport(base+"/"+route, "GET", token)
+        if slot == "media":
+            require(isinstance(result.get("routes"), dict) and isinstance(result.get("tasks"), dict),
+                    "媒体目录格式无效", 502)
+        else:
+            require(isinstance(result.get("models"), list) and
+                    all(isinstance(m, dict) and m.get("id") for m in result["models"]),
+                    "模型目录格式无效", 502)
+        self.catalogs[slot+"Catalog"] = self.scrub(result)
+        self.save("catalogs", self.catalogs)
+        return self.catalogs[slot+"Catalog"]
+
+    def settings(self, slot, body):
+        if slot == "storage":
+            require(isinstance(body.get("keepAllJobs"), bool))
+            self.config["keepAllJobs"] = body["keepAllJobs"]
+            self.save("config", self.config)
+            self.trim()
+            return self.state()
+        old = self.config
+        new = dict(old)
+        base_key, token_key = slot+"Base", slot+"Token"
+        if base_key in body:
+            new[base_key] = "" if slot == "llm" and body[base_key] == "" else safe_base(body[base_key])
+        if slot == "llm" and "llmReuseMedia" in body:
+            require(isinstance(body["llmReuseMedia"], bool))
+            new["llmReuseMedia"] = body["llmReuseMedia"]
+        changed = new[base_key] != old[base_key]
+        for key in (token_key, "studioToken") if slot == "media" else (token_key,):
+            supplied = body.get(key)
+            if supplied is not None:
+                require(isinstance(supplied, str) and not re.search(r"[\r\n]", supplied), "密钥格式无效")
+                new[key] = supplied.strip()
+            elif changed:
+                # Never transmit credentials saved for a different service address.
+                new[key] = ""
+        if changed and slot == "codex":
+            require(bool(new[token_key]), "更换服务地址时请输入对应密钥")
+        if changed and slot == "media":
+            require(bool(new[token_key]), "更换服务地址时请输入对应密钥")
+        if changed and slot == "llm" and not new["llmReuseMedia"] and new[base_key]:
+            require(bool(new[token_key]), "更换服务地址时请输入对应密钥")
+        self.config = new
+        self.save("config", new)
+        if changed or (slot == "llm" and new["llmReuseMedia"] != old["llmReuseMedia"]):
+            self.catalogs[slot+"Catalog"] = None
+        if slot == "media" and changed and new["llmReuseMedia"]:
+            self.catalogs["llmCatalog"] = None
+        self.save("catalogs", self.catalogs)
+        warning = ""
+        for target in [slot] + (["llm"] if slot == "media" and new["llmReuseMedia"] else []):
+            try:
+                self.credentials(target)
+            except Error:
+                continue
+            try:
+                self.refresh(target)
+            except Error as exc:
+                warning = str(exc)
+        return dict(self.state(), warning=warning)
+
+    def find(self, local_id):
+        job = next((j for j in self.jobs if j["localId"] == local_id), None)
+        require(job is not None, "本地任务不存在", 404)
+        return job
+
+    def remove(self, job):
+        for directory in ("artifacts", "references"):
+            for path in (self.home/directory).glob(job["localId"]+"-*"):
+                path.unlink(missing_ok=True)
+        self.jobs.remove(job)
+
+    def trim(self):
+        if not self.config["keepAllJobs"]:
+            for job in self.jobs[30:]:
+                if job["status"] not in TRANSFERS:
+                    self.remove(job)
+        self.save("jobs", self.jobs)
+
+    def store_ref(self, local_id, index, name, mime, raw):
+        filename = local_id+"-"+str(index)+MIME_EXT[mime]
+        atomic(self.home/"references"/filename, raw)
+        return dict(name=name, mime=mime, size=len(raw), filename=filename,
+                    url="/media/references/"+filename)
+
+    def replay_snapshot(self, value):
+        """Persist no authentication fields, even in arbitrary nested job/workflow data."""
+        if isinstance(value, dict):
+            return {k: self.replay_snapshot(v) for k, v in value.items()
+                    if re.sub(r"[^a-z0-9]", "", k.lower()) not in {
+                        "token", "authorization", "credential", "credentials", "password",
+                        "apikey", "secret", "secretkey", "clientsecret", "accesskey", "accesstoken", "refreshtoken", "bearertoken",
+                        "codextoken", "mediatoken", "studiotoken", "llmtoken", "consent"}}
+        if isinstance(value, list):
+            return [self.replay_snapshot(v) for v in value]
+        if isinstance(value, str):
+            for k in TOKENS:
+                token = self.config.get(k)
+                if token and (len(token) >= 8 or value == token):
+                    value = value.replace(token, "••••")
+        return value
+
+    def reference_available(self, ref):
+        name = ref.get("filename")
+        if not isinstance(name, str) or not NAME.fullmatch(name) or name in {".", ".."}:
+            return False
+        path = self.home/"references"/name
+        return path.is_file() and not path.is_symlink()
+
+    def legacy_retry_spec(self, job):
+        """Reconstruct only the supported legacy requests from saved metadata and files.
+
+        Old history lacks advanced parameters; use the creation form's defaults,
+        never guess missing files or reuse a previous Studio consent.
+        """
+        refs = job.get("references", [])
+        require(isinstance(refs, list) and all(self.reference_available(r) and r.get("mime") in MIME_EXT
+                for r in refs), RETRY_UNAVAILABLE, 409)
+        common = {k: job[k] for k in ("engineTag", "taskLabel", "promptPreview", "workflow", "workflowDraft") if k in job}
+        kind, credential = job.get("kind"), job.get("credential")
+        prompt, model = job.get("prompt"), job.get("model")
+        def text(value):
+            return isinstance(value, str) and bool(value.strip())
+
+        if kind == "codex" or credential == "codex":
+            mode = job.get("mode") or {"生图": "image", "识图": "vision", "生文": "text",
+                                      "IP 角色生成": "image"}.get(job.get("taskLabel"), "vision" if refs else "text")
+            require(text(prompt) and text(model) and mode in {"text", "image", "vision"} and
+                    all(r["mime"].startswith("image/") and isinstance(r.get("name"), str) for r in refs) and
+                    (mode != "vision" or refs), RETRY_UNAVAILABLE, 409)
+            spec = dict(type="codex", mode=mode, prompt=prompt, model=model, references=refs, **common)
+        elif kind == "extract":
+            require(text(prompt) and not refs, RETRY_UNAVAILABLE, 409)
+            spec = dict(type="extract", text=prompt, **common)
+        elif kind == "llm" or credential == "llm":
+            require(text(prompt) and text(model) and not refs, RETRY_UNAVAILABLE, 409)
+            spec = dict(type="media", kind="llm", job=dict(profile=model, prompt=prompt, max_tokens=1024),
+                        fileSlots={}, **common)
+        else:
+            slots = {r["name"]: r for r in refs}
+            require(len(slots) == len(refs), RETRY_UNAVAILABLE, 409)
+            upscale = job.get("upscale") or {}
+            if kind == "studio" or credential == "studio":
+                # Legacy Studio stored no mode. A video without photos is an upscale;
+                # a video with consecutive reference photos is a V4 swap.
+                required = {"video"} | {"ref"+str(i) for i in range(len(slots)-1)}
+                require(1 <= len(slots) <= 6 and slots.keys() == required, RETRY_UNAVAILABLE, 409)
+                mode = "swap" if len(slots) > 1 else "upscale"
+                payload = dict(task="video.studio", mode=mode, algorithm="v4", variant="1a",
+                               upscale=mode == "upscale" or bool(upscale.get("enabled")))
+                kind = "studio"
+            else:
+                capability = LEGACY_MEDIA_TASKS.get(job.get("taskLabel"))
+                require(kind == "media" and capability and text(model), RETRY_UNAVAILABLE, 409)
+                required = LEGACY_REQUIRED_SLOTS.get(capability, set())
+                allowed = required
+                if capability == "reference_video":
+                    required = {"actor", "partner", "scene", "depth"} if model == "depth" else {"ref0"}
+                    allowed = required if model == "depth" else {"ref"+str(i) for i in range(6)}
+                require(required <= slots.keys() <= allowed, RETRY_UNAVAILABLE, 409)
+                payload = dict(capability=capability, profile=model)
+                if capability in LEGACY_GENERATION_TASKS | {"tts", "segment"}:
+                    require(text(prompt), RETRY_UNAVAILABLE, 409)
+                    payload["prompt"] = prompt
+                if capability in LEGACY_GENERATION_TASKS and not (capability == "image_to_image" and model in {"qwen", "zimage"}):
+                    payload.update(width=832, height=480) if capability in LEGACY_VIDEO_TASKS else payload.update(width=1024, height=1024)
+                if capability in LEGACY_VIDEO_TASKS:
+                    payload["frames"] = 73
+                require(not upscale.get("enabled") or upscale.get("mode") in MODES, RETRY_UNAVAILABLE, 409)
+            require(all(r["mime"].startswith(("video/" if slot == "video" else "audio/" if slot == "audio" else "image/"))
+                        for slot, r in slots.items()), RETRY_UNAVAILABLE, 409)
+            validate_media_job(kind, payload, slots)
+            spec = dict(type="media", kind=kind, job=payload, fileSlots=slots,
+                        upscale=upscale if kind == "media" else {}, **common)
+        return self.replay_snapshot(spec)
+
+    def retry_files(self, job):
+        spec = job.get("retry")
+        if spec is None:
+            spec = self.legacy_retry_spec(job)
+        require(isinstance(spec, dict), "原任务的输入素材已不可用，请前往创作页重新选择后提交", 409)
+        refs = spec["references"] if spec.get("type") == "codex" else list(spec["fileSlots"].values()) if spec.get("type") == "media" else []
+        require(spec.get("type") in {"codex", "media", "extract"}, "原任务的输入素材已不可用，请前往创作页重新选择后提交", 409)
+        names = {r["filename"] for r in job.get("references", [])}
+        require({r.get("filename") for r in refs} == names, "原任务的输入素材已不可用，请前往创作页重新选择后提交", 409)
+        for ref in refs:
+            name = ref.get("filename")
+            require(name in names and self.reference_available(ref),
+                    "原任务的输入素材已不可用，请前往创作页重新选择后提交", 409)
+        return spec
+
+    def can_retry(self, job):
+        if job.get("status") not in {"failed", "cancelled"}:
+            return False
+        try:
+            self.retry_files(job)
+            return True
+        except (Error, TypeError, KeyError, AttributeError):
+            return False
+
+    def public_job(self, job):
+        return dict(job, canRetry=self.can_retry(job),
+                    references=[dict(r, available=self.reference_available(r)) for r in job.get("references", [])],
+                    draftReferences=[dict(r, available=self.reference_available(r)) for r in job.get("draftReferences", [])])
+
+    def retry(self, job, body):
+        require(job["status"] in {"failed", "cancelled"}, "仅可重试失败或已取消的任务", 409)
+        require(self.can_retry(job), "原任务的输入素材已不可用，请前往创作页重新选择后提交", 409)
+        spec = copy.deepcopy(self.retry_files(job))
+        def data(ref):
+            try:
+                return base64.b64encode((self.home/"references"/ref["filename"]).read_bytes()).decode()
+            except OSError:
+                raise Error("原任务的输入素材已不可用，请前往创作页重新选择后提交", 409) from None
+        # Draft images are optional composer materials, never required for exact replay.
+        spec["draftFiles"] = {}
+        for ref in job.get("draftReferences", []):
+            if self.reference_available(ref):
+                try:
+                    spec["draftFiles"][ref["slot"]] = dict(mime=ref["mime"], data=data(ref))
+                except Error:
+                    # A removed optional draft image must not prevent replay.
+                    pass
+        if spec["type"] == "codex":
+            spec["images"] = [dict(name=r["name"], mimeType=r["mime"], dataBase64=data(r)) for r in spec.pop("references")]
+            return self.codex(spec)
+        if spec["type"] == "media":
+            if spec["kind"] == "studio":
+                require(body.get("consentConfirmed") is True, "请确认所有人物及素材的使用授权", 409)
+                spec["job"]["consent"] = True
+            spec["files"] = {slot: dict(mime=r["mime"], data=data(r)) for slot, r in spec.pop("fileSlots").items()}
+            return self.media(spec)
+        return self.extract(spec)
+
+    def submit(self, slot, kind, route, payload, refs, body, label):
+        base, token = self.credentials(slot)
+        local_id = uuid.uuid4().hex
+        try:
+            references = [self.store_ref(local_id, i, *ref) for i, ref in enumerate(refs)]
+            total = len(pack_json(payload))
+            require(total <= MAX_BODY, "上传内容过大", 413)
+            job = dict(localId=local_id, kind=kind, credential=slot, base=base,
+                       status="uploading", stage="正在上传素材", result={}, artifacts=[],
+                       transferBytes=0, transferTotal=total,
+                       references=references, created=int(time.time()*1000),
+                       engineTag=body.get("engineTag") or ("codex" if slot == "codex" else "llm" if slot == "llm" else "media"),
+                       taskLabel=body.get("taskLabel") or label,
+                       promptPreview=str(body.get("promptPreview", payload.get("prompt", payload.get("job", {}).get("prompt", payload.get("text", "")))))[:600],
+                       prompt=str(payload.get("prompt", payload.get("job", {}).get("prompt", payload.get("text", body.get("promptPreview", "")))))[:20000],
+                       model=payload.get("model", payload.get("job", {}).get("profile", "")),
+                       upscale=payload.get("upscale", {}), errorMessage="")
+            # Optional client workflow continuation, persisted alongside the job.
+            if isinstance(body.get("workflow"), dict):
+                job["workflow"] = body["workflow"]
+            if "workflowDraft" in body:
+                require(isinstance(body["workflowDraft"], dict), "工作流草稿格式无效")
+                job["workflowDraft"] = self.replay_snapshot(body["workflowDraft"])
+            draft_files = body.get("draftFiles", {})
+            require(isinstance(draft_files, dict) and len(draft_files) <= 8, "工作流参考图格式无效")
+            draft_refs = []
+            for i, (draft_slot, item) in enumerate(draft_files.items()):
+                require(re.fullmatch(r"[A-Za-z0-9_]{1,64}", draft_slot) and isinstance(item, dict),
+                        "工作流素材槽位无效")
+                mime = item.get("mime")
+                require(isinstance(mime, str) and mime.startswith("image/"), "请选择图片素材")
+                raw = decoded(item.get("data"), mime, 20*MIB)
+                signature = {
+                    "image/png": raw.startswith(b"\x89PNG\r\n\x1a\n"),
+                    "image/jpeg": raw.startswith(b"\xff\xd8\xff"),
+                    "image/gif": raw.startswith((b"GIF87a", b"GIF89a")),
+                    "image/webp": raw.startswith(b"RIFF") and raw[8:12] == b"WEBP",
+                }
+                require(signature.get(mime), "工作流素材不是有效的图片格式")
+                draft_refs.append(dict(self.store_ref(local_id, "draft-"+str(i), draft_slot, mime, raw),
+                                       slot=draft_slot))
+            job["draftReferences"] = draft_refs
+            common = {k: job[k] for k in ("engineTag", "taskLabel", "promptPreview", "workflow", "workflowDraft") if k in job}
+            if kind == "codex":
+                retry = dict(type="codex", mode=body["mode"], prompt=payload["prompt"], model=payload["model"],
+                             effort=payload.get("reasoning"), size=payload.get("size", "1024x1024"),
+                             quality=payload.get("quality", "auto"), references=references, **common)
+            elif kind == "extract":
+                retry = dict(type="extract", text=payload["text"], **common)
+            else:
+                retry = dict(type="media", kind=kind, job=payload["job"], upscale=payload.get("upscale", {}),
+                             fileSlots=dict(zip(payload.get("files", {}), references)), **common)
+            job["retry"] = self.replay_snapshot(retry)
+            job = self.replay_snapshot(job)
+            job["credential"] = slot  # Credential selector, never a secret.
+            self.jobs.insert(0, job)
+            self.trim()
+            snapshot = self.public_job(job)
+            threading.Thread(target=self.upload_job, args=(job, base, route, token, payload),
+                             daemon=True).start()
+            return snapshot
+        except Exception:
+            for p in (self.home/"references").glob(local_id+"-*"):
+                p.unlink(missing_ok=True)
+            raise
+
+    def transfer_progress(self, job, status, done, total):
+        with self.lock:
+            require(job in self.jobs and job["status"] == status, "任务已取消", 409)
+            job.update(transferBytes=done, transferTotal=total)
+
+    def transfer_failed(self, job, status, stage, exc):
+        with self.lock:
+            if job in self.jobs and job["status"] == status:
+                job.update(status="failed", stage=stage,
+                           errorMessage=self.scrub(str(exc)) if isinstance(exc, Error) else "连接或本地存储异常，请重试",
+                           finished=int(time.time()*1000))
+                self.save("jobs", self.jobs)
+
+    def upload_job(self, job, base, route, token, payload):
+        try:
+            response = self.transport(base+"/"+route, "POST", token, payload, expected=202,
+                                      on_upload=lambda done, total: self.transfer_progress(job, "uploading", done, total))
+            upstream_id = response.get("jobId")
+            require(isinstance(upstream_id, str) and ID.fullmatch(upstream_id), "任务地址无效", 502)
+            url = service_link(base, response.get("statusUrl"))
+            require(url == base+"/v1/jobs/"+upstream_id and response.get("status", "queued") == "queued"
+                    and not (len(token) >= 8 and token in upstream_id) and upstream_id != token,
+                    "任务地址或状态无效", 502)
+            with self.lock:
+                if job in self.jobs and job["status"] == "uploading":
+                    job.update(jobId=upstream_id, statusUrl=url, status="queued", stage="等待处理",
+                               statusSince=int(time.time()*1000), transferBytes=0, transferTotal=0)
+                    self.save("jobs", self.jobs)
+                    return
+            # Cancellation may race with acceptance after the last byte was sent.
+            self.transport(url+"/cancel", "POST", token, {})
+        except Exception as exc:
+            self.transfer_failed(job, "uploading", "上传失败", exc)
+
+    def codex(self, body):
+        mode = body.get("mode")
+        require(mode in {"text", "image", "vision"}, "请选择创作模式")
+        payload = dict(backend="direct", prompt=nonblank(body.get("prompt"), "请输入提示词"),
+                       model=nonblank(body.get("model"), "请选择模型或输入模型 ID"))
+        require(len(payload["prompt"]) <= 100000, "提示词过长")
+        if body.get("effort"):
+            payload["reasoning"] = nonblank(body["effort"])
+        if mode == "image":
+            payload.update(count=1, size=body.get("size", "1024x1024"), quality=body.get("quality", "auto"))
+        refs, images, total = [], [], 0
+        for item in body.get("images", []):
+            mime = item.get("mimeType")
+            require(isinstance(mime, str) and mime.startswith("image/"), "请选择图片素材")
+            raw = decoded(item.get("dataBase64"), mime)
+            total += len(raw)
+            require(total <= 50*MIB, "参考图片合计超过 50 MiB", 413)
+            name = str(item.get("name", "参考图"))[:200]
+            images.append(dict(name=name, mimeType=mime, dataBase64=item["dataBase64"]))
+            refs.append((name, mime, raw))
+        require(mode != "vision" or images, "请添加参考图片")
+        if images:
+            payload["images"] = images
+        return self.submit("codex", "codex", "v1/image" if mode == "image" else "v1/text",
+                           payload, refs, body, {"text":"生文", "image":"生图", "vision":"识图"}[mode])
+
+    def media(self, body):
+        kind, job = body.get("kind"), body.get("job")
+        require(kind in {"media", "studio", "llm"} and isinstance(job, dict) and "assets" not in job,
+                "请使用文件槽位上传素材")
+        payload = dict(kind=kind, job=copy.deepcopy({k: v for k, v in job.items() if k not in {"workflowDraft", "draftFiles", "draftReferences"}}))
+        files = body.get("files", {})
+        require(isinstance(files, dict))
+        if kind == "studio" and job.get("task") != "audio.clone":
+            require(job.get("task") == "video.studio" and job.get("consent") is True and
+                    job.get("mode") in {"swap", "refine", "wan_refine", "upscale"} and
+                    job.get("algorithm", "v4") in {"v4", "fast"} and job.get("variant", "1a") in {"1a","1b","1c"} and
+                    isinstance(job.get("upscale", False), bool) and
+                    (job["mode"] != "upscale" or job.get("upscale") is True),
+                    "请选择高级视频工坊模式，并确认素材授权")
+        if kind == "llm":
+            require(not files and not body.get("upscale"), "语言模型不接受素材槽位")
+            nonblank(job.get("profile"), "请选择模型")
+            nonblank(job.get("prompt"), "请输入提示词")
+        validate_media_job(kind, job, files)
+        refs, total = [], 0
+        if kind != "llm":
+            payload["files"] = {}
+            for slot, item in files.items():
+                require(re.fullmatch(r"[A-Za-z0-9_]{1,64}", slot), "素材槽位无效")
+                mime = item.get("mime")
+                raw = decoded(item.get("data"), mime)
+                total += len(raw)
+                require(total <= MAX_BINARY, "素材合计过大，请缩短视频或减少图片", 413)
+                refs.append((slot, mime, raw))
+                payload["files"][slot] = dict(mime=mime, data=item["data"])
+        upscale = body.get("upscale") or {}
+        if kind == "media" and upscale.get("enabled"):
+            require(upscale.get("mode") in MODES, "请选择画质增强模式")
+            payload["upscale"] = dict(enabled=True, mode=upscale["mode"])
+        catalog = self.catalogs.get("mediaCatalog") if kind != "llm" or self.config["llmReuseMedia"] else None
+        body_limit = min(MAX_BODY, catalog_limit(catalog, "max_body_bytes", MAX_BODY))
+        require(len(pack_json(payload)) <= body_limit, "上传内容过大", 413)
+        return self.submit(kind, kind, "v1/jobs", payload, refs, body,
+                           "语音合成 (TTS · 参考音色)" if job.get("task") == "audio.clone" else "视频换脸" if kind == "studio" else "语言模型" if kind == "llm" else "媒体任务")
+
+    def extract(self, body):
+        return self.submit("media", "extract", "v1/extract/video",
+                           {"text": nonblank(body.get("text"), "请输入分享内容")}, [], body, "视频提取")
+
+    def job_credentials(self, job):
+        base, token = self.credentials(job["credential"])
+        require(base == job["base"], "服务地址已变化，请恢复原连接后重试")
+        return base, token
+
+    def poll(self, job):
+        with self.lock:
+            if job["status"] in TERMINAL | TRANSFERS or job["localId"] in self.polling:
+                return self.public_job(job)
+            base, token = self.job_credentials(job)
+            self.polling.add(job["localId"])
+        try:
+            response = self.transport(service_link(base, job["statusUrl"]), "GET", token)
+            with self.lock:
+                if job not in self.jobs or job["status"] in TERMINAL | TRANSFERS:
+                    return self.public_job(job)
+                return self.apply_poll(job, base, token, response)
+        finally:
+            with self.lock:
+                self.polling.discard(job["localId"])
+
+    def apply_poll(self, job, base, token, response):
+        status = response.get("status")
+        require(status in STATUS, "服务任务状态无效", 502)
+        raw = response.get("result") or {}
+        require(isinstance(raw, dict), "服务结果格式无效", 502)
+        fields = ("text","effectiveModel","reasoningEffort","usage","questions","backend","taskId",
+                  "task","profile","upscaled","upscaleModel","title","duration","width","height","fps","stats","gpus")
+        result = self.scrub({k: raw[k] for k in fields if k in raw})
+        # The request's credential may have changed in settings during the network call.
+        def redact(value):
+            if isinstance(value, str):
+                return value.replace(token, "••••") if token else value
+            if isinstance(value, list):
+                return [redact(item) for item in value]
+            if isinstance(value, dict):
+                return {key: redact(item) for key, item in value.items() if token != key and (len(token) < 8 or token not in key)}
+            return value
+        result = redact(result)
+        specs = []
+        if status == "completed":
+            for i, item in enumerate(raw.get("artifacts") or []):
+                mime = item.get("mime", item.get("mimeType", "image/png"))
+                require(mime in MIME_EXT, "产物格式无效", 502)
+                index = item.get("index", i)
+                require(type(index) is int and index >= 0 and index not in {a[0] for a in specs},
+                        "产物编号无效", 502)
+                url = service_link(base, item.get("url", item.get("downloadUrl")))
+                require(url == job["statusUrl"]+"/artifacts/"+str(index), "产物地址无效", 502)
+                size = item.get("size")
+                limit = 50*MIB if job["kind"] == "codex" else MAX_ARTIFACT
+                require(size is None or type(size) is int and 0 < size <= limit, "产物超过大小限制", 502)
+                specs.append((index, mime, url, size, limit))
+        if specs:
+            total = sum(a[3] for a in specs) if all(a[3] is not None for a in specs) else 0
+            job.update(status="downloading", stage="正在下载结果", transferBytes=0, transferTotal=total,
+                       statusSince=int(time.time()*1000), result=result)
+            self.save("jobs", self.jobs)
+            snapshot = self.public_job(job)
+            threading.Thread(target=self.download_job, args=(job, token, specs, result), daemon=True).start()
+            return snapshot
+        error = ""
+        if status == "failed":
+            code = (raw.get("error") or {}).get("code") if isinstance(raw.get("error"), dict) else raw.get("code")
+            error = {**STUDIO_ERRORS, "UNAUTHORIZED": ERRORS[401], "WRONG_CREDENTIAL": ERRORS[403],
+                     "BODY_TOO_LARGE": ERRORS[413], "BUSY": ERRORS[429], "NOT_READY": "模型尚未就绪，请稍后重试",
+                     "EXTRACT_FAILED": "视频提取失败，请检查链接或稍后重试",
+                     "TIMED_OUT": "任务处理超时，请缩短素材或稍后重试"}.get(code, "任务处理失败，请检查素材或稍后重试")
+        self.finish_poll(job, status, STAGES.get(response.get("stage"), STAGES[status]), result, [], error)
+        return self.public_job(job)
+
+    def finish_poll(self, job, status, stage, result, artifacts, error=""):
+        result = dict(result, artifacts=artifacts)
+        if error:
+            result["errorMessage"] = error
+        now = int(time.time()*1000)
+        if status != job["status"]:
+            job["statusSince"] = now
+        if status in TERMINAL:
+            job["finished"] = now
+        job.update(status=status, stage=stage, result=result, artifacts=artifacts, errorMessage=error,
+                   transferBytes=0, transferTotal=0)
+        self.save("jobs", self.jobs)
+
+    def download_job(self, job, token, specs, result):
+        artifacts, staged = [], []
+        sizes = [a[3] for a in specs]
+        received = 0
+        try:
+            for pos, (index, mime, url, size, limit) in enumerate(specs):
+                filename = job["localId"]+"-"+str(index)+MIME_EXT[mime]
+                path = self.home/"artifacts"/filename
+                fd, name = tempfile.mkstemp(dir=path.parent, prefix=".download-", suffix=".part")
+                os.close(fd)
+                part = Path(name)
+                staged.append((part, path))
+                def progress(done, total):
+                    if total > 0:
+                        sizes[pos] = total
+                    self.transfer_progress(job, "downloading", received+done,
+                                           sum(sizes) if all(n is not None for n in sizes) else 0)
+                actual = self.transport(url, "GET", token, limit=limit, destination=part, on_download=progress)
+                require(size is None or actual == size, "产物下载不完整", 502)
+                sizes[pos] = actual
+                progress(actual, actual)
+                received += actual
+                artifacts.append(dict(index=index, mime=mime, mimeType=mime, kind=mime.split("/")[0],
+                                      size=actual, filename=filename, url="/media/artifacts/"+filename))
+            with self.lock:
+                if job in self.jobs and job["status"] == "downloading":
+                    for part, path in staged:
+                        os.replace(part, path)
+                    self.finish_poll(job, "completed", "已完成", result, artifacts)
+        except Exception as exc:
+            self.transfer_failed(job, "downloading", "下载失败", exc)
+        finally:
+            for part, _ in staged:
+                part.unlink(missing_ok=True)
+
+    def cancel(self, job):
+        if job["status"] in TRANSFERS:
+            job.update(status="cancelled", stage="已取消", finished=int(time.time()*1000))
+            self.save("jobs", self.jobs)
+        elif job["status"] not in TERMINAL:
+            base, token = self.job_credentials(job)
+            response = self.transport(service_link(base, job["statusUrl"]+"/cancel"), "POST", token, {})
+            if response.get("status") == "cancelled":
+                job.update(status="cancelled", stage="已取消", finished=int(time.time()*1000))
+            else:
+                job.update(stage="已请求取消，等待服务确认")
+            self.save("jobs", self.jobs)
+        return self.public_job(job)
+
+    def artifact(self, source):
+        if isinstance(source, dict):
+            source = source.get("filename", source.get("url"))
+        require(isinstance(source, str), "请选择本地产物")
+        source = source.removeprefix("/media/artifacts/")
+        source = media_name(source)
+        artifact = next((a for job in self.jobs for a in job.get("artifacts", []) if a["filename"] == source), None)
+        require(artifact is not None, "本地产物不存在", 404)
+        return artifact, (self.home/"artifacts"/source).read_bytes()
+
+    def upscale_chain(self, job, body):
+        mode = body.get("mode", "restore")
+        require(mode in MODES, "请选择画质增强模式")
+        artifact = next((a for a in job["artifacts"] if a["kind"] in {"image", "video"}), None)
+        require(artifact is not None, "暂无可增强的产物")
+        a, raw = self.artifact(artifact)
+        kind = a["kind"]
+        return self.media(dict(kind="media", job=dict(capability=kind+"_upscale", profile=mode),
+                               files={kind: dict(mime=a["mime"], data=base64.b64encode(raw).decode())},
+                               engineTag=body.get("engineTag", "media"), taskLabel=body.get("taskLabel", "超清增强"),
+                               workflow=body.get("workflow"), **({"workflowDraft": body["workflowDraft"]} if isinstance(body.get("workflowDraft"), dict) else {})))
+
+    def voice_item(self, body, item_id=None, delete=False):
+        old = next((v for v in self.voices if v["id"] == item_id), None)
+        require(item_id is None or old is not None, "音色不存在", 404)
+        if delete:
+            next_items = [v for v in self.voices if v is not old]
+            self.save("voices", next_items)
+            self.voices = next_items
+            (self.home/"voices"/media_name(old["filename"])).unlink(missing_ok=True)
+            return {"ok": True}
+        item = dict(old or dict(id=uuid.uuid4().hex, transcript="", created=int(time.time()*1000)))
+        item["name"] = nonblank(body.get("name", item.get("name")), "请输入音色名称")
+        transcript = body.get("transcript", item["transcript"])
+        require(isinstance(transcript, str) and len(transcript) <= 1000, "参考音频原文最多 1000 字")
+        item["transcript"] = transcript
+        new_file = None
+        if "mime" in body or "dataBase64" in body:
+            mime = body.get("mime")
+            require(audio_mime(mime), "请选择支持的音频格式")
+            raw = decoded(body.get("dataBase64"), mime, 48*MIB)
+            filename = item["id"]+"-"+uuid.uuid4().hex[:8]+MIME_EXT[mime]
+            new_file = self.home/"voices"/filename
+            atomic(new_file, raw)
+            item.update(mime=mime, size=len(raw), filename=filename, url="/media/voices/"+filename)
+        require("filename" in item, "请添加参考音频")
+        next_items = [item if v is old else v for v in self.voices] if old else [*self.voices, item]
+        try:
+            self.save("voices", next_items)
+        except Exception:
+            if new_file:
+                new_file.unlink(missing_ok=True)
+            raise
+        self.voices = next_items
+        if old and old["filename"] != item["filename"]:
+            (self.home/"voices"/media_name(old["filename"])).unlink(missing_ok=True)
+        return item
+
+    def character_group(self, body, delete=False):
+        name = nonblank(body.get("name"), "请输入 IP 分组名称")
+        groups = self.characters["groups"]
+        if delete:
+            require(name in groups, "分组不存在", 404)
+            require(not any(c["group"] == name for c in self.characters["items"]), "请先移除分组内的角色")
+            groups.remove(name)
+        elif name not in groups:
+            groups.append(name)
+        self.save("characters", self.characters)
+        return self.characters
+
+    def character_item(self, body, item_id=None, delete=False):
+        items = self.characters["items"]
+        old = next((c for c in items if c["id"] == item_id), None)
+        require(item_id is None or old is not None, "角色不存在", 404)
+        if delete:
+            items.remove(old)
+            self.save("characters", self.characters)
+            (self.home/"characters"/old["filename"]).unlink(missing_ok=True)
+            return self.characters
+        item = dict(old or {"id": uuid.uuid4().hex, "prompt": "", "sourceEngine": "import"})
+        for key in ("name", "group", "prompt", "sourceEngine"):
+            if key in body:
+                require(isinstance(body[key], str))
+                item[key] = body[key].strip()
+        nonblank(item.get("name"), "请输入角色名称")
+        require(item.get("group") in self.characters["groups"], "请选择 IP 分组")
+        if "fromArtifact" in body or "dataBase64" in body:
+            if "fromArtifact" in body:
+                a, raw = self.artifact(body["fromArtifact"])
+                mime = a["mime"]
+            else:
+                mime = body.get("mime")
+                raw = decoded(body["dataBase64"], mime)
+            require(mime.startswith("image/"), "请选择角色图片")
+            filename = item["id"]+"-"+uuid.uuid4().hex[:8]+MIME_EXT[mime]
+            atomic(self.home/"characters"/filename, raw)
+            item.update(filename=filename, mime=mime, url="/media/characters/"+filename)
+        require("filename" in item, "请添加角色图片")
+        if old:
+            items[items.index(old)] = item
+        else:
+            items.append(item)
+        self.save("characters", self.characters)
+        if old and old["filename"] != item["filename"]:
+            (self.home/"characters"/old["filename"]).unlink(missing_ok=True)
+        return item
+
+    def trim_video(self, body):
+        ffmpeg = resolve_ffmpeg()
+        if not ffmpeg:
+            return {"available": False}
+        mime = body.get("mime", "video/mp4")
+        require(mime in {"video/mp4", "video/webm", "video/quicktime"}, "请选择视频文件")
+        raw = decoded(body.get("dataBase64"), mime)
+        start, end = float(body.get("startSec", 0)), float(body.get("endSec", 0))
+        mode = body.get("studioMode")
+        # Legacy callers without a mode retain the stricter preset.
+        if mode is None and body.get("studio") is True:
+            mode = "wan_refine"
+        require(mode is None or mode in {"swap", "refine", "wan_refine", "upscale"}, "视频模式无效")
+        seconds, frames, pixels, edge = video_limits(self.catalogs.get("mediaCatalog"), mode)
+        require(0 <= start < end <= start+seconds, "请选择符合帧数限制的视频区间")
+        duration = end - start
+        # Leave room for audio/container overhead even for a full five-minute export.
+        bitrate = min(4_000_000, max(32_000, int(MAX_TRIM_VIDEO * 8 * .85 / duration - 128_000)))
+        with tempfile.TemporaryDirectory(dir=self.home) as tmp:
+            inp, out = Path(tmp)/"input", Path(tmp)/"output.mp4"
+            inp.write_bytes(raw)
+            # Bound both edges and total pixels, preserving aspect ratio and even dimensions.
+            scale = f"min(1,min({edge}/max(iw,ih),sqrt({pixels}/(iw*ih))))"
+            cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
+                   "-ss", str(start), "-f", "matroska" if mime == "video/webm" else "mov",
+                   "-i", str(inp), "-t", str(end-start), "-map", "0:v:0",
+                   "-map", "0:a:0?", "-vf", f"scale='max(2,trunc(iw*{scale}/2)*2)':'max(2,trunc(ih*{scale}/2)*2)',fps=24",
+                   "-frames:v", str(frames), "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+                   "-b:v", str(bitrate), "-maxrate", str(bitrate), "-bufsize", str(2*bitrate), "-c:a", "aac", "-b:a", "128k",
+                   "-movflags", "+faststart", str(out)]
+            try:
+                subprocess.run(cmd, check=True, timeout=900, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                require(0 < out.stat().st_size <= MAX_TRIM_VIDEO, "裁剪后视频仍然过大")
+                return dict(available=True, mime="video/mp4", dataBase64=base64.b64encode(out.read_bytes()).decode())
+            except (OSError, subprocess.SubprocessError):
+                raise Error("视频裁剪失败，请检查格式或缩短区间") from None
+
+    def asr_status(self):
+        sensevoice = self.asr.status()
+        streaming = self.streaming.model.status()
+        return dict(sensevoice, sensevoice=sensevoice, streaming=streaming,
+                    streamingNativeAvailable=streaming["nativeAvailable"])
+
+    def voice_status(self):
+        return dict(asr=self.asr_status(), polish=self.polish.status())
+
+    def local_asr(self, method, path, body):
+        try:
+            if method == "GET" and path == "/api/local/asr/status":
+                return self.asr_status()
+            if method == "POST" and path == "/api/local/asr/warmup":
+                return self.streaming.warmup(body.get("language", "zh"))
+            if path.startswith("/api/local/asr/streaming/"):
+                if method == "POST" and path.endswith("/download"):
+                    self.streaming.model.start_download()
+                elif method == "POST" and path.endswith("/cancel"):
+                    self.streaming.model.cancel_download()
+                elif method == "DELETE" and path.endswith("/model"):
+                    self.streaming.delete_model()
+                else:
+                    raise Error("接口不存在", 404)
+                return self.asr_status()
+            if method == "POST" and path.startswith("/api/local/asr/stream/"):
+                action = path.rsplit("/", 1)[-1]
+                if action == "start":
+                    return dict(sessionId=self.streaming.start_session(body.get("language", "zh")))
+                sid = body.get("sessionId")
+                require(isinstance(sid, str) and re.fullmatch(r"[a-f0-9]{32}", sid), "语音会话无效")
+                if action == "chunk":
+                    pcm = decoded(body.get("dataBase64"), "audio/wav", 64000)
+                    return self.streaming.feed_chunk(sid, pcm)
+                if action == "finish":
+                    return self.streaming.finish_session(sid)
+                if action == "cancel":
+                    return self.streaming.cancel_session(sid)
+            if method == "POST" and path == "/api/local/asr/download":
+                self.asr.start_download()
+                return self.asr_status()
+            if method == "POST" and path == "/api/local/asr/cancel":
+                self.asr.cancel_download()
+                return self.asr_status()
+            if method == "DELETE" and path == "/api/local/asr/model":
+                self.asr.delete_model()
+                return self.asr_status()
+            if method == "POST" and path == "/api/local/asr/transcribe":
+                mime = body.get("mime")
+                require(isinstance(mime, str) and mime in AUDIO_FORMATS, "请选择支持的音频格式")
+                save = body.get("saveToHistory", False)
+                require(isinstance(save, bool), "任务保存参数无效")
+                task_label = body.get("taskLabel", "离线语音识别")
+                require(isinstance(task_label, str) and len(task_label) <= 200, "任务名称无效")
+                language = body.get("language", "zh")
+                require(language in ("zh", "auto"), "语音识别语言无效")
+                audio = decoded(body.get("dataBase64"), mime)
+                result = self.asr.transcribe_bytes(audio, mime, language)
+                if body.get("autoPolish") is True:
+                    polished = self.polish.polish(result["text"])
+                    result.update(rawText=polished["rawText"], text=polished["polishedText"],
+                                  polishSeconds=polished["seconds"], polishEngine=polished["engine"])
+                if save:
+                    local_id = uuid.uuid4().hex
+                    job = dict(localId=local_id, jobId=local_id, kind="local_asr", engine="media",
+                               engineTag="media", status="completed", stage="已完成", result=result,
+                               artifacts=[], references=[self.store_ref(local_id, 0, "audio", mime, audio)],
+                               created=int(time.time()*1000), autoPolish=body.get("autoPolish") is True,
+                               taskLabel=task_label, model=result["engine"], errorMessage="", promptPreview="")
+                    with self.lock:
+                        self.jobs.insert(0, job)
+                        self.trim()
+                    return dict(result, localId=local_id)
+                return result
+        except AsrError as exc:
+            raise Error(str(exc)) from None
+        raise Error("接口不存在", 404)
+
+    def local_voice(self, method, path, body):
+        try:
+            if method == "GET" and path == "/api/local/voice-pack/status":
+                return self.voice_status()
+            if method == "POST" and path == "/api/local/voice-pack/download-all":
+                for model in (self.asr, self.streaming.model, self.polish):
+                    if model.native_available():
+                        model.start_download()
+                return self.voice_status()
+            if method == "POST" and path == "/api/local/polish/download":
+                return self.polish.start_download()
+            if method == "POST" and path == "/api/local/polish/cancel":
+                return self.polish.cancel_download()
+            if method == "DELETE" and path == "/api/local/polish/model":
+                return self.polish.delete_model()
+            if method == "POST" and path == "/api/local/polish/warmup":
+                return self.polish.warmup()
+            if method == "POST" and path == "/api/local/polish/run":
+                return self.polish.polish(body.get("text"), body.get("mode", "auto"))
+        except AsrError as exc:
+            raise Error(str(exc)) from None
+        raise Error("接口不存在", 404)
+
+    def dispatch(self, method, path, body):
+        if path.startswith("/api/local/asr/"):
+            return self.local_asr(method, path, body)
+        if path.startswith(("/api/local/polish/", "/api/local/voice-pack/")):
+            return self.local_voice(method, path, body)
+        if method == "GET" and path == "/api/state":
+            return self.state()
+        if method == "POST":
+            if path.startswith("/api/settings/"):
+                slot = path.rsplit("/", 1)[-1]
+                if slot in {"codex","media","llm","storage"}:
+                    return self.settings(slot, body)
+            if path in {"/api/codex/refresh","/api/media/refresh","/api/llm/refresh"}:
+                return self.refresh(path.split("/")[2], body.get("force") is True)
+            if path == "/api/codex/submit":
+                return self.codex(body)
+            if path == "/api/media/submit":
+                return self.media(body)
+            if path == "/api/media/extract":
+                return self.extract(body)
+            if path == "/api/jobs/clear":
+                for job in list(self.jobs):
+                    self.remove(job)
+                self.save("jobs", self.jobs)
+                return self.state()
+            if path == "/api/local/trim-video":
+                return self.trim_video(body)
+        match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})(?:/(poll|cancel|retry|upscale-chain|workflow-done))?", path)
+        if match:
+            job = self.find(match[1])
+            if method == "DELETE" and not match[2]:
+                self.remove(job)
+                self.save("jobs", self.jobs)
+                return {"ok": True}
+            if method == "POST":
+                if match[2] == "retry":
+                    return self.retry(job, body)
+                if match[2] == "poll":
+                    return self.poll(job)
+                if match[2] == "cancel":
+                    return self.cancel(job)
+                if match[2] == "upscale-chain":
+                    return self.upscale_chain(job, body)
+                if match[2] == "workflow-done":
+                    job.pop("workflow", None)
+                    self.save("jobs", self.jobs)
+                    return self.public_job(job)
+        if path == "/api/voices" and method == "POST":
+            return self.voice_item(body)
+        voice_match = re.fullmatch(r"/api/voices/([a-f0-9]{32})", path)
+        if voice_match and method in {"PUT", "DELETE"}:
+            return self.voice_item(body, voice_match[1], method == "DELETE")
+        if path == "/api/characters/groups" and method in {"POST", "DELETE"}:
+            return self.character_group(body, method == "DELETE")
+        if path == "/api/characters/items" and method == "POST":
+            return self.character_item(body)
+        match = re.fullmatch(r"/api/characters/items/([a-f0-9]{32})", path)
+        if match and method in {"PUT", "DELETE"}:
+            return self.character_item(body, match[1], method == "DELETE")
+        raise Error("接口不存在", 404)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PrismDesktop"
+    sys_version = ""
+    timeout = 180
+
+    def log_message(self, *args):
+        # Request paths, headers, errors and upstream responses are not logged.
+        pass
+
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob: data:; media-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+        super().end_headers()
+
+    def guard(self):
+        port = self.server.actual_port
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if port == 80:
+            allowed |= {"127.0.0.1", "localhost"}
+        host = self.headers.get("Host", "")
+        require(len(self.headers.get_all("Host", [])) == 1 and host.lower() in allowed,
+                "仅允许本机访问", 403)
+        origins = self.headers.get_all("Origin", [])
+        require(not origins or (len(origins) == 1 and origins[0] == "http://"+host),
+                "拒绝跨站请求", 403)
+        require(self.headers.get("Sec-Fetch-Site") not in {"cross-site", "same-site"},
+                "拒绝跨站请求", 403)
+
+    def json_reply(self, value, status=200):
+        raw = pack_json(value)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(raw)
+
+    def body(self):
+        require(not self.headers.get("Transfer-Encoding"), "不支持分块上传")
+        require(len(self.headers.get_all("Content-Length", [])) <= 1, "请求格式无效")
+        length = int(self.headers.get("Content-Length", "0"))
+        require(0 <= length <= MAX_BODY, "上传内容过大", 413)
+        if length or self.headers.get("Content-Type"):
+            require(self.headers.get_content_type() == "application/json", "仅接受 JSON 请求", 415)
+        if not length:
+            return {}
+        data = json.loads(self.rfile.read(length))
+        require(isinstance(data, dict))
+        return data
+
+    def file_reply(self, path, mime, ranges=False):
+        require(path.is_file() and not path.is_symlink(), "文件不存在", 404)
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            start, end, status = 0, size-1, 200
+            requested = self.headers.get("Range") if ranges else None
+            if requested:
+                m = re.fullmatch(r"bytes=(\d*)-(\d*)", requested)
+                try:
+                    require(m and (m[1] or m[2]))
+                    if m[1]:
+                        start, end = int(m[1]), min(end, int(m[2])) if m[2] else end
+                    else:
+                        start = max(0, size-int(m[2]))
+                    require(0 <= start <= end < size)
+                except (Error, ValueError):
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                status = 206
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(end-start+1))
+            if ranges:
+                self.send_header("Accept-Ranges", "bytes")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            stream.seek(start)
+            remaining = end-start+1
+            while remaining:
+                chunk = stream.read(min(65536, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+    def handle_request(self):
+        try:
+            self.guard()
+            path = urllib.parse.urlsplit(self.path).path
+            store = self.server.store
+            if path.startswith("/api/"):
+                body = self.body() if self.command in {"POST","PUT","DELETE"} else {}
+                if path.startswith(("/api/local/asr/", "/api/local/polish/", "/api/local/voice-pack/")):
+                    # Model I/O and inference have their own locks. Keep status,
+                    # cancellation, and the rest of the workbench responsive.
+                    result = store.dispatch(self.command, path, body)
+                    with store.lock:
+                        result = store.scrub(result)
+                elif self.command == "POST" and re.fullmatch(r"/api/jobs/[a-f0-9]{32}/poll", path):
+                    with store.lock:
+                        job = store.find(path.split("/")[3])
+                    result = store.scrub(store.poll(job))
+                else:
+                    with store.lock:
+                        result = store.scrub(store.dispatch(self.command, path, body))
+                        if path == "/api/state" and self.server.native:
+                            result["nativeDesktop"] = True
+                self.json_reply(result, 202 if isinstance(result, dict) and result.get("status") == "uploading"
+                                and not path.endswith("/poll") else 200)
+                return
+            require(self.command in {"GET","HEAD"}, "接口不存在", 404)
+            m = re.fullmatch(r"/media/(artifacts|references|characters|voices)/([^/]+)", path)
+            if m:
+                name = media_name(m[2])
+                p = store.home/m[1]/name
+                mime = next((k for k, v in MIME_EXT.items() if v == p.suffix.lower()), None)
+                # The extension is server-generated. For ambiguous webm files look up metadata.
+                if p.suffix == ".webm":
+                    for j in store.jobs:
+                        for a in j.get("artifacts", [])+j.get("references", []):
+                            if a.get("filename") == name:
+                                mime = a["mime"]
+                if m[1] == "voices":
+                    mime = next((v["mime"] for v in store.voices if v["filename"] == name), None)
+                    require(audio_mime(mime), "文件格式无效", 404)
+                require(mime, "文件格式无效", 404)
+                self.file_reply(p, mime, True)
+                return
+            name = path.removeprefix("/") or "index.html"
+            if name in {"vendor/katex/katex.min.js", "vendor/katex/katex.min.css", "vendor/katex/LICENSE"} or re.fullmatch(r"vendor/katex/fonts/KaTeX_[A-Za-z0-9-]+\.woff2", name):
+                require(self.command in {"GET", "HEAD"}, "请求方法无效", 405)
+                mime = {".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+                        ".woff2": "font/woff2", "": "text/plain; charset=utf-8"}[Path(name).suffix]
+                self.file_reply(STATIC/name, mime)
+                return
+            require(name in {"index.html","styles.css","app.js","audio-worklet.js","manifest.json","icon.svg","icon-192.png","icon-512.png","sw.js"},
+                    "页面不存在", 404)
+            content_types = {".html":"text/html; charset=utf-8", ".js":"text/javascript; charset=utf-8",
+                             ".css":"text/css; charset=utf-8", ".json":"application/manifest+json",
+                             ".svg":"image/svg+xml", ".png":"image/png"}
+            self.file_reply(STATIC/name, "application/javascript; charset=utf-8" if name == "audio-worklet.js" else content_types[Path(name).suffix])
+        except Error as exc:
+            self.json_reply({"error": str(exc)}, exc.status)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            self.json_reply({"error": "请求格式无效，请检查输入"}, 400)
+        except Exception:
+            self.json_reply({"error": "本地处理失败，请检查存储和连接后重试"}, 500)
+
+    do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = handle_request
+
+
+class DesktopServer(ThreadingHTTPServer):
+    def __init__(self, address, home=None, transport=exchange, *, native=False):
+        require(address[0] == "127.0.0.1", "仅允许绑定 127.0.0.1")
+        self.store = Store(home if home is not None else data_home(), transport)
+        self.native = native
+        super().__init__(address, Handler)
+        self.actual_port = self.server_address[1]
+
+    def server_close(self):
+        self.store.streaming.close()
+        self.store.polish.close()
+        self.store.asr.close()
+        super().server_close()
+
+
+def data_home():
+    return Path(os.environ.get("PRISM_DESKTOP_HOME", Path.home()/".prism-task-desktop")).expanduser()
+
+
+def make_server(home, port=8787, host="127.0.0.1", transport=exchange):
+    return DesktopServer((host, port), home, transport)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Prism Task Desktop")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--no-open", action="store_true")
+    args = parser.parse_args()
+    if args.host != "127.0.0.1":
+        parser.error("仅允许绑定 127.0.0.1")
+    try:
+        with make_server(data_home(), args.port, args.host) as server:
+            url = f"http://127.0.0.1:{server.server_port}"
+            print("Prism Task Desktop: "+url, flush=True)
+            if not args.no_open:
+                threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+    except OSError:
+        parser.exit(1, "无法启动本机服务，请检查端口与数据目录。\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1333 @@
+// Optional dependency-free Node smoke tests for the vanilla frontend.
+// These exercise rendering logic and pure workflow contracts, not browser APIs.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+class Element {
+  constructor(tag) {
+    this.tagName = tag;
+    this.children = [];
+    this.style = {};
+    this.classList = {add(){},remove(){}};
+    this.value = '';
+    this.listeners = {};
+    this.attributes = {};
+    this.isConnected = true;
+    this.offsetHeight = 116;
+  }
+  set innerHTML(_) { throw Error('Unsafe HTML sink'); }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.children = children; }
+  setAttribute(name,value) { this.attributes[name]=String(value); }
+  setPointerCapture() {}
+  addEventListener(name, handler) {
+    const previous=this.listeners[name];
+    this.listeners[name]=previous?e=>{previous(e);return handler(e);}:handler;
+  }
+  focus(){context.document.activeElement=this;this.listeners.focus?.();}
+  setSelectionRange(start,end){this.selectionStart=start;this.selectionEnd=end;}
+  closest(tag){return this.tagName===tag?this:null;}
+  querySelector(tag) {
+    const tags = tag.split(',').map(t=>t.trim());
+    if (tags.includes(this.tagName)) return this;
+    for (const c of this.children) {
+      const found = c.querySelector?.(tag);
+      if (found) return found;
+    }
+    return null;
+  }
+  showModal(){this.open=true;}
+  close(){this.open=false;this.onclose?.();}
+  get lastChild() { return this.children.at(-1); }
+  text() { return [this.textContent||'',...this.children.map(c=>c.text?.()||'')].join(' '); }
+}
+const ids = new Map();
+const byId=id=>{if(!ids.has(id))ids.set(id,new Element('div'));return ids.get(id);};
+byId('connection').append(new Element('span'));
+const documentListeners=new Map();
+const context = vm.createContext({
+  document: {createElement: tag=>new Element(tag), getElementById:byId,
+    querySelector:()=>new Element('a'),
+    addEventListener(name,fn){if(!documentListeners.has(name))documentListeners.set(name,new Set());documentListeners.get(name).add(fn);},
+    removeEventListener(name,fn){documentListeners.get(name)?.delete(fn);}},
+  navigator:{}, window:{location:{origin:'http://127.0.0.1:1234',href:'http://127.0.0.1:1234/'}}, URL, crypto:require('node:crypto').webcrypto,
+  setInterval(){}, clearInterval(){}, setTimeout(){}, clearTimeout(){}, Blob,
+  fetch: async()=>({ok:true,json:async()=>({
+    config:{hasCodexToken:true,hasMediaToken:true,hasStudioToken:true,llmReuseMedia:true},
+    jobs:[],characters:{groups:[],items:[]},storageBytes:0
+  })})
+});
+context.XMLHttpRequest=class {
+  upload={};
+  open(method,url){this.method=method;this.url=url;}
+  setRequestHeader(){}
+  async send(body){
+    this.upload.onprogress?.({lengthComputable:true,loaded:45,total:100});
+    try{
+      const response=await context.fetch(this.url,{method:this.method,body});
+      this.status=response.ok?202:400;this.responseText=JSON.stringify(await response.json());this.onload();
+    }catch{this.onerror();}
+  }
+};
+const source=fs.readFileSync(path.join(__dirname,'static','app.js'),'utf8');
+vm.runInContext(source,context);
+const run=code=>vm.runInContext(code,context);
+
+test('all top-level pages, engines and media task composers render', async()=>{
+  await new Promise(resolve=>setImmediate(resolve));
+  for(const code of [
+    "page='create';engine='codex';render();",
+    "page='create';engine='llm';render();",
+    "page='create';engine='media';for(const t of Object.keys(taskNames).filter(t=>t!=='extract')){mediaTask=t;render();}",
+    "mediaTask='video.studio';for(const mode of ['swap','refine','wan_refine','upscale']){draft(mediaTask).mode=mode;render();}",
+    "page='workflows';for(const t of ['director','kids','script']){workflowTab=t;render();}",
+    "page='workflows';workflowTab='kids';kids.tab='story';render();",
+    "page='history';render();",
+    "page='settings';render();"
+  ]) assert.doesNotThrow(()=>run(code),code);
+  assert.match(byId('workspace').text(),/作品保留策略/);
+});
+
+test('H3 plans always meet the frame lattice and budget',()=>{
+  for(let seconds of [5,10,20,30,60,180,300,600])for(let count of [0,1,2,6,60,120]){
+    const frames=Array.from(run('planFrames('+seconds+','+count+')'));
+    assert.ok(frames.length>=1&&frames.length<=120);
+    if(count)assert.equal(frames.length,count);
+    assert.ok(frames.every(f=>f>=39&&f<=243&&(f-5)%17===0));
+    assert.ok(frames.reduce((a,b)=>a+b,0)<=14400);
+  }
+});
+
+test('script parser handles fenced JSON, role names and plain-text scenes',()=>{
+  const raw='前言\n```json\n{"title":"森林","shots":[{"prompt":"小鹿跑过森林","frames":243,"characters":["小鹿"]},{"prompt":"森林","frames":243},{"prompt":"<Picture 1>","frames":243}]}\n```';
+  const result=run('parseScript('+JSON.stringify(raw)+',[{id:"deer",name:"小鹿"}],20)');
+  assert.ok(result.structured);
+  assert.equal(result.shots[0].characterIds[0],'deer');
+  assert.equal(result.shots[2].characterIds[0],'deer');
+  assert.ok(result.shots.reduce((n,s)=>n+s.frames,0)<=14400);
+  const plain=run('parseScript("镜头 1：小鹿跑\\n\\n镜头 2：森林全景",[{id:"deer",name:"小鹿"}],10)');
+  assert.equal(plain.structured,false);
+  assert.equal(plain.shots.length,2);
+  assert.equal(plain.shots[0].characterIds[0],'deer');
+});
+
+test('model profile, slot and authorization defaults match Android',()=>{
+  assert.equal(run('profileName("text_to_image","flux")'),'FLUX.3');
+  assert.equal(run('profileName("reference_video","depth")'),'H3 + Depth');
+  assert.equal(run('draft("video.studio").algorithm'),'v4');
+  assert.equal(run('draft("video.studio").variant'),'1a');
+  assert.equal(run('draft("video.studio").consent'),false);
+  assert.equal(run('allowedSlots("reference_video",{profile:"h3"}).length'),6);
+  assert.equal(run('allowedSlots("video.studio",{mode:"refine"}).includes("audio_source")'),true);
+  assert.equal(run('validWan(81,true)'),true);
+  assert.equal(run('validWan(85,true)'),false);
+  assert.equal(run('validDimensions(832,480)'),true);
+  assert.equal(run('validDimensions(1536,1536)'),false);
+});
+
+test('native download uses the save bridge; browser download stays a link',async()=>{
+  const link=run('download({url:"/media/artifacts/example.mp4",filename:"example.mp4"})');
+  let prevented=false, calls=[];
+  const event={preventDefault(){prevented=true;}};
+  await link.listeners.click(event);
+  assert.equal(prevented,false);
+  context.window.pywebview={api:{
+    save_file:async(...args)=>{calls.push(args);return {ok:true,cancelled:true};},
+    open_data_dir:async()=>({ok:true})
+  }};
+  try{
+    await link.listeners.click(event);
+    assert.equal(prevented,true);
+    assert.deepEqual(calls,[['/media/artifacts/example.mp4','example.mp4']]);
+    assert.match(run('settingsView().text()'),/打开本机数据目录/);
+  }finally{delete context.window.pywebview;}
+});
+
+test('offline ASR model is the default and download status is rendered independently',()=>{
+  run("state.asr={nativeAvailable:true,downloaded:true,downloading:false,progress:100};state.ffmpegAvailable=true;state.ffmpegSource='bundled';draft('asr').profile='';mediaTask='asr';page='create';engine='media';render();");
+  assert.equal(run("draft('asr').profile"),'sensevoice-small-int8');
+  assert.match(byId('workspace').text(),/离线极速 · SenseVoice-Small/);
+  assert.match(byId('workspace').text(),/云端 · Paraformer/);
+  assert.match(byId('workspace').text(),/模型已就绪/);
+  run("updateAsr({nativeAvailable:true,downloaded:false,downloading:true,progress:42,downloadedBytes:42,totalBytes:100})");
+  assert.match(byId('workspace').text(),/42%/);
+  assert.match(byId('workspace').text(),/取消下载/);
+  run("updateAsr({nativeAvailable:true,downloaded:false,downloading:false,progress:0})");
+  assert.match(byId('workspace').text(),/下载离线语音模型/);
+  assert.match(run('settingsView().text()'),/本机视频裁剪 \(ffmpeg\)：已内置可用/);
+});
+
+test('local ASR submits directly to the local API without any gateway',async()=>{
+  const oldFetch=context.fetch;
+  const calls=[];
+  context.fetch=async(url,options)=>{calls.push([url,JSON.parse(options.body)]);return {ok:true,json:async()=>({text:'你好',engine:'sensevoice-small-int8',localId:'fixture'})};};
+  context.FileReader=class{readAsDataURL(){this.result='data:audio/wav;base64,Zml4dHVyZQ==';this.onload();}};
+  try{
+    const result=await run("state.asr={nativeAvailable:true,downloaded:true};submitMedia('asr',{profile:LOCAL_ASR,slots:{audio:{mime:'audio/wav',blob:{type:'audio/wav'}}}})");
+    assert.equal(result.text,'你好');
+    assert.equal(calls.length,1);
+    assert.equal(calls[0][0],'/api/local/asr/transcribe');
+    assert.deepEqual(calls[0][1],{mime:'audio/wav',dataBase64:'Zml4dHVyZQ==',saveToHistory:true,taskLabel:'离线语音识别'});
+  }finally{context.fetch=oldFetch;delete context.FileReader;}
+});
+
+test('voice suite displays all three model statuses and availability',()=>{
+  run("updateVoicePack({asr:{nativeAvailable:true,downloaded:true,streaming:{nativeAvailable:true,downloading:true,progress:55,totalBytes:200,downloadedBytes:110}},polish:{nativeAvailable:true,downloaded:false,totalBytes:400}})");
+  const panel=run('voicePackPanel().text()');
+  assert.match(panel,/Zipformer/);
+  assert.match(panel,/SenseVoice-Small/);
+  assert.match(panel,/Qwen3-0.6B/);
+  assert.match(panel,/55%/);
+  assert.match(panel,/一键下载全套端侧语音模型/);
+  assert.equal(run('voiceReady()'),true);
+});
+
+test('voice modal streams PCM, edits and copies each transcript, toggles and inserts/replaces',async()=>{
+  const oldFetch=context.fetch,oldInterval=context.setInterval,calls=[],tracks=[],inserted=[],constraints=[],modules=[];
+  const find=(node,caption)=>node.textContent===caption?node:node.children.map(c=>find(c,caption)).find(Boolean);
+  const byClass=(node,cls)=>node.className===cls?node:node.children.map(c=>byClass(c,cls)).find(Boolean);
+  let processor,flush,granted=false,now=10000;
+  context.Date=class extends Date{static now(){return now;}};
+  context.setInterval=(fn,ms)=>{if(ms===120)flush=fn;};
+  const storage=new Map([['prism.voice.mic','mic-2']]);
+  context.localStorage={getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)};
+  context.navigator.mediaDevices={
+    enumerateDevices:async()=>[{kind:'audioinput',deviceId:'mic-1',label:granted?'Laptop Mic':''},
+      {kind:'audioinput',deviceId:'mic-2',label:granted?'USB Mic':''},{kind:'audiooutput',deviceId:'speaker',label:'Speaker'}],
+    getUserMedia:async options=>{constraints.push(options);granted=true;return {getTracks:()=>[{stop:()=>tracks.push('stopped')}],getAudioTracks:()=>[{label:'Laptop Mic'}]};}
+  };
+  context.window.AudioContext=context.AudioContext=class{
+    constructor(){this.sampleRate=16000;this.destination={};this.audioWorklet={addModule:async path=>modules.push(path)};}
+    createMediaStreamSource(){return {connect(){}};}
+    createGain(){return {gain:{},connect(){}};}
+    createScriptProcessor(){return processor={connect(){},disconnect(){}};}
+    async resume(){} async close(){}
+  };
+  context.AudioWorkletNode=class{
+    constructor(ctx,name){assert.equal(name,'prism-mic');this.port={};processor=this;}
+    connect(){} disconnect(){}
+  };
+  context.FileReader=class{readAsDataURL(blob){blob.arrayBuffer().then(data=>{this.result='data:application/octet-stream;base64,'+Buffer.from(data).toString('base64');this.onload();});}};
+  context.insertVoice=(...args)=>inserted.push(args);
+  context.fetch=async(url,options)=>{
+    calls.push([url,options.body?JSON.parse(options.body):null]);
+    const data=url.endsWith('/start')?{sessionId:'fixture'}:url.endsWith('/chunk')?{committedText:'你好。',partialText:'世界'}:
+      url.endsWith('/finish')?{rawText:'嗯你好世界',ruleCleanedText:'你好世界',seconds:.08}:
+      url.endsWith('/run')?{polishedText:'你好世界。',seconds:.41,engine:'qwen3-0.6b'}:
+      {asr:{nativeAvailable:true,downloaded:true,streaming:{nativeAvailable:true,downloaded:true}},polish:{nativeAvailable:true,downloaded:true}};
+    return {ok:true,json:async()=>data};
+  };
+  try{
+    run("state.asr={nativeAvailable:true,downloaded:true,streaming:{nativeAvailable:true,downloaded:true}};state.polish={nativeAvailable:true,downloaded:true};dictate(insertVoice)");
+    const modal=byId('dialog');
+    const editor=byClass(modal,'voice-editor'),live=byClass(modal,'voice-transcript');
+    assert.equal(editor.hidden,false);assert.equal(live.hidden,true);
+    await new Promise(resolve=>setImmediate(resolve));
+    const mic=byClass(modal,'voice-mic'),language=byClass(modal,'voice-language'),warning=byClass(modal,'voice-silent-warning');
+    assert.equal(mic.value,'mic-2');
+    assert.equal(language.value,'zh');
+    mic.value='mic-1';mic.onchange();
+    assert.equal(storage.get('prism.voice.mic'),'mic-1');
+    language.value='auto';await language.onchange();
+    await find(modal,'开始说话').listeners.click();
+    assert.equal(editor.hidden,true);assert.equal(live.hidden,false);
+    assert.equal(constraints[0].audio.deviceId.exact,'mic-1');
+    assert.equal(constraints[0].audio.echoCancellation,true);
+    assert.equal(constraints[0].audio.noiseSuppression,true);
+    assert.equal(constraints[0].audio.autoGainControl,true);
+    assert.equal(constraints[0].audio.channelCount,1);
+    assert.deepEqual(modules,['/audio-worklet.js']);
+    assert.match(modal.text(),/当前麦克风：Laptop Mic/);
+    assert.match(mic.text(),/USB Mic/);
+    assert.equal(calls.find(c=>c[0].endsWith('/start'))[1].language,'auto');
+    assert.equal(warning.hidden,true);
+    now+=2600;flush();
+    assert.equal(warning.hidden,false);
+    assert.match(warning.textContent,/未检测到麦克风声音/);
+    processor.port.onmessage({data:new Float32Array(3520).fill(.5)});
+    flush();
+    assert.equal(warning.hidden,true);
+    assert.equal(byClass(modal,'voice-level-fill').style.width,'50%');
+    await find(modal,'停止').listeners.click();
+    const paths=calls.map(c=>c[0]);
+    assert.ok(paths.includes('/api/local/asr/warmup'));
+    assert.ok(paths.includes('/api/local/polish/warmup'));
+    assert.deepEqual(calls.filter(c=>c[0].endsWith('/asr/warmup')).map(c=>c[1].language),['zh','auto']);
+    assert.ok(paths.indexOf('/api/local/asr/stream/chunk')<paths.indexOf('/api/local/asr/stream/finish'));
+    assert.ok(paths.indexOf('/api/local/asr/stream/finish')<paths.indexOf('/api/local/polish/run'));
+    const pcm=Buffer.from(calls.find(c=>c[0].endsWith('/chunk'))[1].dataBase64,'base64');
+    assert.equal(pcm.length,7040);assert.equal(pcm.readInt16LE(0),16383);
+    assert.match(modal.text(),/终稿 0.08s · 优化 0.41s/);
+    assert.equal(editor.hidden,false);assert.equal(live.hidden,true);assert.equal(editor.value,'你好世界。');
+    const copies=[];context.navigator.clipboard={writeText:async text=>copies.push(text)};
+    editor.value='优化后的手工编辑';editor.listeners.input();
+    await find(modal,'复制').listeners.click();
+    assert.deepEqual(copies,['优化后的手工编辑']);
+    await find(modal,'恢复原文').listeners.click();
+    assert.equal(editor.value,'嗯你好世界');
+    editor.value='原文手工修订';editor.listeners.input();
+    await find(modal,'查看优化版').listeners.click();
+    assert.equal(editor.value,'优化后的手工编辑');
+    await find(modal,'恢复原文').listeners.click();
+    assert.equal(editor.value,'原文手工修订');
+    await find(modal,'替换提示词').listeners.click();
+    assert.deepEqual(inserted,[['原文手工修订',true]]);
+    run('dictate(insertVoice)');
+    const manual=byClass(modal,'voice-editor'),insert=find(modal,'一键插入提示词');
+    assert.equal(insert.disabled,true);
+    manual.value='   ';manual.listeners.input();assert.equal(insert.disabled,true);
+    manual.value='手动输入';manual.listeners.input();assert.equal(insert.disabled,false);
+    await insert.listeners.click();
+    assert.deepEqual(inserted,[['原文手工修订',true],['手动输入']]);
+    assert.equal(tracks.length,1);
+  }finally{
+    context.fetch=oldFetch;context.setInterval=oldInterval;delete context.Date;delete context.localStorage;delete context.AudioWorkletNode;
+    delete context.FileReader;delete context.AudioContext;delete context.window.AudioContext;delete context.navigator.mediaDevices;delete context.navigator.clipboard;
+  }
+});
+
+test('worklet forwards copied mono samples and fallback graph stays live',async()=>{
+  let registered,posted;
+  const worklet=fs.readFileSync(path.join(__dirname,'static','audio-worklet.js'),'utf8');
+  vm.runInNewContext(worklet,{Float32Array,AudioWorkletProcessor:class{constructor(){this.port={postMessage:(frame,transfer)=>{posted={frame,transfer};}};}},
+    registerProcessor:(name,ctor)=>{assert.equal(name,'prism-mic');registered=ctor;}});
+  const node=new registered(),frame=new Float32Array([.1,.2]);
+  assert.equal(node.process([[frame]]),true);
+  assert.notEqual(posted.frame,frame);
+  assert.deepEqual(posted.frame,frame);
+  assert.equal(posted.transfer[0],posted.frame.buffer);
+  let fallback,gain,received;
+  context.fakeMicCtx={destination:{},createMediaStreamSource:()=>({connect(){}}),
+    createGain:()=>gain={gain:{},connect(){}},createScriptProcessor:()=>fallback={connect(){}}};
+  context.receiveFrame=x=>received=x;
+  try{
+    await run('micProcessor(fakeMicCtx,{},receiveFrame)');
+    assert.equal(gain.gain.value,1e-6);
+    fallback.onaudioprocess({inputBuffer:{getChannelData:()=>frame}});
+    assert.equal(received,frame);
+  }finally{delete context.fakeMicCtx;delete context.receiveFrame;}
+});
+
+function descendants(node,tag){
+  return [...(node.tagName===tag?[node]:[]),...node.children.flatMap(c=>descendants(c,tag))];
+}
+const findText=(node,value)=>node.textContent===value?node:node.children.map(c=>findText(c,value)).find(Boolean);
+const findClass=(node,cls)=>node.className?.split(' ').includes(cls)?node:node.children.map(c=>findClass(c,cls)).find(Boolean);
+test('prompt editor toggles raw text, renders rich blur, and protects toolbar and submit clicks',async()=>{
+  const oldSet=context.setTimeout,oldClear=context.clearTimeout;
+  let pending;context.setTimeout=(fn,ms)=>{assert.equal(ms,180);pending=fn;return 1;};
+  context.clearTimeout=()=>{pending=null;};
+  const calls=[];context.window.katex={render:(expr,node,opts)=>{assert.equal(opts.trust,false);calls.push(expr);node.textContent='math';}};
+  const inputText='# Heading\n**bold** \\(a \\star b = a+b+ab\\)';
+  context.promptFixture={prompt:''};
+  try{
+    const box=run('promptField(promptFixture)'),input=box.querySelector('textarea'),preview=findClass(box,'prompt-rendered');
+    assert.equal(input.hidden,false);assert.equal(preview.hidden,true);
+    input.focus();input.value=inputText;input.listeners.input();
+    await findText(box,'预览渲染').listeners.click();
+    assert.equal(input.hidden,true);assert.equal(preview.hidden,false);
+    assert.ok(descendants(preview,'strong').length);assert.equal(calls.at(-1),'a \\star b = a+b+ab');
+    preview.listeners.click();assert.equal(input.hidden,false);assert.equal(input.value,inputText);
+    assert.equal(context.document.activeElement,input);assert.equal(input.selectionStart,inputText.length);
+    const submit=new Element('button');context.document.activeElement=submit;
+    input.listeners.blur({relatedTarget:submit});assert.equal(pending,null);assert.equal(input.hidden,false);
+    const toolbar=findText(box,'导入文本');input.listeners.blur({relatedTarget:toolbar});assert.equal(pending,null);
+    context.document.activeElement=null;input.listeners.blur({relatedTarget:null});assert.ok(pending);
+    input.focus();assert.equal(pending,null);
+    context.document.activeElement=null;input.listeners.blur({relatedTarget:null});assert.ok(pending);
+    for(const fn of documentListeners.get('pointerdown'))fn({target:submit});
+    assert.equal(pending,null);assert.equal(input.hidden,false);
+    input.listeners.blur({relatedTarget:null});assert.equal(pending,null);
+    for(const fn of documentListeners.get('pointerup'))fn({});
+    context.document.activeElement=null;input.listeners.blur({relatedTarget:null});pending();
+    assert.equal(input.hidden,true);assert.equal(preview.hidden,false);assert.equal(preview.style.height,'116px');
+    const pick=box.querySelector('input');pick.files=[{text:async()=>'$y$'}];await pick.onchange();
+    assert.equal(input.hidden,true);assert.equal(calls.at(-1),'y');
+    await findText(box,'编辑原文').listeners.click();assert.equal(input.value,inputText+'\n$y$');
+    pick.files=[{text:async()=>'plain'}];await pick.onchange();assert.equal(input.hidden,false);assert.equal(input.value,inputText+'\n$y$\nplain');
+    const originalDictate=run('dictate');
+    try{
+      run("dictate=insert=>insert('**voice**')");
+      await findText(box,'🎙 语音输入').listeners.click();
+      assert.equal(input.hidden,false);assert.ok(input.value.endsWith('**voice**'));
+      await findText(box,'预览渲染').listeners.click();
+      run("dictate=insert=>insert('$z$',true)");
+      await findText(box,'🎙 语音输入').listeners.click();
+      assert.equal(input.hidden,true);assert.equal(calls.at(-1),'z');
+    }finally{context.dictate=originalDictate;}
+    assert.equal(run('promptField(promptFixture).querySelector("textarea").hidden'),true);
+    for(const value of ['$$x$$','\\[x\\]','$x$','**bold**','# title','```js','- item','1. item','| a | b |']){
+      assert.equal(run('hasRichSyntax('+JSON.stringify(value)+')'),true,value);
+    }
+    assert.equal(run('hasRichSyntax("ordinary text")'),false);
+  }finally{context.setTimeout=oldSet;context.clearTimeout=oldClear;delete context.window.katex;delete context.promptFixture;context.document.activeElement=null;}
+});
+test('history and modal render full and legacy prompts, with one raw toggle for input and output',async()=>{
+  const prompt='# Input\n**bold** $a+b$';
+  const calls=[];context.window.katex={render:(expr,node,opts)=>{assert.equal(opts.trust,false);calls.push(expr);node.textContent='math';}};
+  context.promptJob={localId:'input',status:'completed',prompt,promptPreview:'truncated',result:{text:'# Output $x$'}};
+  context.legacyJob={localId:'legacy',status:'completed',promptPreview:'## Legacy $y$',result:{}};
+  try{
+    run('state.jobs=[promptJob,legacyJob];filter="all"');const history=run('historyView()');
+    assert.ok(findClass(history,'job-prompt'));assert.match(history.text(),/Input.*bold/);assert.match(history.text(),/Legacy/);
+    assert.doesNotMatch(history.text(),/truncated/);assert.deepEqual(calls,['a+b','y']);
+    run('showJob(promptJob)');const modal=byId('dialog'),input=findClass(modal,'result-input-box');
+    assert.match(input.text(),/Input.*bold/);assert.equal(calls.at(-1),'x');
+    await findText(modal,'查看原始文本').listeners.click();
+    assert.deepEqual(descendants(modal,'pre').map(n=>n.textContent),[prompt,'# Output $x$']);
+    run('showJob(promptJob,true)');assert.equal(descendants(modal,'pre').length,2);
+    await findText(modal,'渲染视图').listeners.click();assert.equal(descendants(modal,'pre').length,0);
+    run('showJob(legacyJob)');assert.match(findClass(modal,'result-input-box').text(),/Legacy/);
+    await findText(modal,'查看原始文本').listeners.click();assert.equal(descendants(modal,'pre')[0].textContent,'## Legacy $y$');
+  }finally{run('state.jobs=[];closeDialog()');delete context.window.katex;delete context.promptJob;delete context.legacyJob;}
+});
+test('Markdown and math render through DOM nodes with strict KaTeX options and no HTML sink',()=>{
+  const input=[
+    '# Title','###### Small','',
+    'Inline \\(1\\), $x^2$, $100 and $200. **bold** *italic*',
+    '\\[','\\begin{aligned}','a &= b \\\\','c &= d','\\end{aligned}','\\]',
+    '$$\\begin{cases}x&x>0\\end{cases}$$',
+    '\\begin{aligned}a&=b\\end{aligned}',
+    '- first','* second','1. one','2. two','> quotation',
+    '| a | b |','| --- | --- |','| $y$ | <img src=x onerror=alert(1)> |',
+    '\x60\x60\x60js','const value = "$z$"; <script>alert(1)</script>','\x60\x60\x60',
+    'Inline code: \x60$x$ <iframe>\x60 and <svg onload=alert(1)>'
+  ].join('\n');
+  context.markdownFixture=input;
+  const calls=[];
+  context.window.katex={render:(expr,node,opts)=>{
+    calls.push([expr,JSON.parse(JSON.stringify(opts))]);node.textContent='rendered';
+  }};
+  try{
+    const rendered=run('formattedText(markdownFixture)');
+    assert.equal(descendants(rendered,'h1').length,1);
+    assert.equal(descendants(rendered,'h6').length,1);
+    assert.equal(descendants(rendered,'ul').length,1);
+    assert.equal(descendants(rendered,'ol').length,1);
+    assert.equal(descendants(rendered,'blockquote').length,1);
+    assert.equal(descendants(rendered,'table').length,1);
+    assert.equal(descendants(rendered,'strong').length,1);
+    assert.equal(descendants(rendered,'em').length,1);
+    assert.deepEqual(descendants(rendered,'code').map(c=>c.textContent),['const value = "$z$"; <script>alert(1)</script>','$x$ <iframe>']);
+    for(const tag of ['script','img','svg','iframe'])assert.equal(descendants(rendered,tag).length,0);
+    assert.match(rendered.text(),/\$100 and \$200/);
+    assert.match(rendered.text(),/<img src=x onerror=alert\(1\)>/);
+    assert.deepEqual(calls.map(c=>[c[0].trim(),c[1].displayMode]),[
+      ['1',false],['x^2',false],['\\begin{aligned}\na &= b \\\\\nc &= d\n\\end{aligned}',true],
+      ['\\begin{cases}x&x>0\\end{cases}',true],['\\begin{aligned}a&=b\\end{aligned}',true],['y',false]
+    ]);
+    for(const [,opts] of calls)assert.deepEqual(opts,{displayMode:opts.displayMode,throwOnError:false,trust:false,strict:false});
+    delete context.window.katex;
+    const fallback=run('formattedText(markdownFixture)');
+    assert.equal(descendants(fallback,'span').filter(s=>s.className==='math-fallback').length,6);
+    assert.match(fallback.text(),/\$x\^2\$/);
+  }finally{delete context.window.katex;delete context.markdownFixture;}
+});
+test('local LLM model badges use minimum cards, ready priority, actual GPU counts and raw toggle',async()=>{
+  run("state.llmCatalog={models:[{id:'missing',gpus_required:7,ready:false,runnable:false},{id:'blocked',gpus_required:3,ready:true,runnable:false},{id:'ready',repo:'L'+20,gpus_required:1,ready:true,runnable:true}]};llm.model='missing'");
+  const controls=run('llmControls(llm)');
+  assert.equal(run('llm.model'),'ready');
+  assert.match(controls.text(),/至少 7 卡 · 自动多卡并行/);
+  assert.match(controls.text(),/下载中 \/ 未下载/);
+  assert.match(controls.text(),/可用卡数不足/);
+  assert.match(controls.text(),/单卡起步 · 多卡自动加速/);
+  assert.match(controls.text(),/已就绪/);
+  assert.doesNotMatch(controls.text(),new RegExp('L'+'20','i'));
+  const result=run("({localId:'fixture',kind:'llm',engineTag:'llm',status:'completed',jobId:'job',result:{text:'# Rendered $x$',gpus:[0,1,2,3,4,5,6,7]}})");
+  context.resultFixture=result;
+  run('showJob(resultFixture)');
+  const modal=byId('dialog'),find=(node,label)=>node.textContent===label?node:node.children.map(c=>find(c,label)).find(Boolean);
+  assert.match(modal.text(),/并行 8 卡/);
+  assert.ok(descendants(modal,'h1').length);
+  await find(modal,'查看原始文本').listeners.click();
+  assert.ok(descendants(modal,'pre').some(n=>n.textContent==='# Rendered $x$'));
+  await find(modal,'渲染视图').listeners.click();
+  assert.ok(descendants(modal,'h1').length);
+  run('state.jobs=[resultFixture];filter="all"');
+  assert.match(run('historyView().text()'),/并行 8 卡/);
+  run('state.jobs=[];closeDialog()');
+  delete context.resultFixture;
+});
+
+const pointer=(target,clientX=5,clientY=50)=>({target,clientX,clientY,pointerId:1});
+function backdropClick(d,down=pointer(d),up=down){
+  d.listeners.pointerdown(down);
+  d.listeners.click(up);
+}
+
+test('dialog rejects surface, selection, border and cancelled clicks; cleans up once on backdrop',()=>{
+  const d=byId('dialog');
+  d.getBoundingClientRect=()=>({left:10,right:90,top:10,bottom:90,width:80,height:80});
+  let calls=0;
+  context.cleanupSpy=()=>calls++;
+  try{
+    for(const [x,y] of [[5,50],[95,50],[50,5],[50,95]]){
+      run("openDialog('Title',el('div'),cleanupSpy); enableBackdropDismiss($('dialog'),cleanupSpy)");
+      const surface=findClass(d,'dialog-surface');
+      assert.ok(surface);
+      const before=calls;
+      backdropClick(d,pointer(surface,50,50));
+      backdropClick(d,pointer(surface,50,50),pointer(d));
+      backdropClick(d,pointer(d,50,50));
+      backdropClick(d,pointer(d,90,50));
+      d.listeners.pointerdown(pointer(d));d.listeners.pointercancel();d.listeners.click(pointer(d));
+      assert.ok(d.open);
+      backdropClick(d,pointer(d,x,y));
+      assert.equal(d.open,false);
+      assert.equal(calls,before+1);
+    }
+  }finally{run('closeDialog()');delete context.cleanupSpy;delete d.getBoundingClientRect;}
+});
+
+test('live job refresh retains dialog surface and clears viewed job on dismissal',()=>{
+  context.liveJob={localId:'live',status:'running',prompt:'input',result:{}};
+  try{
+    run('showJob(liveJob);showJob(liveJob,true)');
+    const d=byId('dialog');
+    assert.ok(findClass(d,'dialog-surface'));
+    assert.equal(run('viewedJob'),'live');
+    backdropClick(d);
+    assert.equal(d.open,false);
+    assert.equal(run('viewedJob'),null);
+  }finally{run('closeDialog()');delete context.liveJob;}
+});
+
+test('gallery dismisses only on backdrop or an unzoomed blank tap, not image or pan',()=>{
+  const d=byId('gallery'),open=()=>run("gallery([{url:'picture.png'}])");
+  open();
+  assert.ok(findClass(d,'gallery-surface'));
+  backdropClick(d);
+  assert.equal(d.open,false);
+  open();
+  const v=findClass(d,'viewport');
+  v.onpointerdown(pointer(v.querySelector('img')));v.onpointerup(pointer(v));
+  v.onpointerdown(pointer(v));v.onpointerup(pointer(v,11));
+  v.onpointerdown(pointer(v));v.onpointermove(pointer(v,25));v.onpointerup(pointer(v));
+  v.onwheel({preventDefault(){},deltaY:-100});
+  v.onpointerdown(pointer(v));v.onpointerup(pointer(v));
+  assert.ok(d.open);
+  v.onwheel({preventDefault(){},deltaY:100});
+  v.onpointerdown(pointer(v));v.onpointerup(pointer(v,8));
+  assert.equal(d.open,false);
+});
+
+test('numeric inline formulas reach KaTeX but price comparisons stay literal',()=>{
+  const calls=[];
+  context.window.katex={render(expr,node,opts){assert.equal(opts.trust,false);calls.push(expr);}};
+  try{
+    const expressions=['2 \\times 3 \\times 4 \\times \\cdots \\times 101 = 101!','1 + 2 = 3','2 (x + 1)','101! - 1'];
+    for(const expr of expressions){
+      context.fixture='$'+expr+'$';
+      run('formattedText(fixture)');
+    }
+    for(const price of ['$100 and $200','$100 到 $200','$5.99 for $x$']){
+      context.fixture=price;
+      assert.equal(run('formattedText(fixture)').text().trim(),price);
+    }
+    assert.deepEqual(calls,expressions);
+  }finally{delete context.fixture;delete context.window.katex;}
+});
+
+// The actual composer event handlers, not just slot declarations, share the compact layout.
+function matchingNodes(node, predicate) {
+  return [...(predicate(node)?[node]:[]),...node.children.flatMap(c=>matchingNodes(c,predicate))];
+}
+const cls=(node,name)=>matchingNodes(node,n=>(n.className||'').split(/\s+/).includes(name));
+const caption=(node,name)=>matchingNodes(node,n=>n.textContent===name);
+const fixtureAsset=(name,mime='image/png')=>({name,mime,size:864256,url:'/fixture/'+name});
+
+test('director and script casts import images directly; only kids exposes the library',async()=>{
+  const old=run('fileToAsset'),oldCast=run('director.cast'),oldTarget=run('script.target');
+  context.fileToAsset=async file=>fixtureAsset(file.name);
+  const picker=root=>matchingNodes(root,n=>n.type==='file'&&n.multiple)[0];
+  try{
+    run('director.cast=[];page="workflows";workflowTab="director";render()');
+    const root=byId('workspace');
+    assert.doesNotMatch(run('directorView().text()'),/从角色素材库选择|小朋友模式/);
+    let pick=picker(root);
+    assert.ok(pick);
+    pick.files=[{name:' 小鹿.png'},{name:'Captain.v2.JPG'},{name:'image.png'}];
+    await pick.onchange();
+    assert.deepEqual(Array.from(run('director.cast.map(c=>c.name)')),['小鹿','Captain.v2','角色 3']);
+    const direct=()=>cls(root,'drop-compact').find(box=>picker(box));
+    await direct().onpaste({clipboardData:{files:[{name:'blob.jpg',type:'image/jpeg'}]},preventDefault(){}});
+    await direct().ondrop({dataTransfer:{files:Array.from({length:8},(_,i)=>({name:'角色'+i+'.png'}))},preventDefault(){}});
+    assert.equal(run('director.cast.length'),8);
+    assert.equal(run('director.cast[3].name'),'角色 4');
+    assert.equal(caption(direct(),'批量导入角色图片')[0].disabled,true);
+    const first=cls(root,'cast')[0].children[0];
+    const name=matchingNodes(first,n=>n.type==='text')[0];
+    name.value='改名';name.listeners.input();
+    const replacement=matchingNodes(first,n=>n.type==='file')[0];
+    assert.equal(replacement.multiple,false);
+    replacement.files=[{name:'new.png'}];await replacement.onchange();
+    assert.equal(run('director.cast[0].name'),'改名');
+    assert.equal(run('director.cast[0].image.name'),'new.png');
+    assert.equal(caption(first,'替换图片').length,1);
+    assert.doesNotMatch(run('script.target="director";scriptView().text()'),/从角色素材库选择/);
+    assert.ok(picker(run('scriptView()')));
+    assert.match(run('script.target="kids";scriptView().text()'),/从角色素材库选择/);
+    assert.match(run('kidsStory().text()'),/从角色素材库选择/);
+    assert.ok(picker(run('codexView()')));
+    assert.equal(run('defaultCharacterName(".png",5)'),'角色 5');
+    assert.equal(run('defaultCharacterName("  ",6)'),'角色 6');
+    assert.equal(run('defaultCharacterName("  场景.v2.webp  ",7)'),'场景.v2');
+  }finally{
+    context.fileToAsset=old;context.oldDirectorCast=oldCast;context.oldScriptTarget=oldTarget;
+    run('director.cast=oldDirectorCast;script.target=oldScriptTarget');delete context.oldDirectorCast;delete context.oldScriptTarget;
+  }
+});
+
+test('named media slot batch picks respect clicked-first order, occupied slots and overflow',async()=>{
+  const old=run('fileToAsset');
+  context.fileToAsset=async file=>fixtureAsset(file.name);
+  try{
+    for(const [task,profile,keys] of [['first_last','h3',['first','last']],['multi_image','flux',['actor','partner']],['reference_video','depth',['actor','partner','scene','depth']]]){
+      run(`page='create';engine='media';mediaTask='${task}';draft(mediaTask).profile='${profile}';draft(mediaTask).slots={};draft(mediaTask).consent=true;render();`);
+      const boxes=()=>cls(byId('workspace'),'slot-grid')[0].children;
+      const pick=boxes().at(-1).querySelector('input');
+      assert.equal(pick.multiple,true);
+      pick.files=Array.from({length:keys.length+2},(_,i)=>({name:'p'+i+'.png'}));
+      await pick.onchange();
+      assert.deepEqual(Array.from(run(`[${keys.map(k=>`draft(mediaTask).slots.${k}.name`).join(',')}]`)),
+        [...keys.slice(1).map((_,i)=>'p'+(i+1)+'.png'),'p0.png']);
+      assert.equal(run('draft(mediaTask).consent'),false);
+      await boxes()[0].ondrop({dataTransfer:{files:[{name:'replacement.png'},{name:'extra.png'}]},preventDefault(){}});
+      assert.equal(run(`draft(mediaTask).slots.${keys[0]}.name`),'replacement.png');
+      assert.equal(run(`draft(mediaTask).slots.${keys.at(-1)}.name`),'p0.png');
+      run(`delete draft(mediaTask).slots.${keys.at(-1)};render()`);
+      let replace=boxes()[0].querySelector('input');replace.files=[{name:'one.png'},{name:'two.png'}];await replace.onchange();
+      assert.equal(run(`draft(mediaTask).slots.${keys[0]}.name`),'one.png');
+      assert.equal(run(`draft(mediaTask).slots.${keys.at(-1)}.name`),'two.png');
+      run('draft(mediaTask).slots={}');
+    }
+    run('mediaTask="video.studio";draft(mediaTask).mode="wan_refine";draft(mediaTask).slots={};render()');
+    const actor=cls(byId('workspace'),'drop-compact').find(box=>caption(box,'人物 / 全身参考图').length);
+    const pick=actor.querySelector('input');assert.equal(pick.multiple,true);
+    pick.files=[{name:'actor.jpg'},{name:'face1.jpg'},{name:'face2.jpg'}];await pick.onchange();
+    assert.deepEqual(Array.from(run('["actor","ref0","ref1"].map(k=>draft(mediaTask).slots[k].name)')),['actor.jpg','face1.jpg','face2.jpg']);
+    run('draft(mediaTask).slots={}');
+  }finally{context.fileToAsset=old;}
+});
+
+test('character library import queues multiple editable images and submits all in one action',async()=>{
+  const old=run('fileToAsset'),oldFetch=context.fetch,oldReader=context.FileReader,calls=[];
+  context.fileToAsset=async file=>({...fixtureAsset(file.name),blob:new Blob(['image'],{type:'image/png'})});
+  context.FileReader=class{readAsDataURL(){this.result='data:image/png;base64,aW1hZ2U=';this.onload();}};
+  context.fetch=async(url,options)=>{if(url==='/api/characters/items')calls.push(JSON.parse(options.body));return oldFetch(url,options);};
+  try{
+    run('characterUpload("测试 IP")');
+    const dialog=byId('dialog'),box=()=>cls(dialog,'drop-compact')[0];
+    const pick=box().querySelector('input');
+    assert.equal(pick.multiple,true);
+    pick.files=[{name:'Hero.png'},{name:' 小兔.jpg'},{name:'blob.png'}];await pick.onchange();
+    await box().ondrop({dataTransfer:{files:[{name:'Friend.webp'}]},preventDefault(){}});
+    const names=matchingNodes(dialog,n=>n.type==='text');
+    assert.deepEqual(names.map(n=>n.value),['Hero','小兔','角色 3','Friend']);
+    names[0].value='主角';names[0].listeners.input();
+    const description=matchingNodes(dialog,n=>n.tagName==='textarea')[0];
+    description.value='蓝色衣服';description.listeners.input();
+    caption(dialog,'移除')[2].listeners.click();
+    const submit=caption(dialog,'批量收录角色 (3 张)')[0];assert.ok(submit);
+    await submit.listeners.click();
+    assert.deepEqual(calls.map(c=>[c.group,c.name]),[['测试 IP','主角'],['测试 IP','小兔'],['测试 IP','Friend']]);
+    assert.equal(calls[0].prompt,'蓝色衣服');
+    assert.equal(dialog.open,false);
+  }finally{context.fileToAsset=old;context.fetch=oldFetch;context.FileReader=oldReader;run('closeDialog()');}
+});
+
+test('camera capture auto-names cast and resumes the library batch queue after closing the camera',async()=>{
+  const old=run('imagePrepared'),create=context.document.createElement,oldCast=run('director.cast');
+  context.imagePrepared=async blob=>blob;
+  context.queueMicrotask=queueMicrotask;
+  let stops=0;
+  context.navigator.mediaDevices={getUserMedia:async()=>({getTracks:()=>[{stop(){stops++;}}]})};
+  context.document.createElement=tag=>{
+    const node=create(tag);
+    if(tag==='video'){node.play=async()=>{};node.videoWidth=320;node.videoHeight=240;}
+    if(tag==='canvas'){node.getContext=()=>({drawImage(){}});node.toBlob=callback=>callback(new Blob(['photo'],{type:'image/jpeg'}));}
+    return node;
+  };
+  try{
+    run('director.cast=[];page="workflows";workflowTab="director";render()');
+    await caption(byId('workspace'),'相机拍照')[0].listeners.click();
+    await caption(byId('dialog'),'拍照并使用')[0].listeners.click();
+    assert.equal(run('director.cast[0].name'),'角色 1');
+    assert.equal(byId('dialog').open,false);
+    run('characterUpload("Camera IP")');
+    await caption(byId('dialog'),'相机拍照')[0].listeners.click();
+    await caption(byId('dialog'),'拍照并使用')[0].listeners.click();
+    await Promise.resolve();
+    assert.equal(byId('dialog').open,true);
+    assert.equal(matchingNodes(byId('dialog'),n=>n.type==='text')[0].value,'角色 1');
+    assert.equal(caption(byId('dialog'),'批量收录角色 (1 张)').length,1);
+    await caption(byId('dialog'),'相机拍照')[0].listeners.click();
+    run('closeDialog()');await Promise.resolve();
+    assert.equal(caption(byId('dialog'),'批量收录角色 (1 张)').length,1);
+    assert.equal(stops,3);
+  }finally{
+    run('closeDialog()');context.imagePrepared=old;context.document.createElement=create;
+    context.oldDirectorCast=oldCast;run('director.cast=oldDirectorCast');delete context.oldDirectorCast;
+    delete context.navigator.mediaDevices;delete context.queueMicrotask;
+  }
+});
+
+test('Studio and multi-image video have one reference dropzone with bounded batch pick, paste and compact removal',async()=>{
+  const old=run('fileToAsset'),converted=[];
+  context.fixtureFileToAsset=async(file,kind,prepare)=>{converted.push([file.name,kind,prepare]);return fixtureAsset(file.name);};
+  run('fileToAsset=fixtureFileToAsset');
+  try {
+    for(const [task,max,prepare] of [['video.studio',5,8000000],['reference_video',6,3000000]]){
+      run(`page='create';engine='media';mediaTask='${task}';draft(mediaTask).mode='swap';draft(mediaTask).profile='h3';draft(mediaTask).slots={};draft(mediaTask).consent=true;render();`);
+      const root=byId('workspace'),refBox=()=>cls(root,'drop-compact').find(box=>caption(box,'参考图').length);
+      assert.equal(cls(root,'drop-compact').length,task==='video.studio'?2:1);
+      assert.equal(cls(root,'media-thumb-grid').length,0);
+      let pick=matchingNodes(refBox(),n=>n.tagName==='input'&&n.type==='file')[0];
+      assert.equal(pick.multiple,true);
+      pick.files=[{name:'a.png'},{name:'b.png'},{name:'c.png'}];
+      await pick.onchange();
+      assert.equal(cls(root,'media-thumb-grid').length,1);
+      assert.equal(cls(root,'media-thumb').length,3);
+      assert.match(refBox().text(),new RegExp('3 / '+max));
+      assert.deepEqual(converted.slice(-3).map(v=>v.slice(1)),Array(3).fill(['image',prepare]));
+      assert.equal(run('draft(mediaTask).consent'),false);
+      run('draft(mediaTask).consent=true');
+      const remove=cls(root,'thumb-remove')[1];
+      assert.equal(remove.attributes['aria-label'],'移除参考图 2');
+      await remove.listeners.click();
+      assert.equal(run('draft(mediaTask).slots.ref1.name'),'c.png');
+      assert.equal(run('draft(mediaTask).slots.ref2'),undefined);
+      assert.equal(run('draft(mediaTask).consent'),false);
+      let stopped=false;
+      await refBox().onpaste({clipboardData:{files:[{name:'pasted.png',type:'image/png'}]},preventDefault(){stopped=true;}});
+      assert.equal(stopped,true);
+      await refBox().ondrop({dataTransfer:{files:Array.from({length:10},(_,i)=>({name:'drop'+i+'.png'}))},preventDefault(){}});
+      assert.equal(cls(root,'media-thumb').length,max);
+      assert.deepEqual(Array.from(run('Object.keys(draft(mediaTask).slots)')),Array.from({length:max},(_,i)=>'ref'+i));
+      assert.equal(caption(refBox(),'添加图片')[0].disabled,true);
+      assert.equal(caption(refBox(),'相机拍照')[0].disabled,true);
+      assert.deepEqual(cls(root,'thumb-index').map(n=>n.textContent),Array.from({length:max},(_,i)=>'#'+(i+1)));
+      await cls(root,'thumb-open')[1].listeners.click();
+      assert.equal(byId('gallery').open,true);
+      assert.equal(matchingNodes(byId('gallery'),n=>n.tagName==='img')[0].src,'/fixture/c.png');
+      byId('gallery').close();
+    }
+  } finally {context.fileToAsset=old;delete context.fixtureFileToAsset;run('draft("video.studio").slots={};draft("reference_video").slots={};');}
+});
+
+test('Studio video and named paired slots render compact horizontal and grid cards',()=>{
+  context.videoFixture=fixtureAsset('source.mp4','video/mp4');
+  context.imageFixture=fixtureAsset('portrait.png');
+  try {
+    const box=run('draft("video.studio").mode="refine";draft("video.studio").slots={video:videoFixture};mediaSlots("video.studio",draft("video.studio"))');
+    const video=cls(box,'video-slot-card')[0],horizontal=cls(video,'media-horizontal')[0];
+    assert.ok(horizontal);
+    const player=matchingNodes(horizontal,n=>n.tagName==='video')[0];
+    assert.equal(player.controls,true);
+    const controls=cls(horizontal,'actions')[0];
+    for(const name of ['裁剪 / 压缩','替换','抖音提取','相机录像','移除'])assert.equal(caption(controls,name).length,1,name);
+    player.videoWidth=624;player.videoHeight=832;player.duration=39.6;player.onloadedmetadata();
+    assert.equal(cls(horizontal,'warn').length,0);
+    assert.match(horizontal.text(),/624×832 · 39.6 秒/);
+    for(const [task,profile,slots] of [['first_last','h3',['first','last']],['multi_image','flux',['actor','partner']],['reference_video','depth',['actor','partner','scene','depth']]]){
+      const paired=run(`mediaSlots('${task}',{profile:'${profile}',slots:{${slots.map(k=>k+':imageFixture').join(',')}}})`);
+      assert.equal(cls(paired,'slot-grid').length,1);
+      assert.equal(cls(paired,'slot-grid')[0].children.length,slots.length);
+      assert.equal(cls(paired,'single-thumb').length,slots.length);
+      assert.equal(cls(paired,'media-horizontal').length,slots.length);
+      assert.equal(cls(paired,'actions').length,slots.length);
+    }
+  } finally {delete context.videoFixture;delete context.imageFixture;run('draft("video.studio").slots={};');}
+});
+
+test('streaming Studio accepts long clips and the new combined upload budget',async()=>{
+  const create=context.document.createElement, oldURL=context.URL, oldReader=context.FileReader;
+  const oldCatalog=run('state.mediaCatalog');
+  const mib=1048576;
+  let duration=40;
+  context.URL={createObjectURL:()=> 'blob:fixture',revokeObjectURL(){}};
+  context.FileReader=class {readAsDataURL(){this.result='data:video/mp4;base64,AA==';this.onload();}};
+  context.document.createElement=tag=>{
+    const node=create(tag);
+    if(tag==='video'){
+      node.videoWidth=624;node.videoHeight=832;node.duration=duration;
+      node.removeAttribute=()=>{};
+      Object.defineProperty(node,'src',{set(){node.onloadedmetadata?.();}});
+    }
+    return node;
+  };
+  context.slotsFixture={video:{blob:{type:'video/mp4',size:90*mib}},audio_source:{blob:{type:'audio/wav',size:2*mib}}};
+  try{
+    run('state.mediaCatalog=null');
+    for(const mode of ['swap','refine','upscale']){
+      duration=40;
+      assert.equal((await run(`mediaFiles(slotsFixture,'${mode}')`)).video.mime,'video/mp4');
+      duration=180;
+      await run(`mediaFiles(slotsFixture,'${mode}')`);
+      duration=300;
+      await run(`mediaFiles(slotsFixture,'${mode}')`);
+      duration=300.01;
+      await assert.rejects(run(`mediaFiles(slotsFixture,'${mode}')`),/裁剪/);
+    }
+    duration=20;
+    await run("mediaFiles(slotsFixture,'wan_refine')");
+    duration=20.01;
+    await assert.rejects(run("mediaFiles(slotsFixture,'wan_refine')"),/裁剪/);
+    await assert.rejects(run('mediaFiles(slotsFixture)'),/裁剪/);
+    duration=40;
+    context.slotsFixture.audio_source.blob.size++;
+    await assert.rejects(run("mediaFiles(slotsFixture,'swap')"),/过大/);
+    context.slotsFixture.audio_source.blob.size--;
+    const audio=context.slotsFixture.audio_source;
+    delete context.slotsFixture.audio_source;
+    context.slotsFixture.video.blob.size=92*mib;
+    await run("mediaFiles(slotsFixture,'swap')");
+    context.slotsFixture.video.blob.size++;
+    await assert.rejects(run("mediaFiles(slotsFixture,'swap')"),/过大/);
+    context.slotsFixture.video.blob.size=90*mib;
+    context.slotsFixture.audio_source=audio;
+    run('state.mediaCatalog={limits:{studio_max_seconds:120,max_body_bytes:64*1048576}}');
+    assert.equal(run("videoLimits('swap').maxDuration"),120);
+    await assert.rejects(run("mediaFiles(slotsFixture,'swap')"),/过大/);
+    duration=121;
+    await assert.rejects(run("mediaFiles(slotsFixture,'swap')"),/裁剪/);
+  }finally{
+    context.document.createElement=create;context.URL=oldURL;context.FileReader=oldReader;
+    context.catalogFixture=oldCatalog;run('state.mediaCatalog=catalogFixture');
+    delete context.catalogFixture;delete context.slotsFixture;
+  }
+});
+
+test('trim dialog starts with the full 39.6-second Studio clip except Wan',()=>{
+  const oldCatalog=run('state.mediaCatalog');
+  context.trimFixture=fixtureAsset('video.mp4','video/mp4');
+  try{
+    run('state.mediaCatalog=null');
+    for(const [mode,expected] of [['swap',39.6],['refine',39.6],['upscale',39.6],['wan_refine',20],[null,250/24]]){
+      run(`trimDialog(trimFixture,${JSON.stringify(mode)},()=>{})`);
+      const dialog=byId('dialog'),player=matchingNodes(dialog,n=>n.tagName==='video')[0];
+      player.duration=39.6;player.videoWidth=624;player.videoHeight=832;player.onloadedmetadata();
+      const end=matchingNodes(dialog,n=>n.tagName==='label'&&n.text().includes('结束（秒）'))[0];
+      assert.equal(end.querySelector('input').value,expected);
+      run('closeDialog()');
+    }
+  }finally{
+    run('closeDialog()');context.catalogFixture=oldCatalog;run('state.mediaCatalog=catalogFixture');
+    delete context.trimFixture;delete context.catalogFixture;
+  }
+});
+
+test('Codex and multi-image results reuse compact thumbnail grid and preserve image actions',()=>{
+  context.imageFixtures=[fixtureAsset('a.png'),fixtureAsset('b.png')];
+  try {
+    const codex=run('codex.images=imageFixtures;codexView()');
+    assert.equal(cls(codex,'media-thumb-grid').length,1);
+    assert.equal(cls(codex,'media-thumb').length,2);
+    run('showJob({localId:"grid-fixture",status:"completed",artifacts:imageFixtures.map(a=>({...a,kind:"image",filename:a.name}))})');
+    const dialog=byId('dialog');
+    const grid=cls(dialog,'media-thumb-grid');
+    assert.equal(grid.length,1);
+    assert.equal(cls(grid[0],'media-thumb').length,2);
+    for(const name of ['下载','送去超清','转图生视频','转图生图','收入角色素材库'])assert.equal(caption(grid[0],name).length,2,name);
+  } finally {run('codex.images=[];closeDialog();');delete context.imageFixtures;}
+});
+
+test('semantic progress and retry controls appear in history and result for all states',()=>{
+  const nodes=(node)=>[node,...node.children.flatMap(nodes)];
+  for(const [status,initial] of Object.entries({submitting:12,uploading:0,downloading:0,queued:22,running:30,upscaling:86,completed:100,failed:100,cancelled:100,needs_input:70})){
+    const job={localId:'x',jobId:'x',kind:'codex',engineTag:'codex',created:Date.now(),status,canRetry:true,result:{},references:[],artifacts:[]};
+    context.testJob=job;
+    const history=run("state.jobs=[testJob];filter='all';historyView()");
+    assert.ok(nodes(history).some(n=>n.className==='card job status-'+status));
+    assert.ok(nodes(history).some(n=>n.className?.includes('job-progress status-'+status)));
+    run('showJob(testJob)');
+    assert.ok(nodes(byId('dialog')).some(n=>n.className?.includes('job-progress status-'+status)));
+    const retry=status==='failed'||status==='cancelled';
+    for(const surface of [history,byId('dialog')])assert.equal(nodes(surface).some(n=>n.tagName==='button'&&n.textContent==='重试'),retry);
+    assert.equal(run('statusProgress(testJob.status,0)'),initial);
+  }
+  assert.ok(run("statusProgress('running',90000)>30 && statusProgress('running',90000)<84"));
+  assert.ok(run("statusProgress('upscaling',45000)>86 && statusProgress('upscaling',45000)<96"));
+  run('closeDialog();state.jobs=[]');
+});
+
+test('byte progress is accurate, updates in-place, and uses fast transfer polling',()=>{
+  const job={localId:'byte-fixture',status:'uploading',transferBytes:5.2*1048576,transferTotal:14.1*1048576,created:Date.now()};
+  context.testJob=job;
+  const block=run('state.jobs=[testJob];jobProgress(testJob)');
+  assert.match(block.text(),/上传中 · 5.2 \/ 14.1 MiB · 37%/);
+  assert.equal(run("statusProgress('uploading',999999,37,100)"),37);
+  assert.equal(run("statusProgress('downloading',0,43,100)"),43);
+  assert.equal(run("statusProgress('uploading',0,150,100)"),100);
+  assert.equal(run("statusProgress('downloading',0,10,0)"),0);
+  run('state.jobs=[{...testJob,transferBytes:14.1*1048576}];tickProgress()');
+  assert.match(block.text(),/100%/);
+  const downloading=run("state.jobs=[{...testJob,status:'downloading',transferBytes:4.8*1048576,transferTotal:11.2*1048576}];jobProgress(state.jobs[0])");
+  assert.match(downloading.text(),/下载作品 · 4.8 \/ 11.2 MiB · 43%/);
+  assert.equal(run("pollInterval('uploading')"),350);
+  assert.equal(run("pollInterval('downloading')"),350);
+  assert.equal(run("pollInterval('queued')"),2000);
+  run('state.jobs=[]');
+});
+
+test('Studio errors translate to specific Chinese hints',()=>{
+  const cases={REF_NO_FACE:'参考图未检测到清晰人脸',REF_MULTIPLE_FACES:'多张人脸',
+    REF_OVERSIZE:'800 万像素',VIDEO_NO_FACE:'视频中未检测到可用人脸',
+    VIDEO_LIMIT:'分辨率、帧数或时长',OUTPUT_LIMIT:'成片体积'};
+  for(const [code,expected] of Object.entries(cases))assert.ok(run('describeError('+JSON.stringify(code)+')').includes(expected));
+});
+
+test('submission immediately reports loopback upload then opens the uploading job',async()=>{
+  const oldFetch=context.fetch,oldScroll=context.window.scrollTo;
+  context.window.scrollTo=()=>{};
+  let accept;
+  const incoming={localId:'upload-fixture',kind:'media',engineTag:'media',status:'uploading',
+    transferBytes:0,transferTotal:100,created:Date.now(),artifacts:[],references:[],result:{}};
+  context.fetch=(url)=>{
+    if(url.endsWith('/media/submit'))return new Promise(resolve=>{accept=()=>resolve({ok:true,json:async()=>incoming});});
+    return Promise.resolve({ok:true,json:async()=>incoming});
+  };
+  try{
+    const pending=run("submitTask(()=>api('media/submit',{kind:'media'}))");
+    assert.match(byId('toast').textContent,/正在传送到本机服务 45%/);
+    accept();
+    await pending;
+    assert.equal(run('page'),'history');
+    assert.equal(run('state.jobs[0].status'),'uploading');
+    assert.match(byId('workspace').text(),/上传中/);
+  }finally{
+    context.fetch=oldFetch;context.window.scrollTo=oldScroll;
+    run("state.jobs=[]");
+  }
+});
+
+test('explicit retry sends one request, studio requires consent, legacy offers edit',async()=>{
+  const oldFetch=context.fetch, oldConfirm=context.confirm, oldScroll=context.window.scrollTo;
+  const calls=[];
+  context.window.scrollTo=()=>{};
+  const next={localId:'new',kind:'codex',status:'queued',created:Date.now(),artifacts:[],references:[],result:{}};
+  context.fetch=async(url,opts)=>{
+    calls.push([url,opts.body]);
+    return {ok:true,json:async()=>url.endsWith('/state')?{config:{},jobs:[],characters:{groups:[],items:[]},storageBytes:0}:next};
+  };
+  context.retryTestButton=new Element('button');
+  try{
+    context.testJob={localId:'old',kind:'studio',status:'failed',canRetry:true};
+    context.confirm=()=>false;
+    await run('retryJob(testJob,retryTestButton)');assert.equal(calls.length,0);
+    context.confirm=()=>true;
+    await run('retryJob(testJob,retryTestButton)');
+    assert.deepEqual(calls[0],['/api/jobs/old/retry',JSON.stringify({consentConfirmed:true})]);
+    calls.length=0;
+    context.testJob={localId:'old',kind:'codex',status:'cancelled',canRetry:true};
+    await run('retryJob(testJob,retryTestButton)');
+    assert.deepEqual(calls[0],['/api/jobs/old/retry','{}']);
+    calls.length=0;
+    context.testJob={localId:'legacy',kind:'codex',status:'failed',canRetry:false,prompt:'legacy prompt',model:'legacy-model'};
+    assert.equal(run('retryButton(testJob).textContent'),'重新编辑重试');
+    await run('retryJob(testJob,retryTestButton)');
+    assert.equal(calls.length,0);assert.equal(run('codex.prompt'),'legacy prompt');
+  }finally{context.fetch=oldFetch;context.confirm=oldConfirm;context.window.scrollTo=oldScroll;run('closeDialog()');}
+});
+
+test('edit-retry restores surviving reference files independently of exact replay',()=>{
+  const oldScroll=context.window.scrollTo;
+  context.window.scrollTo=()=>{};
+  const video={name:'video',mime:'video/mp4',filename:'old-0.mp4',url:'/media/references/old-0.mp4'};
+  const photo={name:'ref0',mime:'image/png',filename:'old-1.png',url:'/media/references/old-1.png'};
+  const second={...photo,name:'ref1',filename:'old-2.png',url:'/media/references/old-2.png'};
+  try{
+    context.testJob={kind:'studio',status:'failed',canRetry:false,taskLabel:'视频换脸',references:[video,photo,second]};
+    run("draft('video.studio').consent=true;editRetry(testJob,true)");
+    assert.equal(run('mediaTask'),'video.studio');
+    assert.equal(run('draft(mediaTask).mode'),'swap');
+    assert.equal(run('draft(mediaTask).consent'),false);
+    assert.deepEqual(JSON.parse(run('JSON.stringify(draft(mediaTask).slots)')),{video,ref0:photo,ref1:second});
+    assert.match(byId('toast').textContent,/已自动回填原素材/);
+    context.testJob.references=[video,{...photo,available:false},second];
+    run('editRetry(testJob,true)');
+    assert.deepEqual(JSON.parse(run('JSON.stringify(draft(mediaTask).slots)')),{video,ref1:second});
+    assert.match(byId('toast').textContent,/补充缺失/);
+    context.testJob.references=[video];
+    run('editRetry(testJob,true)');
+    assert.equal(run('draft(mediaTask).mode'),'upscale');
+    context.testJob={kind:'media',status:'failed',canRetry:false,taskLabel:'图生图',model:'flux',prompt:'hello',
+      references:[{...photo,name:'image'},second]};
+    run('editRetry(testJob,true)');
+    assert.equal(run('mediaTask'),'image_to_image');
+    assert.deepEqual(JSON.parse(run('JSON.stringify(draft(mediaTask).slots)')),{image:{...photo,name:'image'}});
+    context.testJob={kind:'codex',status:'failed',canRetry:false,taskLabel:'识图',model:'legacy-model',prompt:'hello',
+      references:[{...photo,name:'original.png'},{...second,available:false}]};
+    run('editRetry(testJob,true)');
+    assert.equal(run('codex.mode'),'vision');
+    assert.equal(run('codex.images[0].name'),'original.png');
+    assert.equal(run('codex.images.length'),1);
+    context.testJob={...context.testJob,canRetry:true,references:[photo,second],retry:{mode:'image',size:'1536x1024'}};
+    run('editRetry(testJob)');
+    assert.equal(run('codex.mode'),'image');
+    assert.equal(run('codex.size'),'1536x1024');
+    assert.equal(run('codex.images.length'),2);
+  }finally{context.window.scrollTo=oldScroll;run('closeDialog()');}
+});
+const plain=value=>JSON.parse(JSON.stringify(value));
+test('universal continue routes and restores workflow drafts, legacy scripts and generated shots',()=>{
+  const oldScroll=context.window.scrollTo;context.window.scrollTo=()=>{};
+  const oldState=run('state.characters'),oldCatalog=run('state.codexCatalog');
+  const library={id:'lib',name:'Landiy',group:'IP',url:'/media/characters/landiy.png',mime:'image/png'};
+  const custom={slot:'cast1',name:'cast1',filename:'draft-1.png',mime:'image/png',url:'/media/references/draft-1.png',available:true};
+  context.lib=library;
+  try{
+    run("state.characters={groups:['IP'],items:[lib]};state.codexCatalog={models:[{id:'known'}]};");
+    const cast=[{id:'hero',name:'Landiy',libraryId:'lib'},{id:'friend',name:'Manping',draftSlot:'cast1'}];
+    const text={engine:'codex',model:'known',manual:true,effort:'high',maxTokens:4096,thinking:true};
+    const result={text:JSON.stringify({title:'Velvet Tides',shots:[{prompt:'<Picture 1> meets <Picture 2>',frames:124,characters:['Landiy','Manping']}]})};
+    const resume=j=>{context.testJob=j;run('continueJob(testJob)');};
+    resume({engineTag:'workflow',kind:'codex',taskLabel:'剧本生成',status:'completed',workflowDraft:{tab:'script',target:'director',premise:'Velvet Tides',style:'soft',seconds:15,count:3,text,cast},draftReferences:[custom],result});
+    assert.equal(run('page+":"+workflowTab'),'workflows:script');
+    assert.equal(run('script.premise'),'Velvet Tides');assert.equal(run('script.style'),'soft');
+    assert.equal(run('script.seconds'),15);assert.equal(run('script.count'),3);
+    assert.deepEqual(plain(run('script.text')),{...text,manual:false});
+    assert.equal(run('script.cast[0].image.url'),library.url);assert.equal(run('script.cast[1].image.url'),custom.url);
+    assert.deepEqual(plain(run('script.shots[0].characterIds')),['hero','friend']);
+    assert.equal(run('script.title'),'Velvet Tides');assert.equal(run('script.raw'),result.text);assert.equal(run('script.structured'),true);
+    // Both real legacy prompt forms: with a cast roster, and without reference roles.
+    for(const [premise,roster] of [['Landiy & Manping','<Picture 1> landiy\n<Picture 2> Manping'],['Velvet Tides','']]){
+      const prompt='编写连贯的导演分镜剧本。\n故事创意：'+premise+'\n风格：\n参考角色（按素材顺序）：\n'+roster+'\n仅输出一个 JSON 对象，不要 Markdown 或解释：{}\n目标 20 秒，24fps；使用 4 个镜头';
+      resume({engineTag:'workflow',kind:'llm',taskLabel:'剧本生成',status:'completed',prompt,model:'local',retry:{job:{profile:'local',prompt,max_tokens:4096,enable_thinking:true}},result});
+      assert.equal(run('page+":"+workflowTab'),'workflows:script');assert.equal(run('script.premise'),premise);
+      assert.equal(run('script.style'),'');assert.equal(run('script.seconds'),20);assert.equal(run('script.count'),4);
+      assert.equal(run('script.text.engine'),'llm');assert.equal(run('script.text.maxTokens'),4096);assert.equal(run('script.text.thinking'),true);
+      assert.equal(run('script.cast.length'),roster?2:0);
+      if(roster)assert.equal(run('script.cast[0].image.url'),library.url);
+    }
+    const story={tab:'kids',kidsTab:'story',premise:'Story',seconds:5,expand:true,text:{...text,engine:'llm',model:'local'},width:480,height:832,upscale:true,upscaleMode:'fast',seed:'42',cast};
+    resume({engineTag:'workflow',kind:'llm',taskLabel:'小朋友扩展剧情',status:'completed',retry:{workflowDraft:story},draftReferences:[custom],result});
+    assert.equal(run('page+":"+workflowTab+":"+kids.tab'),'workflows:kids:story');assert.equal(run('kids.premise'),'Story');
+    assert.equal(run('kids.cast[1].image.url'),custom.url);assert.deepEqual(plain(run('kids.shots[0].characterIds')),['hero','friend']);
+    assert.equal(run('kids.width'),480);assert.equal(run('kids.height'),832);assert.equal(run('kids.upscaleMode'),'fast');
+    resume({engineTag:'workflow',kind:'codex',taskLabel:'小朋友扩展剧情',status:'completed',prompt:'扩写适合儿童观看的故事。\n故事创意：legacy\n风格：动画\n参考角色（按素材顺序）：\n<Picture 1> Landiy\n目标 5 秒；使用 1 个镜头',model:'unknown',result});
+    assert.equal(run('kids.premise'),'legacy');assert.equal(run('kids.text.manual'),true);
+    const ref0={name:'ref0',filename:'reference-0.png',mime:'image/png',url:'/media/references/reference-0.png'};
+    const ref1={...ref0,name:'not-slot-name',filename:'reference-1.png',url:'/media/references/reference-1.png'};
+    const job={capability:'director',width:480,height:832,seed:17,characters:[{id:'hero',name:'Landiy',slot:'ref0'},{id:'friend',name:'Manping',slot:'ref1'}],shots:[{prompt:'<Picture 2>',frames:73,images:['friend','missing']}]};
+    const meta={cast:[{id:'hero',name:'Landiy',slot:'ref0',libraryId:'lib'},{id:'friend',name:'Manping',slot:'ref1'}]};
+    for(const isKids of [false,true]){
+      resume({engineTag:'workflow',kind:'media',taskLabel:isKids?'小朋友模式':'导演模式',workflowDraft:{...(isKids?story:{tab:'director',upscale:true,upscaleMode:'alternate'}),...meta},
+        references:[ref0,ref1],retry:{job,fileSlots:{ref0,ref1}}});
+      assert.equal(run('workflowTab'),isKids?'kids':'director');const d=isKids?'kids':'director';
+      assert.equal(run(d+'.cast[0].image.url'),library.url);assert.equal(run(d+'.cast[1].image.url'),ref1.url);
+      assert.deepEqual(plain(run(d+'.shots[0].characterIds')),['friend']);
+      assert.equal(run(d+'.width'),480);assert.equal(run(d+'.height'),832);
+      assert.equal(run(d+'.seed'),isKids?'42':17);assert.equal(run(d+'.upscale'),true);
+    }
+    resume({engineTag:'workflow',kind:'media',taskLabel:'导演模式',references:[ref0,ref1],retry:{job,fileSlots:{ref0,ref1},upscale:{enabled:true,mode:'fast'}}});
+    assert.equal(run('director.cast[0].image.url'),ref0.url);assert.equal(run('director.upscaleMode'),'fast');
+    for(const imageEngine of ['codex','media']){
+      resume({engineTag:'workflow',kind:imageEngine,taskLabel:'IP 角色生成',workflowDraft:{tab:'kids',kidsTab:'library',group:'IP',name:'Hero',appearance:'blue',imageEngine,model:'known',manual:true,effort:'high',size:'1536x1024',quality:'high',imageProfile:'flux',imageWidth:768,imageHeight:896,imageUpscale:true,imageUpscaleMode:'alternate'}});
+      assert.equal(run('workflowTab+":"+kids.tab'),'kids:library');assert.equal(run('kids.imageEngine'),imageEngine);
+      assert.equal(run('kids.name'),'Hero');assert.equal(run('kids.appearance'),'blue');assert.equal(run('kids.group'),'IP');
+      assert.equal(run('kids.manual'),false);assert.equal(run('kids.imageWidth'),768);assert.equal(run('kids.imageUpscaleMode'),'alternate');
+    }
+    assert.match(run("scriptPrompt('hello',[],10)"),/不要在 prompt 中写入 <Picture k> 标记，characters 填空数组 \[\]/);
+  }finally{context.oldCharacters=oldState;context.oldCatalog=oldCatalog;run('state.characters=oldCharacters;state.codexCatalog=oldCatalog;closeDialog()');context.window.scrollTo=oldScroll;}
+});
+
+test('universal continue restores creation engines, media slots and extract text',()=>{
+  const oldScroll=context.window.scrollTo;context.window.scrollTo=()=>{};
+  const oldCatalog=run('state.codexCatalog');
+  const ref=(name,mime='image/png')=>({name,mime,filename:name+'.file',url:'/media/references/'+name});
+  const resume=j=>{context.testJob=j;run('continueJob(testJob)');};
+  try{
+    run("state.codexCatalog={models:[{id:'known'}]}");
+    for(const mode of ['text','image','vision']){
+      resume({kind:'codex',references:[ref('original')],retry:{mode,model:mode==='vision'?'unknown':'known',prompt:'hello',effort:'high',size:'1536x1024',quality:'high'}});
+      assert.equal(run('page+":"+engine'),'create:codex');assert.equal(run('codex.mode'),mode);assert.equal(run('codex.manual'),mode==='vision');
+      assert.equal(run('codex.prompt'),'hello');assert.equal(run('codex.effort'),'high');assert.equal(run('codex.quality'),'high');assert.equal(run('codex.images.length'),1);
+    }
+    resume({kind:'llm',retry:{job:{profile:'local',prompt:'ask',system_prompt:'system',max_tokens:4096,enable_thinking:true}}});
+    assert.equal(run('page+":"+engine'),'create:llm');assert.deepEqual(plain(run('llm')),{model:'local',prompt:'ask',system:'system',maxTokens:4096,thinking:true});
+    const cases=[
+      ['image_to_image',{profile:'flux'},['image']],['first_last',{profile:'h3'},['first','last']],
+      ['reference_video',{profile:'depth'},['actor','partner','scene','depth']],['reference_video',{profile:'h3'},['ref0','ref1','ref2','ref3','ref4','ref5']],
+      ['asr',{profile:'paraformer'},['audio']],['motion_transfer',{profile:'wan'},['actor','video']],
+      ['video.studio',{task:'video.studio',mode:'refine',algorithm:'fast',variant:'1c',active_frames:34,consent:true},['video','ref0','ref1','audio_source']]
+    ];
+    for(const [task,spec,slots] of cases){
+      const fileSlots=Object.fromEntries(slots.map(s=>[s,ref(s,s==='video'||s==='audio_source'?'video/mp4':s==='audio'?'audio/wav':'image/png')]));
+      resume({kind:task==='video.studio'?'studio':'media',references:Object.values(fileSlots),retry:{job:{capability:task,prompt:'create',width:480,height:832,seed:123,frames:73,voice:'voice',...spec},fileSlots,upscale:{enabled:true,mode:'fast'}}});
+      assert.equal(run('page+":"+engine+":"+mediaTask'),'create:media:'+task);
+      const restored=plain(run('draft(mediaTask)'));
+      assert.deepEqual(restored.slots,fileSlots);assert.equal(restored.seed,123);assert.equal(restored.width,480);assert.equal(restored.upscaleMode,'fast');assert.equal(restored.consent,false);
+      if(task==='video.studio'){assert.equal(restored.mode,'refine');assert.equal(restored.activeFrames,34);assert.equal(restored.algorithm,'fast');assert.equal(restored.variant,'1c');}
+    }
+    resume({kind:'local_asr',references:[ref('audio','audio/wav')],autoPolish:true});
+    assert.equal(run('page+":"+engine+":"+mediaTask'),'create:media:asr');
+    assert.equal(run('draft(mediaTask).profile'),run('LOCAL_ASR'));assert.equal(run('draft(mediaTask).autoPolish'),true);assert.equal(run('draft(mediaTask).slots.audio.name'),'audio');
+    resume({kind:'extract',retry:{text:'https://example.test/video'}});
+    assert.equal(run('page+":"+engine'),'create:media');assert.match(byId('dialog').text(),/提取/);
+    assert.equal(byId('dialog').querySelector('textarea').value,'https://example.test/video');
+  }finally{context.oldCatalog=oldCatalog;run('state.codexCatalog=oldCatalog;closeDialog()');context.window.scrollTo=oldScroll;}
+});
+test('workflow text draft serializes only custom local materials and captures story settings',async()=>{
+  const reader=context.FileReader;
+  context.FileReader=class{readAsDataURL(blob){blob.arrayBuffer().then(data=>{this.result='data:'+blob.type+';base64,'+Buffer.from(data).toString('base64');this.onload();});}};
+  const before=run('script.cast'),beforeKids=run('kids.cast');
+  try{
+    run("script.cast=[{id:'lib',name:'Library',libraryId:'lib',image:{url:'/not-read'}},{id:'custom',name:'Custom',image:{blob:new Blob(['custom'],{type:'image/png'})}}];script.text={engine:'codex',model:'known',manual:false,effort:'high',maxTokens:4096,thinking:true};script.target='kids';script.premise='Premise';script.style='Style';script.seconds=15;script.count=3;");
+    const s=plain(await run('textWorkflowDraft(script)'));
+    assert.deepEqual(s.workflowDraft.cast,[{id:'lib',name:'Library',libraryId:'lib'},{id:'custom',name:'Custom',draftSlot:'cast1'}]);
+    assert.deepEqual(s.draftFiles,{cast1:{mime:'image/png',data:Buffer.from('custom').toString('base64')}});
+    assert.equal(s.workflowDraft.count,3);assert.equal(s.workflowDraft.text.effort,'high');
+    run("kids.cast=script.cast;kids.width=480;kids.height=832;kids.seed='12';kids.upscale=true;kids.upscaleMode='fast';");
+    const k=plain(await run('textWorkflowDraft(kids)'));
+    assert.equal(k.workflowDraft.kidsTab,'story');assert.equal(k.workflowDraft.width,480);assert.equal(k.workflowDraft.upscaleMode,'fast');
+    assert.deepEqual(k.draftFiles,s.draftFiles);
+  }finally{
+    context.beforeCast=before;context.beforeKidsCast=beforeKids;
+    run('script.cast=beforeCast;kids.cast=beforeKidsCast');context.FileReader=reader;
+  }
+});
+
+test('continue controls are present on every history and result status, and script results import their parsed cast and shots',async()=>{
+  const oldScroll=context.window.scrollTo;context.window.scrollTo=()=>{};
+  try{
+    for(const status of ['queued','running','failed','cancelled','completed','needs_input']){
+      context.testJob={localId:'continue-fixture',kind:'llm',engineTag:'workflow',taskLabel:'剧本生成',status,canRetry:true,
+        workflowDraft:{tab:'script',target:'director',premise:'fixture',style:'',seconds:10,count:1,text:{engine:'llm',model:'fixture'},cast:[]},
+        references:[],result:{text:'{"title":"Fixture","shots":[{"prompt":"Scene","frames":73,"characters":[]}]}'},artifacts:[]};
+      const history=run("state.jobs=[testJob];filter='all';historyView()");
+      assert.ok(descendants(history,'button').some(b=>b.textContent==='续写'));
+      run('showJob(testJob)');
+      const buttons=descendants(byId('dialog'),'button');
+      assert.ok(buttons.some(b=>b.textContent==='继续续写'));
+      if(status==='completed'){
+        await buttons.find(b=>b.textContent==='导入导演模式').listeners.click({stopPropagation(){}});
+        assert.equal(run('page+":"+workflowTab'),'workflows:director');
+        assert.equal(run('director.shots[0].prompt'),'Scene');
+      }
+    }
+  }finally{context.window.scrollTo=oldScroll;run('closeDialog();state.jobs=[]');}
+});
+
+test('IP roster discovery prompt and parser support structured, fenced, fallback and bounded deduplicated rosters',()=>{
+  const prompt=run("ipRosterPrompt('汪汪队','3D 动画',6)");
+  for(const term of ['汪汪队','3D 动画','6 位','"characters"','"role"','"appearance"','JSON'])assert.ok(prompt.includes(term),term);
+  assert.match(run("ipRosterPrompt('IP','',0)"),/4–8/);
+  const raw=JSON.stringify({ip:'Pony',style:'3D',characters:[
+    {name:'Rainbow Dash',role:'pilot',appearance:'blue {coat}'},{name:' Ｒａｉｎｂｏｗ dash ',appearance:'duplicate'},
+    {name:'Twilight',appearance:'purple'},{}]});
+  for(const input of [raw,'prose {bad}\n```json\n'+raw+'\n```']){
+    context.rosterRaw=input;
+    const roster=plain(run('parseIpRoster(rosterRaw)'));
+    assert.equal(roster.structured,true);assert.equal(roster.ip,'Pony');assert.equal(roster.style,'3D');
+    assert.deepEqual(roster.characters.map(({name,role,appearance,selected})=>({name,role,appearance,selected})),[
+      {name:'Rainbow Dash',role:'pilot',appearance:'blue {coat}',selected:true},
+      {name:'Twilight',role:'',appearance:'purple',selected:true}]);
+    assert.notEqual(roster.characters[0].id,roster.characters[1].id);
+  }
+  context.rosterRaw='1. 阿奇：蓝色制服\n2、毛毛: 红色帽子\n3. 阿奇: 重复';
+  const fallback=plain(run('parseIpRoster(rosterRaw)'));
+  assert.equal(fallback.structured,false);assert.deepEqual(fallback.characters.map(c=>[c.name,c.appearance]),[['阿奇','蓝色制服'],['毛毛','红色帽子']]);
+  context.rosterRaw=JSON.stringify({characters:Array.from({length:20},(_,i)=>({name:'Hero '+i}))});
+  assert.equal(run('parseIpRoster(rosterRaw).characters.length'),12);
+  assert.equal(run("parseIpRoster('').characters.length"),0);
+});
+
+test('character sheet prompts specify layout, identity and reference preservation',()=>{
+  for(const [style,terms] of Object.entries({single:['单角色全身','三分之四'],turnaround:['正面','侧面','背面'],expressions:['2×3','大笑','左侧三分之一']})){
+    context.sheet=style;
+    const p=run("characterPrompt('Pony','Rainbow','blue',sheet,false)");
+    for(const term of [...terms,'Rainbow','blue','无文字','水印'])assert.ok(p.includes(term),term);
+    assert.ok(!p.includes('唯一身份依据'));
+    const ref=run("characterPrompt('Pony','Rainbow','blue',sheet,true)");
+    assert.ok(ref.startsWith(p));assert.match(ref,/唯一身份依据/);assert.match(ref,/面部特征/);
+  }
+});
+
+test('existing character expansion sends source image to both image engines and keeps original unless replacing',async()=>{
+  const originalApi=run('api'),originalPoll=run('pollAll'),originalPrepare=run('imagePrepared'),originalReader=context.FileReader,oldState=run('state');
+  const bodies=[];
+  context.captureSubmit=async(route,body)=>{bodies.push({route,body});return {localId:'reference-'+bodies.length,status:'queued'};};
+  context.FileReader=class{readAsDataURL(blob){blob.arrayBuffer().then(data=>{this.result='data:'+blob.type+';base64,'+Buffer.from(data).toString('base64');this.onload();});}};
+  try{
+    run("api=captureSubmit;pollAll=async()=>{};imagePrepared=async b=>b;state={...state,jobs:[]}");
+    const fixture="{group:'Pony',name:'Rainbow · 多表情',appearance:'blue',sheetStyle:'expressions',imageEngine:'codex',model:'known',manual:true,size:'1536x1024',quality:'high',imageWidth:1024,imageHeight:1024,imageProfile:'portrait',imageUpscale:true,imageUpscaleMode:'alternate'}";
+    run("var expansionImage={id:'original',name:'Rainbow',mime:'image/png',blob:new Blob(['image fixture'],{type:'image/png'})}");
+    await run("submitCharacter("+fixture+",null,expansionImage)");
+    await run("submitCharacter({..."+fixture+",imageEngine:'media',sheetStyle:'turnaround'},expansionImage,expansionImage)");
+    const codex=bodies[0],media=bodies[1];
+    assert.equal(codex.route,'codex/submit');assert.equal(codex.body.images[0].dataBase64,Buffer.from('image fixture').toString('base64'));
+    assert.equal(codex.body.workflow.itemId,undefined);assert.equal(codex.body.workflowDraft.sheetStyle,'expressions');assert.ok(codex.body.workflow.upscaleAfter);
+    assert.match(codex.body.prompt,/唯一身份依据/);
+    assert.equal(media.route,'media/submit');assert.equal(media.body.job.capability,'image_to_image');assert.equal(media.body.job.profile,'flux');
+    assert.equal(media.body.files.image.data,Buffer.from('image fixture').toString('base64'));
+    assert.equal(media.body.workflow.itemId,'original');assert.equal(media.body.workflowDraft.sheetStyle,'turnaround');
+    assert.deepEqual(plain(media.body.upscale),{enabled:true,mode:'alternate'});
+  }finally{
+    context.originalApi=originalApi;context.originalPoll=originalPoll;context.originalPrepare=originalPrepare;context.originalState=oldState;
+    run('api=originalApi;pollAll=originalPoll;imagePrepared=originalPrepare;state=originalState');context.FileReader=originalReader;
+  }
+});
+
+test('discovery review does not submit images; one-click uses discovered roster and snapshotted image settings',async()=>{
+  const originalApi=run('api'),originalPoll=run('pollAll'),originalBatch=run('startKidsBatch'),oldState=run('state'),oldPage=run('page');
+  const bodies=[],batches=[];
+  context.discoverApi=async(route,body)=>{
+    assert.equal(route,'codex/submit');bodies.push(body);
+    return {localId:'discovery-'+bodies.length,status:'completed',result:{text:'{"ip":"Pony","style":"3D","characters":[{"name":"Rainbow","appearance":"blue"}]}'}};
+  };
+  context.captureBatch=async(...args)=>batches.push(plain(args));
+  try{
+    run("api=discoverApi;pollAll=async()=>{};startKidsBatch=captureBatch;state={...state,jobs:[]};page='settings';Object.assign(kids,{ipName:'Pony',ipCount:4,ipNotes:'animation',sheetStyle:'turnaround',imageEngine:'codex',model:'image-model',manual:true,discoverText:{engine:'codex',model:'text-model',manual:true,effort:'high'}})");
+    await run('discoverIp(false)');
+    assert.equal(bodies[0].taskLabel,'IP 角色发现');assert.equal(bodies[0].mode,'text');assert.equal(bodies[0].model,'text-model');
+    assert.equal(bodies[0].workflowDraft.ipCount,4);assert.equal(batches.length,0);assert.equal(run('kids.roster[0].name'),'Rainbow');
+    await run('discoverIp(true)');
+    assert.equal(batches.length,1);assert.equal(batches[0][0][0].name,'Rainbow');assert.equal(batches[0][1],'Pony');
+    assert.equal(batches[0][2].model,'image-model');assert.equal(batches[0][2].sheetStyle,'turnaround');assert.equal(batches[0][2].rosterStyle,'3D');
+  }finally{
+    context.originalApi=originalApi;context.originalPoll=originalPoll;context.originalBatch=originalBatch;context.originalState=oldState;context.originalPage=oldPage;
+    run('api=originalApi;pollAll=originalPoll;startKidsBatch=originalBatch;state=originalState;page=originalPage;kids.discovering=false');
+  }
+});
+
+test('continue IP discovery history restores settings and editable roster without submitting images',()=>{
+  const oldScroll=context.window.scrollTo;context.window.scrollTo=()=>{};
+  try{
+    for(const engine of ['codex','llm']){
+      context.testJob={engineTag:'workflow',kind:engine,taskLabel:'IP 角色发现',status:'completed',
+        workflowDraft:{tab:'kids',kidsTab:'library',ipName:'小马宝莉',ipNotes:'3D 动画',ipCount:8,sheetStyle:'turnaround',
+          discoverText:{engine,model:'custom',effort:'high',maxTokens:4096,thinking:true}},
+        result:{text:'{"ip":"小马宝莉","characters":[{"name":"云宝","role":"主角","appearance":"蓝色"}]}'}};
+      run('continueJob(testJob)');
+      assert.equal(run('page+":"+workflowTab+":"+kids.tab'),'workflows:kids:library');
+      assert.equal(run('kids.ipName'),'小马宝莉');assert.equal(run('kids.ipNotes'),'3D 动画');
+      assert.equal(run('kids.ipCount'),8);assert.equal(run('kids.sheetStyle'),'turnaround');
+      assert.equal(run('kids.discoverText.engine'),engine);assert.equal(run('kids.discoverText.maxTokens'),4096);
+      assert.equal(run('kids.roster[0].name'),'云宝');assert.equal(run('kids.roster[0].selected'),true);
+      assert.equal(run('kidsBatch.active'),false);
+      context.testJob.status='failed';run('continueJob(testJob)');assert.equal(run('kids.roster.length'),0);
+    }
+  }finally{context.window.scrollTo=oldScroll;run('closeDialog()');}
+});
+
+test('IP batch submits one image at a time, waits for upscale and library save, counts failures and stops remaining queue',async()=>{
+  const before=run('state'),beforeApi=run('api'),beforePage=run('page');
+  const jobs=new Map(),groups=[],items=[],events=[];
+  let next=0,releaseSave;
+  const snapshot=()=>({...before,characters:{groups:[...groups],items:[...items]},jobs:[...jobs.values()]});
+  const job=(workflow,workflowDraft)=>{const j={localId:'batch-test-'+(++next),status:'queued',workflow,workflowDraft};jobs.set(j.localId,j);return j;};
+  context.queueApi=async(route,body)=>{
+    if(route==='state')return snapshot();
+    if(route==='characters/groups'){groups.push(body.name);events.push('group:'+body.name);return snapshot().characters;}
+    if(route==='codex/submit'){events.push('submit:'+body.workflow.name);assert.equal(body.workflow.sheetStyle,'expressions');return job(body.workflow,body.workflowDraft);}
+    if(route==='characters/items'){
+      events.push('saving:'+body.name);
+      if(body.name==='A')await new Promise(resolve=>releaseSave=resolve);
+      items.push({id:body.name,...body});events.push('saved:'+body.name);return items.at(-1);
+    }
+    const [_,id,action]=route.split('/');
+    if(action==='poll')return jobs.get(id);
+    if(action==='upscale-chain'){events.push('upscale:'+body.workflow.name);return job(body.workflow,body.workflowDraft);}
+    if(action==='workflow-done'){const j={...jobs.get(id)};delete j.workflow;jobs.set(id,j);return j;}
+    throw Error('Unexpected '+route);
+  };
+  const until=async predicate=>{for(let i=0;i<60;i++){if(predicate())return;await new Promise(resolve=>setImmediate(resolve));}assert.fail('batch did not advance');};
+  const terminalJob=(id,status='completed')=>{
+    const j={...jobs.get(id),status,artifacts:status==='completed'?[{kind:'image',filename:id+'.png'}]:[]};
+    jobs.set(id,j);context.completedBatchJob=j;run('rememberJob(completedBatchJob);void pollAll()');
+  };
+  try{
+    context.batchState=snapshot();
+    run("api=queueApi;state=batchState;page='settings';Object.assign(kids,{discovering:false,imageEngine:'codex',model:'image-model',manual:true,sheetStyle:'expressions',imageUpscale:true,imageUpscaleMode:'restore'})");
+    const done=run("startKidsBatch(['A','B','C','D'].map(name=>({name,appearance:'blue'})),'New IP')");
+    await until(()=>events.includes('submit:A'));
+    assert.deepEqual(events,['group:New IP','submit:A']);
+    terminalJob('batch-test-1');await until(()=>events.includes('upscale:A'));
+    assert.ok(!events.includes('submit:B'));
+    terminalJob('batch-test-2');await until(()=>!!releaseSave);
+    assert.ok(!events.includes('submit:B'));assert.equal(run('kidsBatch.done'),0);
+    releaseSave();await until(()=>events.includes('submit:B'));
+    assert.ok(events.indexOf('saved:A')<events.indexOf('submit:B'));assert.equal(run('kidsBatch.done'),1);
+    terminalJob('batch-test-3','failed');await until(()=>events.includes('submit:C'));
+    assert.equal(run('kidsBatch.failed'),1);
+    run('kidsBatch.cancel=true');terminalJob('batch-test-4');await until(()=>events.includes('upscale:C'));
+    terminalJob('batch-test-5');await done;
+    assert.deepEqual(items.map(c=>c.name),['A','C']);
+    assert.ok(!events.includes('submit:D'));assert.equal(run('kidsBatch.active'),false);
+    assert.equal(run('kidsBatch.done'),2);assert.equal(run('kidsBatch.failed'),1);assert.equal(run('kidsBatch.queue.length'),0);
+  }finally{
+    if(releaseSave)releaseSave();
+    context.beforeBatchState=before;context.beforeBatchApi=beforeApi;context.beforeBatchPage=beforePage;
+    run('api=beforeBatchApi;state=beforeBatchState;page=beforeBatchPage;Object.assign(kidsBatch,{active:false,total:0,done:0,failed:0,cancel:false,queue:[]})');
+  }
+});
+
+test('reference voice import, pairing, selection and continued clone jobs', async()=>{
+  const oldState=run('state'),oldScroll=context.window.scrollTo;
+  context.window.scrollTo=()=>{};
+  try {
+    context.voiceFiles=[Object.assign(new Blob(['audio'],{type:'audio/mpeg'}),{name:'侯亮平.mp3'}),
+      Object.assign(new Blob(['原文'],{type:'text/plain'}),{name:'侯亮平.txt'}),
+      Object.assign(new Blob(['audio'],{type:'audio/wav'}),{name:'李宏伟Bowie.wav'})];
+    const items=await run('voiceImportEntries(voiceFiles)');
+    assert.deepEqual(Array.from(items,x=>[x.name,x.transcript]),[['侯亮平','原文'],['李宏伟Bowie','']]);
+    run('state={...state,config:{hasStudioToken:true},voices:[{id:"speaker",name:"侯亮平",transcript:"原文",mime:"audio/mpeg",size:5,url:"/media/voices/a.mp3"}]};delete drafts.tts;mediaTask="tts";draft("tts").ttsMode="clone";');
+    assert.match(run('mediaView().text()'),/参考音色克隆.*音色素材库.*侯亮平/);
+    run('selectVoice(draft("tts"),state.voices[0])');
+    assert.equal(run('draft("tts").prompt_text'),'原文');
+    assert.equal(run('draft("tts").slots.audio.voiceId'),'speaker');
+    run('selectVoice(draft("tts"),state.voices[0])');
+    assert.equal(run('draft("tts").slots.audio'),undefined);
+    run('continueJob({kind:"studio",retry:{job:{task:"audio.clone",prompt:"朗读",prompt_text:"参考",seed:7},fileSlots:{audio:{filename:"audio.wav"}}},references:[{name:"audio",filename:"audio.wav",url:"/media/references/audio.wav",mime:"audio/wav"}]})');
+    assert.equal(run('page+":"+engine+":"+mediaTask'),'create:media:tts');
+    assert.equal(run('draft("tts").ttsMode'),'clone');
+    assert.equal(run('draft("tts").slots.audio.filename'),'audio.wav');
+    assert.equal(run('draft("tts").prompt_text'),'参考');
+    assert.equal(run('draft("tts").prompt'),'朗读');
+    assert.equal(run('draft("tts").seed'),7);
+    assert.equal(run('draft("tts").consent'),false);
+  } finally {context.oldVoiceState=oldState;run('state=oldVoiceState;delete drafts.tts');delete context.oldVoiceState;context.window.scrollTo=oldScroll;}
+});
+
+test('ten minute director plans and parses full shot budgets',async()=>{
+  const plan=Array.from(run('planFrames(600)'));
+  const total=plan.reduce((a,b)=>a+b,0);
+  assert.ok(plan.length>=59&&plan.length<=70);
+  assert.ok(total<=14400&&total>=14380);
+  assert.ok(plan.every(f=>f>=39&&f<=243&&(f-5)%17===0));
+  const result=run('parseScript(JSON.stringify({shots:Array.from({length:125},()=>({prompt:"scene",frames:243}))}),[],600)');
+  assert.equal(result.shots.length,120);
+  assert.ok(result.shots.reduce((n,s)=>n+s.frames,0)<=14400);
+  const oldFetch=context.fetch;let sent;
+  try {
+    context.fetch=async(url,opts)=>{sent=JSON.parse(opts.body);return {ok:true,json:async()=>({status:'queued'})};};
+    await run('submitDirector({...videoDefaults(),cast:[],shots:parseScript(JSON.stringify({shots:Array.from({length:120},()=>({prompt:"scene",frames:243}))}),[],600).shots},"导演模式")');
+    assert.equal(sent.job.shots.length,120);
+    assert.ok(sent.job.shots.reduce((n,s)=>n+s.frames,0)<=14400);
+  }finally{context.fetch=oldFetch;}
+});
+
+test('clone submission uses studio audio slot and requires fresh consent',async()=>{
+  const oldState=run('state'),oldFetch=context.fetch,oldReader=context.FileReader;
+  let sent;
+  context.FileReader=class { async readAsDataURL(blob){this.result='data:'+blob.type+';base64,'+Buffer.from(await blob.arrayBuffer()).toString('base64');this.onload();} };
+  context.fetch=async(url,options)=>{sent=JSON.parse(options.body);return {ok:true,json:async()=>({status:'queued'})};};
+  try {
+    run('state={...state,config:{hasStudioToken:true}};delete drafts.tts;Object.assign(draft("tts"),{ttsMode:"clone",prompt:"朗读",prompt_text:"原文",seed:"42",slots:{audio:fileAsset(new Blob(["audio"],{type:"audio/wav"}),"ref.wav")}})');
+    await assert.rejects(run('submitMedia("tts",draft("tts"))'),/授权/);
+    run('draft("tts").consent=true');
+    await run('submitMedia("tts",draft("tts"))');
+    assert.equal(sent.kind,'studio');
+    assert.deepEqual(sent.job,{task:'audio.clone',prompt:'朗读',consent:true,prompt_text:'原文',seed:42});
+    assert.equal(sent.files.audio.mime,'audio/wav');
+    assert.equal(sent.files.audio.data,Buffer.from('audio').toString('base64'));
+    assert.equal(run('draft("tts").consent'),false);
+  }finally{
+    context.oldVoiceState=oldState;run('state=oldVoiceState;delete drafts.tts');delete context.oldVoiceState;
+    context.fetch=oldFetch;context.FileReader=oldReader;
+  }
+});

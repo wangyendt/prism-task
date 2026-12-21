@@ -13,3 +13,6 @@ local.properties
 *.iml
 captures/
 app/libs/sherpa-onnx*.aar
+outputs/
+.venv-prism-desktop/
+desktop-web/runtime/
