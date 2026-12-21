@@ -1174,6 +1174,8 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       String label = statusLabel(job.status);
       if (UiRules.isTransfer(job.status)) {
         meta.setText(job.transferTotal == 0 && job.stage.equals("准备素材") ? "正在准备素材…" :
+            job.status.equals("downloading") && job.stage.equals("排队下载结果") ? "排队下载结果 · " +
+                UiRules.transferText(job.status, job.transferBytes, job.transferTotal) :
             UiRules.transferText(job.status, job.transferBytes, job.transferTotal));
       } else meta.setText(UiKit.safe(label + (stage.isBlank() || label.equals(stage) ? "" : " · " + stage)
           + (job.created > 0 && end > 0 ? (live ? " · 已用时 " : " · 用时 ") + duration : "")));
@@ -1189,6 +1191,15 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
 
   boolean retryable(PrismApp.Job job) {
     return "failed".equals(job.status) || "cancelled".equals(job.status);
+  }
+
+  private String failureMessage(PrismApp.Job job) {
+    String message = job.message.isBlank() ? job.result.optString("errorMessage") : job.message;
+    if (job.usesCodex() && "failed".equals(job.status)) {
+      if (message.isBlank()) message = TaskFailure.describe(job.result.optString("errorCode", job.status), job.model, job.effort);
+      return TaskFailure.withDetail(message, job.result.optString("errorDetail"));
+    }
+    return message;
   }
 
   void retryJob(PrismApp.Job job) {
@@ -1208,7 +1219,13 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
   }
 
   View retryButton(PrismApp.Job job) {
-    return button(app.canRetry(job) ? "重试" : "重新编辑重试", "refresh", true, () -> retryJob(job));
+    boolean redownload = PrismApp.canRedownload(job);
+    return button(redownload ? "重新生成" : app.canRetry(job) ? "重试" : "重新编辑重试",
+        "refresh", !redownload, () -> retryJob(job));
+  }
+
+  View redownloadButton(PrismApp.Job job) {
+    return button("重新下载", "download", true, () -> app.redownload(job));
   }
 
   void history() {
@@ -1261,10 +1278,12 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       card.addView(text(format(job.created), 11, MUTED, false));
       gap(card,8);
       if (retryable(job)) {
-        String message = job.message.isBlank() ? job.result.optString("errorMessage") : job.message;
+        String message = failureMessage(job);
         if (!message.isBlank()) { hint(card, message, CORAL); gap(card, 8); }
-        card.addView(retryButton(job)); gap(card, 8);
+        if ("failed".equals(job.status) && job.result.has("errorCode")) card.addView(mono(job.result.optString("errorCode"), 10, MUTED));
       }
+      if (PrismApp.canRedownload(job)) { card.addView(redownloadButton(job)); gap(card, 8); }
+      if (retryable(job)) { card.addView(retryButton(job)); gap(card, 8); }
       card.addView(button("续写", "pen", false, () -> continueJob(job))); gap(card, 8);
       card.addView(button("删除记录", "close", false, () -> UiKit.showModal(new AlertDialog.Builder(this)
           .setTitle("删除此任务及本机产物？").setNegativeButton("保留",null)
@@ -1307,6 +1326,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     meta.addView(statusRow);
     gap(meta, 12);
     jobProgress(meta, job);
+    if (PrismApp.canRedownload(job)) { gap(meta, 12); meta.addView(redownloadButton(job)); }
     if (retryable(job)) { gap(meta, 12); meta.addView(retryButton(job)); }
     gap(meta, 18);
     eyebrow(meta, "REQUEST / 提交信息");
@@ -1420,10 +1440,11 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
         LinearLayout fail = card(content);
         hint(
             fail,
-            !job.message.isBlank() ? job.message : job.usesCodex() ? TaskFailure.describe(job.result.optString("errorCode", job.status), job.model, job.effort) : job.result.optString("errorMessage","任务未完成"),
+            failureMessage(job).isBlank() ? "任务未完成" : failureMessage(job),
             CORAL);
         gap(fail, 12);
-        if(job.usesCodex()) fail.addView(mono(job.result.optString("errorCode", job.status), 10, MUTED));
+        if(job.usesCodex() || MediaProtocol.isExtractError(job.result.optString("errorCode")))
+          fail.addView(mono(job.result.optString("errorCode", job.status), 10, MUTED));
         gap(fail, 16);
         fail.addView(button("继续续写", "pen", false, () -> {
           continueJob(current);
@@ -1515,13 +1536,6 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
         hint(content, job.message, CORAL);
         gap(content, 10);
       }
-      JSONArray artifacts = job.result.optJSONArray("artifacts");
-      if (artifacts != null
-          && artifacts.length() > job.files.size()
-          && job.status.equals("completed")) {
-        content.addView(button("重新下载产物", "download", false, () -> app.download(current)));
-        gap(content, 16);
-      }
       JSONObject usage = job.result.optJSONObject("usage");
       if (usage != null) {
         LinearLayout u = card(content);
@@ -1552,15 +1566,25 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
 
   void continueJob(PrismApp.Job j) {
     if (app.submitting || app.importing) { toast("请等待素材处理结束"); return; }
+    // Codex already has its own independent staging path. All other history
+    // references must be copied before attaching them to an active draft.
+    if ((!j.references.isEmpty() || !j.draftReferences.isEmpty()) && (WorkflowHistory.isWorkflow(j) || !j.usesCodex())) {
+      toast("正在恢复素材…");
+      app.restoreDraftReferences(j, staged -> {
+        if (!isDestroyed()) applyContinuedJob(j, staged);
+      });
+    } else applyContinuedJob(j, WorkflowHistory.StagedReferences.EMPTY);
+  }
+
+  private void applyContinuedJob(PrismApp.Job j, WorkflowHistory.StagedReferences staged) {
     JSONObject retry = j.retrySpec == null ? new JSONObject() : j.retrySpec;
     JSONObject body = retry.optJSONObject("body");
     JSONObject spec = body == null ? null : body.optJSONObject("job");
     if (spec == null) spec = new JSONObject();
-    if (WorkflowHistory.restore(app.workflows, j, app.artifactDir(), app.catalog)) {
+    if (WorkflowHistory.restore(app.workflows, j, staged, app.catalog)) {
       navigate("workflows"); return;
     }
     if ("extract".equals(j.kind)) {
-      app.setEngine("media"); app.mediaDraft.task = "extend_video"; navigate("studio");
       inputsUi.douyin(retry.optString("text", j.prompt), "extend_video", "video");
       return;
     }
@@ -1601,15 +1625,8 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       draft.voice = spec.optString("voice", "");
       draft.cloneVoice = "audio.clone".equals(spec.optString("task"));
       draft.promptText = spec.optString("prompt_text", ""); draft.voiceId = ""; draft.audioName = "历史参考音频";
-      JSONObject slots = retry.optJSONObject("fileSlots");
-      if (slots != null) for (String slot : MediaStudioSection.allowed(app.mediaDraft.task, draft)) {
-        JSONObject ref = slots.optJSONObject(slot);
-        if (ref == null) continue;
-        File file = new File(app.artifactDir(), ref.optString("filename"));
-        if (j.references.contains(file) && file.isFile() && !java.nio.file.Files.isSymbolicLink(file.toPath()))
-          draft.slots.put(slot, new MediaPayload.Slot(file, ref.optString("mime")));
-      }
-      if (retryable(j) && !app.canRetry(j)) {
+      draft.slots.putAll(staged.slots(retry, MediaStudioSection.allowed(app.mediaDraft.task, draft)));
+      if (!draft.slots.keySet().containsAll(MediaStudioSection.required(app.mediaDraft.task, draft)) || retryable(j) && !app.canRetry(j)) {
         if (draft.slots.isEmpty()) toast("该历史记录未保存可用的原素材槽位，已定位到对应创作页");
         else toast("已回填仍可用的原素材，请确认必需素材与参数");
       }
@@ -1657,7 +1674,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       toast("图片文件已移除");
       return;
     }
-    if (file.getParentFile().equals(new File(getCacheDir(), "inputs"))) {
+    if (file.getParentFile().equals(new File(getCacheDir(), "inputs")) || file.getParentFile().equals(new File(getCacheDir(), "draft-refs"))) {
       app.io.execute(
           () -> {
             try {
@@ -1695,6 +1712,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       if (file.isFile()
           && (parent.equals(app.artifactDir().getCanonicalFile())
               || parent.equals(new File(getCacheDir(), "inputs").getCanonicalFile())
+              || parent.equals(new File(getCacheDir(), "draft-refs").getCanonicalFile())
               || parent.equals(new File(getCacheDir(), "shared").getCanonicalFile())
                 || parent.equals(new File(getFilesDir(), "characters").getCanonicalFile())
               || parent.equals(new File(getCacheDir(), "camera").getCanonicalFile()))) return file;

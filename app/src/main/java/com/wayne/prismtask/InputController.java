@@ -112,7 +112,7 @@ final class InputController {
     String mime=MediaStudioSection.slotMime(slot);
     String[] choices=mime.startsWith("image")?new String[]{"相册 / 文件多选","实时拍照","外部 App 分享导入"}:
         mime.startsWith("audio")?new String[]{"选择音频文件","应用内录音","外部 App 分享导入"}:
-        new String[]{"相册 / 文件选择","实时录像","抖音链接提取","外部 App 分享导入"};
+        new String[]{"相册 / 文件选择","实时录像","外部 App 分享导入"};
     UiKit.showModal(new AlertDialog.Builder(a).setTitle("添加"+MediaStudioSection.slotLabel(slot)).setItems(choices,(dialog,n)->{
       if(busy){a.toast("正在导入素材，请稍后");return;}
       this.task=task;this.slot=slot;this.mime=mime;
@@ -120,7 +120,6 @@ final class InputController {
       else if(n==0) pick.launch(mime.startsWith("audio")?new String[]{mime,"video/webm","application/octet-stream"}:new String[]{mime});
       else if(n==1 && mime.startsWith("audio")) record(file->attach(task,slot,new MediaPayload.Slot(file,"audio/wav")));
       else if(n==1) camera(task,slot,mime);
-      else if(n==2 && mime.startsWith("video")) douyin("",task,slot);
       else a.toast("在其他 App 的分享菜单中选择 Prism Task");
     }).setNegativeButton("取消",null));
   }
@@ -255,11 +254,11 @@ final class InputController {
     // Clear the activity's copy immediately, without revoking temporary URI grants before staging.
     intent.removeExtra(Intent.EXTRA_STREAM);intent.removeExtra(Intent.EXTRA_TEXT);intent.setClipData(null);intent.setAction(null);
     if(type.equals("text/plain")&&text!=null) {
-      String incoming=text;
-      if(UiRules.hasDouyinUrl(text)) UiKit.showModal(new AlertDialog.Builder(a).setTitle("检测到抖音链接")
-          .setItems(new String[]{"提取视频","填入提示词"},(d,i)->{
-            if(i==0)douyin(incoming,"extend_video","video");else fillPrompt(incoming);
-          }).setNegativeButton("取消",null));
+      if(UiRules.hasDouyinUrl(text)) {
+        String target=MediaStudioSection.allowed(a.app.mediaDraft.task,a.app.mediaDraft.draft()).contains("video")?
+            a.app.mediaDraft.task:"extend_video";
+        douyin(text,target,"video");
+      }
       else fillPrompt(text);
       return;
     }
@@ -377,7 +376,10 @@ final class InputController {
               List<String> current=type.startsWith("image")?
                   MediaStudioSection.imageDestinationSlots(target,draft,targetSlot):destinationSlots;
               count=Math.min(count,current.size());
-              for(int i=0;i<count;i++)draft.slots.put(current.get(i),copied.get(i));
+              for(int i=0;i<count;i++){
+                a.app.cancelInlineExtraction(draft,current.get(i));
+                draft.slots.put(current.get(i),copied.get(i));
+              }
               for(int i=count;i<copied.size();i++)copied.get(i).file().delete();
               if(count>0){
                 draft.consent=false;
@@ -412,6 +414,7 @@ final class InputController {
   }
   void attach(String task,String slot,MediaPayload.Slot value) {
     var d=a.app.mediaDraft.draft(task);
+    a.app.cancelInlineExtraction(d,slot);
     d.slots.put(slot,value);d.consent=false;
     if(task.equals("tts") && slot.equals("audio")){d.voiceId="";d.promptText="";d.audioName="新音色";}
     showTask(task);
@@ -429,23 +432,11 @@ final class InputController {
     });
   }
   void douyin(String text,String task,String slot) {
-    LinearLayout body=a.vertical();a.pad(body,20);
-    EditText input=new UiKit(a).edit(body,text,"粘贴抖音分享内容或链接",true,v->{});
-    AlertDialog dialog=new AlertDialog.Builder(a).setTitle("抖音链接提取").setView(body)
-        .setNegativeButton("取消",null).setPositiveButton("提取",null).create();
-    dialog.setOnShowListener(v->dialog.getButton(-1).setOnClickListener(b->{
-      String share=input.getText().toString();
-      if(!UiRules.hasDouyinUrl(share)){input.setError("请粘贴有效的抖音分享链接");return;}
-      dialog.dismiss();
-      a.launchGateway(()->a.app.extractDouyinVideo(share,(job,error)->{
-        if(error!=null){a.toast(error);return;}
-        if(job!=null)for(File f:job.files)if(job.artifactKind(f).equals("video")){
-          relay(f,task,slot);return;
-        }
-        a.toast("未找到视频产物");
-      }));
-    }));
-    UiKit.showModal(dialog);
+    var draft=a.app.mediaDraft.draft(task);
+    a.app.cancelInlineExtraction(draft,slot);
+    var state=draft.extraction(slot);
+    state.text=text;state.status="";state.errorCode="";state.errorMessage="";
+    showTask(task);
   }
   void record(Consumer<File> callback) {
     mic(()->{

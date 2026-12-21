@@ -1,7 +1,9 @@
 package com.wayne.prismtask;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
 import java.util.regex.*;
 import org.json.*;
@@ -59,7 +61,7 @@ final class WorkflowHistory {
     return cast(story(k), chars, false);
   }
   static Snapshot director(WorkflowDrafts drafts, List<DirectorCharacter> chars, WorkflowDrafts.Video v) throws JSONException {
-    return cast(v == drafts.kids.video ? story(drafts.kids) : video(new JSONObject().put("tab", "director"), v), chars, true);
+    return cast((v == drafts.kids.video ? story(drafts.kids) : video(new JSONObject().put("tab", "director"), v)).put("pictureBinding", "shot"), chars, true);
   }
   static Snapshot character(WorkflowDrafts.Kids k, String group, String name) throws JSONException {
     return character(k.imageSettings(), group, name, k.appearance);
@@ -121,8 +123,57 @@ final class WorkflowHistory {
     File file = new File(directory, name);
     return files.contains(file) && file.isFile() && !Files.isSymbolicLink(file.toPath()) ? file : null;
   }
-  private static List<DirectorCharacter> restoreCast(WorkflowDrafts d, PrismApp.Job j, JSONObject retry,
-      JSONArray entries, JSONArray meta, File dir, boolean legacy) {
+
+  /** Private draft copies; indexed by the original filename, but never read from history again. */
+  record StagedReferences(Map<String, File> references, Map<String, File> draftReferences) {
+    static final StagedReferences EMPTY = new StagedReferences(Map.of(), Map.of());
+    Map<String, MediaPayload.Slot> slots(JSONObject retry, List<String> allowed) {
+      Map<String, MediaPayload.Slot> result = new LinkedHashMap<>();
+      JSONObject slots = object(retry, "fileSlots");
+      for (String slot : allowed) {
+        JSONObject ref = slots.optJSONObject(slot);
+        if (ref == null) continue;
+        File file = references.get(ref.optString("filename"));
+        if (file != null) result.put(slot, new MediaPayload.Slot(file, ref.optString("mime")));
+      }
+      return result;
+    }
+  }
+
+  /** Called on the IO executor. The returned file is owned by the draft, not the job. */
+  static File stageDraftCopy(File dir, File source) {
+    File target = null;
+    try {
+      if (!source.isFile() || Files.isSymbolicLink(source.toPath())) return null;
+      if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) return null;
+      String name = source.getName();
+      int dot = name.lastIndexOf('.');
+      target = File.createTempFile("reference-draft-", dot < 0 ? ".bin" : name.substring(dot), dir);
+      Files.copy(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+      return target;
+    } catch (IOException e) {
+      if (target != null) target.delete();
+      return null;
+    }
+  }
+
+  private static Map<String, File> stageFiles(List<File> files, File history, File cache) {
+    Map<String, File> result = new HashMap<>();
+    for (File source : files) {
+      String name = source.getName();
+      if (!name.matches("reference-[A-Za-z0-9_.-]+") || !source.equals(new File(history, name))) continue;
+      File copy = stageDraftCopy(cache, source);
+      if (copy != null) result.put(name, copy);
+    }
+    return Map.copyOf(result);
+  }
+
+  static StagedReferences stageReferences(PrismApp.Job job, File history, File cache) {
+    return new StagedReferences(stageFiles(job.references, history, cache), stageFiles(job.draftReferences, history, cache));
+  }
+
+  private static List<DirectorCharacter> restoreCast(WorkflowDrafts d, JSONObject retry,
+      JSONArray entries, JSONArray meta, StagedReferences staged, boolean legacy) {
     List<DirectorCharacter> result = new ArrayList<>();
     Map<String, JSONObject> metadata = new HashMap<>();
     for (JSONObject item : objects(meta)) metadata.put(item.optString("id"), item);
@@ -137,10 +188,12 @@ final class WorkflowHistory {
           break;
         }
       }
-      if (image == null && item.has("slot"))
-        image = saved(object(object(retry, "fileSlots"), item.optString("slot")), j.references, dir);
-      if (image == null && extra.has("draftSlot"))
-        image = saved(object(object(retry, "draftReferences"), extra.optString("draftSlot")), j.draftReferences, dir);
+      if (image == null) {
+        if (item.has("slot"))
+          image = staged.references().get(object(object(retry, "fileSlots"), item.optString("slot")).optString("filename"));
+        if (image == null && extra.has("draftSlot"))
+          image = staged.draftReferences().get(object(object(retry, "draftReferences"), extra.optString("draftSlot")).optString("filename"));
+      }
       if (id.isBlank()) id = "cast-" + result.size();
       result.add(new DirectorCharacter(id, name, image, libId));
     }
@@ -150,10 +203,15 @@ final class WorkflowHistory {
     k.temporary.clear(); k.temporary.addAll(cast); k.selectedIds.clear();
     for (DirectorCharacter c : cast) k.selectedIds.add(c.id());
   }
-  static boolean restore(WorkflowDrafts d, PrismApp.Job j, File dir, Protocol.Catalog catalog) {
+  static boolean isWorkflow(PrismApp.Job j) {
+    JSONObject retry = j.retrySpec == null ? new JSONObject() : j.retrySpec;
+    return "workflow".equals(j.engine) || object(retry, "workflowDraft").length() != 0 ||
+        "director".equals(object(object(retry, "body"), "job").optString("capability"));
+  }
+  static boolean restore(WorkflowDrafts d, PrismApp.Job j, StagedReferences staged, Protocol.Catalog catalog) {
     JSONObject retry = j.retrySpec == null ? new JSONObject() : j.retrySpec;
     JSONObject wd = object(retry, "workflowDraft"), body = object(retry, "body"), spec = object(body, "job");
-    if (!"workflow".equals(j.engine) && wd.length() == 0 && !"director".equals(spec.optString("capability"))) return false;
+    if (!isWorkflow(j)) return false;
     String label = j.task, tab = wd.optString("tab"), kidsTab = wd.optString("kidsTab");
     String prompt = retry.optString("prompt", spec.optString("prompt", j.prompt));
     WorkflowDrafts.Kids k = d.kids;
@@ -204,7 +262,7 @@ final class WorkflowHistory {
       if (script || expansion) {
         JSONObject legacy = legacy(prompt);
         boolean hasCast = wd.has("cast");
-        List<DirectorCharacter> chars = restoreCast(d, j, retry, hasCast ? wd.optJSONArray("cast") : legacy.optJSONArray("cast"), null, dir, !hasCast);
+        List<DirectorCharacter> chars = restoreCast(d, retry, hasCast ? wd.optJSONArray("cast") : legacy.optJSONArray("cast"), null, staged, !hasCast);
         String premise = wd.optString("premise", legacy.optString("premise"));
         int seconds = wd.optInt("seconds", legacy.optInt("seconds", 10));
         String raw = "completed".equals(j.status) ? j.result.optString("text") : "";
@@ -230,7 +288,7 @@ final class WorkflowHistory {
         d.tab = kids ? "kids" : "director";
         JSONArray entries = spec.optJSONArray("characters");
         if (entries == null) entries = wd.optJSONArray("cast");
-        List<DirectorCharacter> chars = restoreCast(d, j, retry, entries, wd.optJSONArray("cast"), dir, false);
+        List<DirectorCharacter> chars = restoreCast(d, retry, entries, wd.optJSONArray("cast"), staged, false);
         Set<String> ids = new HashSet<>(); for (DirectorCharacter c : chars) ids.add(c.id());
         List<DirectorShot> shots = new ArrayList<>();
         for (JSONObject shot : objects(spec.optJSONArray("shots"))) {
@@ -238,7 +296,10 @@ final class WorkflowHistory {
           if (refs == null) refs = shot.optJSONArray("characterIds");
           List<String> selected = new ArrayList<>();
           if (refs != null) for (int n = 0; n < refs.length(); n++) if (ids.contains(refs.optString(n))) selected.add(refs.optString(n));
-          shots.add(new DirectorShot(shot.optString("prompt"), shot.optInt("frames", 124), selected));
+          String shotPrompt = shot.optString("prompt");
+          List<DirectorCharacter> active = activeCast(chars, selected);
+          if ("shot".equals(wd.optString("pictureBinding")) && !active.isEmpty()) shotPrompt = remapPictures(shotPrompt, active, chars);
+          shots.add(new DirectorShot(shotPrompt, shot.optInt("frames", 124), selected));
         }
         if (shots.isEmpty()) shots.add(new DirectorShot(prompt, 124, List.of()));
         if (kids) {

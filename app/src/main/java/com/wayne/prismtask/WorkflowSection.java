@@ -323,6 +323,12 @@ final class WorkflowSection {
       gap(c); a.eyebrow(c, "SHOT " + (i + 1) + " / 镜头 " + (i + 1));
       // Keep the target bound to the current shot even if recording outlives this view.
       DirectorShot[] edited = {shot};
+      TextView binding = a.text("", 12, 0xffffcf80, false);
+      Runnable updateBinding = () -> {
+        String message = bindingHint(edited[0], characters);
+        binding.setText(message);
+        binding.setVisibility(message.isEmpty() ? android.view.View.GONE : android.view.View.VISIBLE);
+      };
       prompt(c, "描述动作、场景、景别与镜头运动", () -> {
         int position = shotIndex(shots, edited[0]);
         return position < 0 ? null : shots.get(position).prompt();
@@ -332,6 +338,7 @@ final class WorkflowSection {
         DirectorShot current = shots.get(position);
         edited[0] = new DirectorShot(v, current.frames(), current.characterIds());
         shots.set(position, edited[0]);
+        updateBinding.run();
       });
       List<String> frames = new ArrayList<>(List.of("39","56","73","90","124","175","243"));
       if (!frames.contains("" + shot.frames())) frames.add("" + shot.frames());
@@ -363,6 +370,26 @@ final class WorkflowSection {
           tags.addView(chip, params);
         }
         strip.addView(tags); c.addView(strip);
+        HorizontalScrollView inserts = new HorizontalScrollView(a);
+        inserts.setHorizontalScrollBarEnabled(false);
+        LinearLayout insertTags = a.horizontal();
+        for (int k = 0; k < characters.size(); k++) {
+          DirectorCharacter ch = characters.get(k);
+          String tag = pictureTag(k + 1);
+          TextView chip = a.pill("+ 插入 " + tag + " " + UiKit.safe(ch.name()), false, () -> {
+            DirectorShot current = shots.get(index);
+            Set<String> ids = new LinkedHashSet<>(current.characterIds()); ids.add(ch.id());
+            String existing = current.prompt();
+            edited[0] = new DirectorShot(existing + (existing.isEmpty() || Character.isWhitespace(existing.charAt(existing.length() - 1)) ? "" : " ") + tag,
+                current.frames(), List.copyOf(ids));
+            shots.set(index, edited[0]); refresh();
+          });
+          LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
+          if (k > 0) params.leftMargin = a.dp(8);
+          insertTags.addView(chip, params);
+        }
+        inserts.addView(insertTags); c.addView(inserts);
+        c.addView(binding); updateBinding.run();
       }
       LinearLayout row = a.horizontal();
       if (i > 0) row.addView(a.pill("上移", false, () -> { Collections.swap(shots, index, index - 1); refresh(); }));
@@ -791,7 +818,7 @@ final class WorkflowSection {
       CharacterLibrary.Character existing, File reference, Consumer<Boolean> complete) {
     if (!validImageSettings(s)) { complete.accept(false); return; }
     if (reference != null && !reference.isFile()) { warn("原始角色图片不存在"); complete.accept(false); return; }
-    String prompt = buildIpCharacterPrompt(group, name, notes, s.sheetStyle(), reference != null);
+    String prompt = buildIpCharacterPrompt(group, name, notes, s.sheetStyle(), reference != null, s.engine());
     WorkflowHistory.Snapshot draft;
     try { draft = WorkflowHistory.character(s, group, name, notes); }
     catch (JSONException e) { warn("角色草稿参数有误"); complete.accept(false); return; }

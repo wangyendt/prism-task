@@ -132,7 +132,8 @@ public final class WorkflowProtocol {
         .append(" 个镜头，建议逐镜帧数 ").append(plan)
         .append("。仅使用 5+17n 的帧数（39..243），1..120 镜，总帧数 <= 14400。")
         .append("\n每镜简洁描述可见动作、景别、构图、环境和镜头运动；保持角色外观与场景连续。")
-        .append(characters.isEmpty() ? "无参考角色，不要虚构参考图。" : "使用角色名称及对应 <Picture k> 标记（上方编号），characters 只填本镜出现的参考角色名称。");
+        .append(characters.isEmpty() ? "无参考角色，不要虚构参考图。" : "必须在每镜 shot.prompt 正文里直接用上方全局编号 <Picture k> 指代参考角色，不能只写角色名！characters 只填本镜出现的参考角色名称。示例："
+            + (characters.size() >= 2 ? "\"prompt\":\"中景：<Picture 1> 和 <Picture 2> 在柔和光线下慢慢靠近。\"" : "\"prompt\":\"中景：<Picture 1> 在柔和光线下慢慢走近。\""));
     return out.toString();
   }
 
@@ -140,13 +141,19 @@ public final class WorkflowProtocol {
     return buildIpCharacterPrompt(ipGroup, characterName, appearanceNotes, "single", false);
   }
   public static String buildIpCharacterPrompt(String ipGroup, String characterName, String appearanceNotes, String sheetStyle, boolean hasReference) {
+    return buildIpCharacterPrompt(ipGroup, characterName, appearanceNotes, sheetStyle, hasReference, "media");
+  }
+
+  public static String buildIpCharacterPrompt(String ipGroup, String characterName, String appearanceNotes, String sheetStyle, boolean hasReference, String engine) {
     String layout = switch (sheetStyle) {
       case "turnaround" -> "同一角色的多角度三视图：正面、侧面、背面正交全身视图并排，体型比例、服装和颜色完全一致，干净的中性摄影棚背景。";
       case "expressions" -> "宽幅 16:9 多角度 + 多表情图鉴：左侧三分之一为全身正面中性姿势，右侧三分之二为整齐的 2×3 六格特写（正面、左/右三分之四视角），开心微笑、兴奋、惊讶、坚定、好奇、大笑；同一角色、发型、服装、颜色完全一致，细白色分隔线。";
       default -> "单角色全身正面或三分之四视角，清晰轮廓，稳定比例，纯净背景。";
     };
-    return "为「" + safe(ipGroup) + "」中的角色「" + safe(characterName) + "」绘制一致的角色参考设定图。"
-        + " 外观：" + safe(appearanceNotes) + "。" + layout
+    String identity = "codex".equals(engine) && appearanceNotes != null && !appearanceNotes.isBlank()
+        ? "绘制一张角色参考设定图。外观特征："
+        : "为「" + safe(ipGroup) + "」中的角色「" + safe(characterName) + "」绘制一致的角色参考设定图。 外观：";
+    return identity + safe(appearanceNotes) + "。" + layout
         + "均匀柔光，无文字、标签、数字、标志、水印或其他人物，适合后续视频参考。"
         + (hasReference ? "以附带参考图片为唯一身份依据，严格保留原图的面部特征、体型比例、发型/毛色、服饰和配色，不改变角色身份。" : "");
   }
@@ -175,7 +182,7 @@ public final class WorkflowProtocol {
           JSONArray names = item.optJSONArray("characters");
           if (names == null) names = item.optJSONArray("characterIds");
           int frames = snapH3Frames(item.optInt("frames", defaults.get(shots.size())));
-          shots.add(new DirectorShot(prompt, frames, resolve(names, prompt, characters)));
+          shots.add(parsedShot(prompt, frames, names, characters));
         }
         if (!shots.isEmpty()) return new ParsedScript(object.optString("title", "生成剧本"), cap(shots), true);
       } catch (JSONException ignored) { /* Try the next object, then text. */ }
@@ -195,7 +202,7 @@ public final class WorkflowProtocol {
     List<Integer> plan = planShotFrames(fallbackDurationSec, lines.size());
     List<DirectorShot> shots = new ArrayList<>();
     for (int i = 0; i < lines.size(); i++)
-      shots.add(new DirectorShot(lines.get(i), plan.get(i), resolve(null, lines.get(i), characters)));
+      shots.add(parsedShot(lines.get(i), plan.get(i), null, characters));
     return new ParsedScript("生成剧本（文本整理）", shots, false);
   }
 
@@ -226,10 +233,81 @@ public final class WorkflowProtocol {
           if (v.equalsIgnoreCase(c.id()) || v.equalsIgnoreCase(c.name()) || v.equalsIgnoreCase(picture))
             ids.add(c.id());
         }
-      } else if (prompt.contains(picture) || !c.name().isBlank()
-          && prompt.toLowerCase(Locale.ROOT).contains(c.name().toLowerCase(Locale.ROOT))) ids.add(c.id());
+      }
+      if (prompt.contains(picture) || mentionsName(prompt, c.name())) ids.add(c.id());
     }
     return List.copyOf(ids);
+  }
+
+  private static final Pattern PICTURE = Pattern.compile("<Picture\\s+(\\d+)>", Pattern.CASE_INSENSITIVE);
+  static String pictureTag(int k) { return "<Picture " + k + ">"; }
+
+  private static Pattern namePattern(String name) {
+    if (name == null || name.isBlank()) return null;
+    String literal = Pattern.quote(name);
+    return name.chars().allMatch(ch -> ch <= 127)
+        ? Pattern.compile("(?<![A-Za-z0-9_])" + literal + "(?![A-Za-z0-9_])", Pattern.CASE_INSENSITIVE)
+        : Pattern.compile(literal);
+  }
+
+  private static boolean mentionsName(String prompt, String name) {
+    Pattern pattern = namePattern(name);
+    if (pattern == null) return false;
+    for (String part : PICTURE.split(prompt)) if (pattern.matcher(part).find()) return true;
+    return false;
+  }
+
+  private static String bindNames(String prompt, List<DirectorCharacter> cast, List<String> ids) {
+    for (int i = 0; i < cast.size(); i++) {
+      DirectorCharacter c = cast.get(i);
+      String tag = pictureTag(i + 1);
+      if (!ids.contains(c.id()) || prompt.contains(tag)) continue;
+      Pattern pattern = namePattern(c.name());
+      if (pattern == null) continue;
+      // Only replace prose, never parts of existing Picture markers.
+      Matcher pictures = PICTURE.matcher(prompt);
+      StringBuilder out = new StringBuilder();
+      int start = 0;
+      while (pictures.find()) {
+        out.append(pattern.matcher(prompt.substring(start, pictures.start())).replaceAll(tag)).append(pictures.group());
+        start = pictures.end();
+      }
+      prompt = out.append(pattern.matcher(prompt.substring(start)).replaceAll(tag)).toString();
+    }
+    return prompt;
+  }
+
+  static List<DirectorCharacter> activeCast(List<DirectorCharacter> cast, List<String> shotCharacterIds) {
+    List<DirectorCharacter> active = new ArrayList<>();
+    for (String id : new LinkedHashSet<>(shotCharacterIds)) {
+      for (DirectorCharacter c : cast) if (Objects.equals(c.id(), id)) { active.add(c); break; }
+    }
+    return active;
+  }
+
+  /** The storyboard uses global cast numbers; only the submitted copy uses shot-local numbers. */
+  public static String bindDirectorPrompt(String prompt, List<DirectorCharacter> cast, List<String> shotCharacterIds) {
+    if (cast.isEmpty() || shotCharacterIds.isEmpty()) return prompt;
+    List<DirectorCharacter> active = activeCast(cast, shotCharacterIds);
+    prompt = bindNames(remapPictures(prompt, cast, active), active, active.stream().map(DirectorCharacter::id).toList());
+    List<String> missing = new ArrayList<>();
+    for (int i = 0; i < active.size(); i++) if (!prompt.contains(pictureTag(i + 1))) missing.add(pictureTag(i + 1));
+    return missing.isEmpty() ? prompt : "本镜参考人物：" + String.join("、", missing) + "。" + prompt;
+  }
+
+  static String bindingHint(DirectorShot shot, List<DirectorCharacter> cast) {
+    List<String> missing = new ArrayList<>();
+    for (int i = 0; i < cast.size(); i++) {
+      DirectorCharacter c = cast.get(i);
+      if (shot.characterIds().contains(c.id()) && !shot.prompt().contains(pictureTag(i + 1)))
+        missing.add(c.name() + " → " + pictureTag(i + 1));
+    }
+    return missing.isEmpty() ? "" : "提交时自动绑定：" + String.join("、", missing) + "（按本镜出场顺序重新编号）";
+  }
+
+  private static DirectorShot parsedShot(String prompt, int frames, JSONArray names, List<DirectorCharacter> cast) {
+    List<String> ids = resolve(names, prompt, cast);
+    return new DirectorShot(bindNames(prompt, cast, ids), frames, ids);
   }
 
   private static List<DirectorShot> cap(List<DirectorShot> shots) {
@@ -255,7 +333,7 @@ public final class WorkflowProtocol {
   /** Picture badges follow cast order. Removing a cast member must not silently
    * retarget an existing marker to a different person. */
   static String remapPictures(String prompt, List<DirectorCharacter> before, List<DirectorCharacter> after) {
-    Matcher matcher = Pattern.compile("<Picture\\s+(\\d+)>", Pattern.CASE_INSENSITIVE).matcher(prompt);
+    Matcher matcher = PICTURE.matcher(prompt);
     StringBuffer out = new StringBuffer();
     while (matcher.find()) {
       String replacement = matcher.group();
@@ -292,7 +370,7 @@ public final class WorkflowProtocol {
     for (DirectorShot shot : shots) {
       if (shot.prompt() == null || shot.prompt().isBlank()) throw new IllegalArgumentException("请填写每个镜头的画面描述");
       if (!ids.containsAll(shot.characterIds())) throw new IllegalArgumentException("镜头包含未添加的角色");
-      JSONObject item = new JSONObject().put("prompt", safe(shot.prompt())).put("frames", shot.frames());
+      JSONObject item = new JSONObject().put("prompt", safe(bindDirectorPrompt(shot.prompt(), characters, shot.characterIds()))).put("frames", shot.frames());
       if (!characters.isEmpty()) item.put("images", new JSONArray(new LinkedHashSet<>(shot.characterIds())));
       scenes.put(item);
     }

@@ -29,6 +29,10 @@ final class MediaStudioSection {
     boolean upscale, consent, cloneVoice;
     String promptText="", voiceId="", audioName="新音色";
     final Map<String, MediaPayload.Slot> slots = new LinkedHashMap<>();
+    final Map<String, PrismApp.InlineExtraction> extracts = new HashMap<>();
+    PrismApp.InlineExtraction extraction(String slot) {
+      return extracts.computeIfAbsent(slot, key -> new PrismApp.InlineExtraction());
+    }
   }
   static final class State {
     String task = "text_to_image";
@@ -390,6 +394,7 @@ final class MediaStudioSection {
     parent.addView(row,new LinearLayout.LayoutParams(-1,-2));
   }
   void remove(Draft d,String slot) {
+    a.app.cancelInlineExtraction(d,slot);
     d.slots.remove(slot); d.consent=false; if(slot.equals("audio")){d.voiceId="";d.promptText="";} a.renderPreservingScroll();
   }
   void referenceSection(LinearLayout parent,String task,Draft d,List<String> keys) {
@@ -527,7 +532,7 @@ final class MediaStudioSection {
       });
       TextView trim=action("裁剪","裁剪 / 压缩视频",false,() -> VideoTrimDialog.open(a,value.file(),
           MediaProtocol.videoLimits(a.app.mediaCatalog,task.equals("video.studio")?d.mode:null),
-          f -> { d.slots.put(slot,new MediaPayload.Slot(f,"video/mp4"));d.consent=false;a.renderPreservingScroll(); }));
+          f -> { a.app.cancelInlineExtraction(d,slot);d.slots.put(slot,new MediaPayload.Slot(f,"video/mp4"));d.consent=false;a.renderPreservingScroll(); }));
       TextView replace=action("替换","替换"+name,false,() -> a.inputsUi.sources(task,slot));
       TextView clear=action("移除","移除"+name,true,() -> remove(d,slot));
       // Very narrow phones keep all three touch targets in one row below the preview.
@@ -542,7 +547,54 @@ final class MediaStudioSection {
       actions(card,action("替换","替换"+name,false,() -> a.inputsUi.sources(task,slot)),
           action("移除","移除"+name,true,() -> remove(d,slot)));
     }
+    if (mime.startsWith("video")) inlineExtraction(card,task,d,slot);
     parent.addView(card,new LinearLayout.LayoutParams(-1,-2));a.gap(parent,10);
+  }
+  void inlineExtraction(LinearLayout card,String task,Draft draft,String slot) {
+    PrismApp.InlineExtraction state=draft.extraction(slot);
+    a.gap(card,6);
+    LinearLayout row=a.horizontal();row.setGravity(Gravity.CENTER_VERTICAL);
+    EditText input=a.field(state.text,"粘贴抖音分享链接直接提取",false);
+    input.setSingleLine(true);
+    input.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+    input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
+    input.setContentDescription("抖音分享链接 · "+slotLabel(slot));
+    UiKit.watch(input,text->state.text=text);
+    row.addView(input,new LinearLayout.LayoutParams(0,-2,1));
+    Runnable submit=()->{
+      if(state.attempt!=null) {a.app.cancelInlineExtraction(draft,slot);a.renderPreservingScroll();}
+      else a.app.startInlineExtraction(task,slot);
+    };
+    TextView button=action("提取","提取抖音视频",false,submit);
+    row.addView(button,new LinearLayout.LayoutParams(-2,a.dp(48)));
+    input.setOnEditorActionListener((v,id,event)->{
+      if(id==android.view.inputmethod.EditorInfo.IME_ACTION_GO && state.attempt==null){submit.run();return true;}
+      return false;
+    });
+    card.addView(row);
+    TextView detail=a.text("",12,MUTED,false);
+    ProgressBar progress=new ProgressBar(a,null,android.R.attr.progressBarStyleHorizontal);
+    progress.setMax(100);progress.setContentDescription("视频提取进度");
+    card.addView(detail);card.addView(progress,new LinearLayout.LayoutParams(-1,a.dp(8)));
+    Runnable update=()->{
+      boolean busy=state.attempt!=null, failed=state.status.equals("failed");
+      button.setText(busy?"取消":"提取");
+      button.setContentDescription(busy?"取消视频提取":"提取抖音视频");
+      input.setEnabled(!busy);
+      String message=failed?state.errorMessage+(state.errorCode.isEmpty()?"":"（"+state.errorCode+"）"):
+          state.status.equals("cancelled")?"已取消":busy?
+          state.status.equals("downloading")?String.format(Locale.ROOT,"下载中 · %.1f%s",
+              state.done/1048576d,state.total>0?String.format(Locale.ROOT," / %.1f MiB · %d%%",
+                  state.total/1048576d,Math.min(100,state.done*100/state.total)):" MiB"):
+              "正在提取抖音视频…":"";
+      detail.setText(message);detail.setTextColor(failed?CORAL:MUTED);
+      detail.setVisibility(message.isEmpty()?View.GONE:View.VISIBLE);
+      progress.setVisibility(busy?View.VISIBLE:View.GONE);
+      boolean known=state.status.equals("downloading")&&state.total>0;
+      progress.setIndeterminate(!known);
+      if(known)progress.setProgress((int)Math.min(100,state.done*100/state.total));
+    };
+    a.liveProgress.add(update);update.run();
   }
   void submit(String task,Draft d) {
     boolean clone=task.equals("tts") && d.cloneVoice;

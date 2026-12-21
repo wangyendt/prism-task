@@ -31,6 +31,34 @@ public class WorkflowHistoryTest {
     return new Protocol.Catalog("test", "", false, List.of(new Protocol.Model("known", "Known", List.of("high"), "high", List.of("text"))), new JSONObject());
   }
 
+  private boolean restore(WorkflowDrafts drafts, PrismApp.Job job, File history) throws Exception {
+    return WorkflowHistory.restore(drafts, job,
+        WorkflowHistory.stageReferences(job, history, temp.newFolder()), catalog());
+  }
+
+  private void assertDetached(File source, File restored) throws Exception {
+    assertNotNull(restored); assertNotEquals(source, restored);
+    assertNotEquals(source.getParentFile(), restored.getParentFile());
+    assertArrayEquals(new byte[]{1, 2, 3}, Files.readAllBytes(restored.toPath()));
+  }
+
+  @Test public void stagedMediaSlotsSurviveSourceDeletionBeforeApplyingDraft() throws Exception {
+    File history = temp.newFolder("artifacts"), cache = new File(temp.newFolder(), "draft-refs");
+    File photo = image(history, "reference-image.png"), audio = image(history, "reference-voice.wav");
+    File missing = new File(history, "reference-gone.png");
+    PrismApp.Job j = job("media", "???");
+    j.references.addAll(List.of(photo, audio, missing));
+    j.retrySpec = new JSONObject().put("fileSlots", new JSONObject().put("image", ref(photo))
+        .put("audio", ref(audio).put("mime", "audio/wav")).put("ref0", ref(missing)));
+    WorkflowHistory.StagedReferences staged = WorkflowHistory.stageReferences(j, history, cache);
+    Files.delete(photo.toPath()); Files.delete(audio.toPath());
+    Map<String, MediaPayload.Slot> slots = staged.slots(j.retrySpec, List.of("image", "audio", "ref0"));
+    assertEquals(Set.of("image", "audio"), slots.keySet());
+    assertDetached(photo, slots.get("image").file()); assertDetached(audio, slots.get("audio").file());
+    assertEquals(cache, slots.get("image").file().getParentFile());
+    assertEquals("audio/wav", slots.get("audio").mime());
+  }
+
   @Test public void restoreIpDiscoveryDraftAndRosterForBothTextEngines() throws Exception {
     File dir = temp.newFolder();
     for (String engine : List.of("codex", "llm")) {
@@ -44,7 +72,7 @@ public class WorkflowHistoryTest {
       j.result.put("text", "```json\n{\"ip\":\"小马宝莉\",\"characters\":[{\"name\":\"云宝\",\"role\":\"主角\",\"appearance\":\"蓝色\"}]}\n```");
       j = PrismApp.Job.parse(j.json(), dir);
       WorkflowDrafts d = new WorkflowDrafts();
-      assertTrue(WorkflowHistory.restore(d, j, dir, catalog()));
+      assertTrue(restore(d, j, dir));
       assertEquals("kids", d.tab); assertEquals("library", d.kids.tab);
       assertEquals("小马宝莉", d.kids.ipName); assertEquals("3D 动画", d.kids.ipNotes);
       assertEquals(8, d.kids.ipCount); assertEquals("turnaround", d.kids.sheetStyle);
@@ -55,7 +83,7 @@ public class WorkflowHistoryTest {
       assertEquals("1536x1024", d.kids.imageSize);
       assertEquals(1, d.kids.roster.size()); assertEquals("云宝", d.kids.roster.get(0).name);
       assertTrue(d.kids.roster.get(0).selected); assertFalse(d.kids.batchActive);
-      j.status = "failed"; assertTrue(WorkflowHistory.restore(d, j, dir, catalog()));
+      j.status = "failed"; assertTrue(restore(d, j, dir));
       assertTrue(d.kids.roster.isEmpty());
     }
   }
@@ -82,19 +110,22 @@ public class WorkflowHistoryTest {
     assertEquals(List.of(custom), j.draftReferences); assertTrue(j.references.isEmpty());
     WorkflowDrafts restored = new WorkflowDrafts();
     restored.libraryCharacters = List.of(new DirectorCharacter("lib", "Landiy", lib, "lib"));
-    assertTrue(WorkflowHistory.restore(restored, j, dir, catalog()));
+    assertTrue(restore(restored, j, dir));
     assertEquals("script", restored.tab); s = restored.script;
     assertEquals("kids", s.target); assertEquals("A story", s.premise); assertEquals("soft", s.style);
     assertEquals(15, s.seconds); assertEquals(3, s.shotCount); assertFalse(s.text.codex.manual);
     assertEquals("high", s.text.codex.effort); assertEquals(4096, s.text.maxTokens); assertTrue(s.text.thinking);
-    assertEquals(lib, s.characters.get(0).image()); assertEquals(custom, s.characters.get(1).image());
+    assertEquals(lib, s.characters.get(0).image());
+    File restoredImage = s.characters.get(1).image();
+    assertDetached(custom, restoredImage);
     assertEquals("description", s.descriptions.get("friend")); assertEquals("Velvet Tides", s.parsed.title());
     assertEquals(List.of("hero", "friend"), s.parsed.shots().get(0).characterIds());
     assertEquals(j.result.optString("text"), s.raw); assertEquals(s.characters, s.generatedCharacters);
     // Missing optional photo must not prevent exact text replay.
     Files.delete(custom.toPath()); j.status = "failed";
+    assertArrayEquals(new byte[]{1, 2, 3}, Files.readAllBytes(restoredImage.toPath()));
     assertTrue(PrismApp.canRetry(j, dir));
-    assertTrue(WorkflowHistory.restore(restored, j, dir, catalog()));
+    assertTrue(restore(restored, j, dir));
     assertNull(restored.script.characters.get(1).image()); assertNull(restored.script.parsed);
   }
 
@@ -107,7 +138,7 @@ public class WorkflowHistoryTest {
       j.prompt = "编写连贯的导演分镜剧本。\n故事创意：" + premise + "\n风格：\n参考角色（按素材顺序）：\n<Picture 1> landiy\n<Picture 2> Manping\n仅输出一个 JSON 对象：{}\n目标 20 秒，24fps；使用 4 个镜头";
       JSONObject spec = new JSONObject().put("prompt", j.prompt).put("profile", "local").put("max_tokens", 4096).put("enable_thinking", true);
       j.retrySpec = new JSONObject().put("body", new JSONObject().put("job", spec));
-      assertTrue(WorkflowHistory.restore(d, j, dir, catalog()));
+      assertTrue(restore(d, j, dir));
       assertEquals("script", d.tab); assertEquals(premise, d.script.premise); assertEquals("", d.script.style);
       assertEquals(20, d.script.seconds); assertEquals(4, d.script.shotCount);
       assertEquals(lib, d.script.characters.get(0).image());
@@ -115,7 +146,7 @@ public class WorkflowHistoryTest {
       assertEquals(4096, d.script.text.maxTokens); assertTrue(d.script.text.thinking);
       assertEquals(2, d.script.parsed.shots().get(0).characterIds().size());
       j.task = "故事扩展";
-      assertTrue(WorkflowHistory.restore(d, j, dir, catalog()));
+      assertTrue(restore(d, j, dir));
       assertEquals("kids", d.tab); assertEquals("story", d.kids.tab); assertEquals(premise, d.kids.premise);
       assertTrue(d.kids.expandStory); assertEquals(2, d.kids.selectedIds.size()); assertFalse(d.kids.shots.isEmpty());
     }
@@ -131,6 +162,7 @@ public class WorkflowHistoryTest {
     WorkflowDrafts original = new WorkflowDrafts();
     original.kids.premise = "A story"; original.kids.seconds = 5; original.kids.expandStory = false;
     original.kids.text.engine = "llm"; original.kids.text.profile = "local";
+    List<File> detached = new ArrayList<>();
     for (boolean kids : List.of(false, true)) {
       WorkflowDrafts.Video v = kids ? original.kids.video : original.director;
       v.width = 480; v.height = 832; v.seed = "123"; v.upscaleEnabled = true; v.upscaleMode = "alternate";
@@ -144,12 +176,16 @@ public class WorkflowHistoryTest {
           .put("fileSlots", new JSONObject().put("ref0", ref(photo0)).put("ref1", ref(photo1)));
       WorkflowDrafts d = new WorkflowDrafts();
       d.libraryCharacters = List.of(new DirectorCharacter("lib", "Landiy", lib, "lib"));
-      assertTrue(WorkflowHistory.restore(d, j, dir, catalog()));
+      assertTrue(restore(d, j, dir));
       assertEquals(kids ? "kids" : "director", d.tab);
       List<DirectorCharacter> restored = kids ? d.kids.temporary : d.director.characters;
       List<DirectorShot> restoredShots = kids ? d.kids.shots : d.director.shots;
-      assertEquals(lib, restored.get(0).image()); assertEquals(photo1, restored.get(1).image());
+      assertEquals(lib, restored.get(0).image()); assertDetached(photo1, restored.get(1).image());
+      detached.add(restored.get(1).image());
       assertEquals(List.of("friend"), restoredShots.get(0).characterIds());
+      assertEquals("本镜参考人物：<Picture 2>。story", restoredShots.get(0).prompt());
+      assertEquals("本镜参考人物：<Picture 1>。story", buildDirectorJob(restored, restoredShots, 480, 832, 123L)
+          .getJSONArray("shots").getJSONObject(0).getString("prompt"));
       WorkflowDrafts.Video r = kids ? d.kids.video : d.director;
       assertEquals(480, r.width); assertEquals(832, r.height); assertEquals("123", r.seed);
       assertTrue(r.upscaleEnabled); assertEquals("alternate", r.upscaleMode);
@@ -158,9 +194,13 @@ public class WorkflowHistoryTest {
         assertEquals(5, d.kids.seconds); assertFalse(d.kids.expandStory); assertEquals("local", d.kids.text.profile);
       }
       // Legacy director uses the saved actual request slots, even without draft metadata.
-      j.retrySpec.remove("workflowDraft"); assertTrue(WorkflowHistory.restore(d, j, dir, catalog()));
-      assertEquals(photo0, (kids ? d.kids.temporary : d.director.characters).get(0).image());
+      j.retrySpec.remove("workflowDraft"); assertTrue(restore(d, j, dir));
+      File legacyImage = (kids ? d.kids.temporary : d.director.characters).get(0).image();
+      assertDetached(photo0, legacyImage);
+      detached.add(legacyImage);
     }
+    Files.delete(photo0.toPath()); Files.delete(photo1.toPath());
+    for (File copy : detached) assertArrayEquals(new byte[]{1, 2, 3}, Files.readAllBytes(copy.toPath()));
   }
 
   @Test public void restoreKidsExpansionAndCharacterDraftForBothEngines() throws Exception {
@@ -173,8 +213,11 @@ public class WorkflowHistoryTest {
     PrismApp.Job j = job("llm", "故事扩展");
     j.draftReferences.add(photo);
     j.retrySpec = new JSONObject().put("workflowDraft", snap.draft()).put("draftReferences", new JSONObject().put("cast0", ref(photo)));
-    assertTrue(WorkflowHistory.restore(restored, j, dir, catalog()));
-    assertEquals("story", restored.kids.tab); assertEquals(photo, restored.kids.temporary.get(0).image());
+    assertTrue(restore(restored, j, dir));
+    assertEquals("story", restored.kids.tab);
+    File restoredPhoto = restored.kids.temporary.get(0).image();
+    assertDetached(photo, restoredPhoto);
+    Files.delete(photo.toPath()); assertArrayEquals(new byte[]{1, 2, 3}, Files.readAllBytes(restoredPhoto.toPath()));
     assertEquals(List.of("hero"), restored.kids.shots.get(0).characterIds()); assertEquals("fast", restored.kids.video.upscaleMode);
     k.appearance = "blue"; k.imageCodex.model = "known"; k.imageCodex.effort = "high";
     k.imageSize = "1536x1024"; k.imageQuality = "high"; k.imageProfile = "flux";
@@ -182,7 +225,7 @@ public class WorkflowHistoryTest {
     for (String engine : List.of("codex", "media")) {
       k.imageEngine = engine; j = job(engine, "IP 角色生成");
       j.retrySpec = new JSONObject().put("workflowDraft", WorkflowHistory.character(k, "IP", "Hero").draft());
-      assertTrue(WorkflowHistory.restore(restored, j, dir, catalog()));
+      assertTrue(restore(restored, j, dir));
       WorkflowDrafts.Kids r = restored.kids;
       assertEquals("kids", restored.tab); assertEquals("library", r.tab); assertEquals("IP", r.group);
       assertEquals("Hero", r.characterName); assertEquals("blue", r.appearance); assertEquals(engine, r.imageEngine);

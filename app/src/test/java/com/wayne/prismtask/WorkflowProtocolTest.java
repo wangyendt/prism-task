@@ -101,6 +101,40 @@ public class WorkflowProtocolTest {
     String ip = buildIpCharacterPrompt("Pony", "Rainbow Dash", "blue and rainbow");
     assertTrue(ip.contains("Pony") && ip.contains("Rainbow Dash") && ip.contains("blue and rainbow"));
     assertFalse(ip.contains(forbidden));
+    assertTrue(director.contains("\"prompt\":\"中景：<Picture 1> 和 <Picture 2>"));
+  }
+
+  @Test public void directorBindsNamesAndRemapsGlobalTagsInActiveOrder() throws Exception {
+    List<DirectorCharacter> cast = List.of(new DirectorCharacter("l", "landiy", new File("l.jpg"), null),
+        new DirectorCharacter("m", "manping", new File("m.jpg"), null),
+        new DirectorCharacter("a", "Al", new File("a.jpg"), null), new DirectorCharacter("c", "小鹿", new File("c.jpg"), null));
+    assertEquals("<Picture 1> and <Picture 2> wave", bindDirectorPrompt("LANDIY and manping wave", cast, List.of("l", "m")));
+    assertEquals("<Picture 1> greets landiy", bindDirectorPrompt("<Picture 2> greets <Picture 1>", cast, List.of("m")));
+    assertEquals("<Picture 2> greets <Picture 1>", bindDirectorPrompt("<Picture 1> greets <Picture 2>", cast, List.of("m", "l")));
+    assertEquals("<Picture 1> walks with <Picture 1>; walk, Aladdin, _Al", bindDirectorPrompt("Al walks with al; walk, Aladdin, _Al", cast, List.of("a")));
+    assertEquals("<Picture 1>在森林里", bindDirectorPrompt("小鹿在森林里", cast, List.of("c")));
+    assertEquals("<Picture 1> and <Picture 2>", bindDirectorPrompt("<Picture 1> and <Picture 2>", cast, List.of("l", "m")));
+    assertEquals("本镜参考人物：<Picture 1>、<Picture 2>。A forest", bindDirectorPrompt("A forest", cast, List.of("missing", "m", "l")));
+    assertEquals("landiy sees <Picture 2>", bindDirectorPrompt("landiy sees <Picture 2>", cast, List.of()));
+    DirectorShot parsed = parseGeneratedScript("manping walks", cast, 5).shots().get(0);
+    assertEquals("<Picture 2> walks", parsed.prompt());
+    assertEquals(List.of("m"), parsed.characterIds());
+    JSONObject scene = buildDirectorJob(cast, List.of(parsed), 832, 480, null).getJSONArray("shots").getJSONObject(0);
+    assertEquals("<Picture 1> walks", scene.getString("prompt"));
+    assertEquals("m", scene.getJSONArray("images").getString(0));
+    assertEquals("<Picture 2> walks", parsed.prompt());
+    assertTrue(bindingHint(new DirectorShot("Scene", 73, List.of("m")), cast).contains("manping → <Picture 2>"));
+    assertEquals("", bindingHint(parsed, cast));
+  }
+
+  @Test public void characterPromptUsesVisualDescriptionForCodexOnlyWhenAvailable() {
+    for (String engine : List.of("codex", "media")) {
+      String prompt = buildIpCharacterPrompt("汪汪队", "阿奇（Chase）", "蓝色制服", "turnaround", true, engine);
+      assertTrue(prompt.contains("蓝色制服") && prompt.contains("三视图") && prompt.contains("唯一身份依据"));
+      assertEquals("media".equals(engine), prompt.contains("汪汪队"));
+      assertEquals("media".equals(engine), prompt.contains("阿奇（Chase）"));
+    }
+    assertTrue(buildIpCharacterPrompt("汪汪队", "阿奇", "  ", "single", false, "codex").contains("汪汪队」中的角色「阿奇"));
   }
 
   @Test public void parsesRawAndFencedScriptsAndResolvesReferences() {
@@ -112,6 +146,7 @@ public class WorkflowProtocolTest {
       assertEquals("Island", result.title());
       assertEquals(2, result.shots().size());
       assertEquals(List.of("chase","dash"), result.shots().get(0).characterIds());
+      assertEquals("<Picture 1> finds a {map}", result.shots().get(0).prompt());
       assertEquals(List.of("dash"), result.shots().get(1).characterIds());
       assertEquals(124, result.shots().get(0).frames());
       assertEquals(39, result.shots().get(1).frames());

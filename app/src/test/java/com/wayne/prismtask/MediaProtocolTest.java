@@ -204,6 +204,36 @@ public class MediaProtocolTest {
     assertFalse(MediaProtocol.isStudioError("raw private error"));
   }
 
+  @Test public void extractErrorsMatchDesktopExactly() throws Exception {
+    Map<String,String> messages=Map.of(
+        "EXTRACT_CHALLENGE_OR_BLOCKED","抖音限制了无登录自动提取（需要登录或验证），请先在抖音保存视频后直接导入",
+        "EXTRACT_UNSUPPORTED_URL","链接格式不支持，请粘贴公开的抖音视频分享链接",
+        "EXTRACT_TOO_LARGE","该视频超过 48 MiB 提取上限，请先保存到本地裁剪后导入",
+        "EXTRACT_TIMEOUT","视频提取超时，请稍后重试或直接导入本地视频",
+        "EXTRACT_TOOL_MISSING","服务端视频提取环境暂不可用，请直接导入本地视频",
+        "EXTRACT_RAM_UNAVAILABLE","服务端视频提取环境暂不可用，请直接导入本地视频",
+        "EXTRACT_FAILED","视频提取失败，请检查链接是否有效或直接导入本地视频");
+    for(var entry:messages.entrySet()) {
+      String code=entry.getKey();
+      assertTrue(MediaProtocol.isExtractError(code));
+      assertEquals(entry.getValue(),MediaProtocol.describeError(code));
+      assertEquals(code,MediaProtocol.extractErrorCode(new JSONObject().put("result",
+          new JSONObject().put("error",new JSONObject().put("code",code)))));
+      assertEquals(code,MediaProtocol.extractErrorCode(new JSONObject().put("errorCode",code)));
+      Api.Transport transport=(url,method,token,body,limit)->new Api.Reply(403,new byte[0],code);
+      MediaApi api=new MediaApi("https://example.org", "fixture",transport);
+      Api.Failure failure=assertThrows(Api.Failure.class,()->api.submitExtract("share"));
+      assertEquals(code,failure.code);
+      assertEquals(entry.getValue(),failure.getMessage());
+      JSONObject history=new JSONObject().put("id","abc").put("base","https://example.org")
+          .put("url","/v1/jobs/abc").put("mode","text").put("prompt","share").put("model","")
+          .put("status","failed").put("created",1).put("kind","extract").put("engine","media")
+          .put("message","旧描述").put("result",new JSONObject().put("errorCode",code));
+      assertEquals(entry.getValue(),PrismApp.Job.parse(history,new File(".")).message);
+    }
+    assertEquals("EXTRACT_FAILED",MediaProtocol.extractErrorCode(new JSONObject().put("errorCode","UNKNOWN_PRIVATE_VALUE")));
+  }
+
   @Test public void boundedTransferReportsByteCounts() throws Exception {
     byte[] data = new byte[150000];
     java.util.List<Long> updates = new java.util.ArrayList<>();

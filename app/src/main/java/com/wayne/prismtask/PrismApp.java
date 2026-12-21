@@ -10,6 +10,7 @@ import java.nio.file.*;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.locks.ReentrantLock;
 import org.json.*;
 
 public final class PrismApp extends Application {
@@ -39,6 +40,9 @@ public final class PrismApp extends Application {
   public final List<Job> jobs = new ArrayList<>();
   public final List<InputImage> inputs = new ArrayList<>();
   final ScheduledExecutorService io = Executors.newScheduledThreadPool(3);
+  // Keep slow artifact downloads off the polling/upload pool and serialize them.
+  private final ExecutorService artifactDownloads = Executors.newSingleThreadExecutor();
+  private final ReentrantLock downloadLock = new ReentrantLock(true);
   final Handler main = new Handler(Looper.getMainLooper());
   SharedPreferences prefs;
   Vault vault;
@@ -170,6 +174,15 @@ public final class PrismApp extends Application {
       x.result = j.optJSONObject("result");
       if (x.result == null) x.result = new JSONObject();
       x.message = "上传中断".equals(x.stage) ? "上传已中断，请重试" : j.optString("message", "");
+      if ("extract".equals(x.kind) && "failed".equals(x.status)) {
+        String code = x.result.optString("errorCode", x.result.optString("code"));
+        if (!MediaProtocol.isExtractError(code) && x.message.equals("视频平台限制了提取，请检查分享链接"))
+          code = "EXTRACT_CHALLENGE_OR_BLOCKED";
+        if (MediaProtocol.isExtractError(code)) {
+          x.message = MediaProtocol.describeError(code);
+          x.result.put("errorCode", code).put("errorMessage", x.message);
+        }
+      }
       JSONArray paths = j.optJSONArray("files");
       if (paths != null)
         for (int i = 0; i < paths.length(); i++) {
@@ -276,9 +289,14 @@ public final class PrismApp extends Application {
           if (workflowTemps != null) for (File f : workflowTemps) if (f.lastModified() < startedAt) f.delete();
           File[] artifactParts = artifactDir().listFiles((dir, name) -> (name.startsWith("artifact-") || name.startsWith("reference-")) && name.endsWith(".part"));
           if (artifactParts != null) for (File f : artifactParts) if (f.lastModified() < startedAt) f.delete();
-          File dir = new File(getCacheDir(), "inputs");
-          File[] old = dir.listFiles();
-          if (old != null) for (File f : old) if (f.lastModified() < startedAt) f.delete();
+          for (String name : List.of("inputs", "draft-refs")) {
+            File[] old = new File(getCacheDir(), name).listFiles();
+            if (old != null) for (File f : old) if (f.lastModified() < startedAt) f.delete();
+          }
+          File[] oldExtracts = new File(getCacheDir(), "shared").listFiles((dir, name) ->
+              name.startsWith("extract-") && name.endsWith(".mp4") ||
+              (name.startsWith("artifact-") || name.startsWith(".resume-extract-")) && name.endsWith(".part"));
+          if (oldExtracts != null) for (File f : oldExtracts) if (f.lastModified() < startedAt) f.delete();
         });
   }
 
@@ -781,6 +799,20 @@ public final class PrismApp extends Application {
     });
   }
 
+  /** Stage workflow/media history inputs on IO, then apply the draft on the main thread. */
+  void restoreDraftReferences(Job job, java.util.function.Consumer<WorkflowHistory.StagedReferences> finished) {
+    importing = true;
+    emit("attachment");
+    io.execute(() -> {
+      WorkflowHistory.StagedReferences staged = WorkflowHistory.stageReferences(job, artifactDir(), new File(getCacheDir(), "draft-refs"));
+      main.post(() -> {
+        importing = false;
+        emit("attachment");
+        finished.accept(staged);
+      });
+    });
+  }
+
   /** Explicit UI action only. A new task is submitted with today's bound Vault credentials. */
   public void retryJob(Job old, boolean studioConsentConfirmed) {
     if (preview || loadingHistory || submitting || workflowCompleting() || active != null && !terminal(active)) {
@@ -832,6 +864,7 @@ public final class PrismApp extends Application {
       while (i >= 0 && (jobs.get(i) == active || downloading.contains(downloadKey(jobs.get(i))))) i--;
       if (i < 0) break;
       Job old = jobs.remove(i);
+      clearDownloadParts(old);
       for (File f : old.files) f.delete();
       for (File f : old.references) f.delete();
       for (File f : old.draftReferences) f.delete();
@@ -847,7 +880,8 @@ public final class PrismApp extends Application {
     if (active != job || terminal(job) || transferring(job)) return;
     if (!job.usesCodex()) { pollMedia(job); return; }
     try {
-      JSONObject response = api(job.base).poll(job.url);
+      Api client = api(job.base);
+      JSONObject response = client.poll(job.url);
       String status = response.getString("status");
       if (!Set.of("queued", "running", "completed", "needs_input", "failed", "cancelled")
           .contains(status)) throw new JSONException("Unknown status");
@@ -864,11 +898,11 @@ public final class PrismApp extends Application {
                 "questions",
                 "backend",
                 "taskId")) if (raw.has(field)) result.put(field, raw.get(field));
-        JSONObject err = raw.optJSONObject("error");
-        if (err != null) {
-          String code = err.optString("code", "FAILED");
-          result.put("errorCode", TaskFailure.code(code));
-          result.put("errorMessage", TaskFailure.describe(code, job.model, job.effort));
+      }
+      if ("failed".equals(status)) {
+        JSONObject failure = client.failureResult(response, job.model, job.effort);
+        for (Iterator<String> it = failure.keys(); it.hasNext();) {
+          String key = it.next(); result.put(key, failure.get(key));
         }
       }
       JSONObject finalResult = result;
@@ -978,22 +1012,46 @@ public final class PrismApp extends Application {
 
   private final Set<String> downloading = new HashSet<>();
 
+  static final String DOWNLOAD_EXPIRED = "服务端缓存已过期，无法重新下载，请点击重试重新生成";
+
+  public static boolean canRedownload(Job job) {
+    if ("failed".equals(job.status))
+      return "下载失败".equals(job.stage) && job.url != null && !job.url.isBlank();
+    if (!"completed".equals(job.status)) return false;
+    JSONArray artifacts = job.result.optJSONArray("artifacts");
+    return artifacts != null && artifacts.length() > job.files.stream().filter(File::isFile).count();
+  }
+
+  public void redownload(Job job) {
+    if (!canRedownload(job)) return;
+    if (!connected(job) || preview) { error("请先连接此任务所属的服务"); return; }
+    JSONArray artifacts = job.result.optJSONArray("artifacts");
+    beginDownload(job, artifacts == null || artifacts.length() == 0);
+  }
+
   public void download(Job job) {
+    beginDownload(job, false);
+  }
+
+  private void beginDownload(Job job, boolean refreshSpecs) {
     if (!connected(job) || preview || !downloading.add(downloadKey(job))) return;
     updateStatus(job, "downloading");
     job.finished = 0;
-    job.stage = "正在下载结果";
+    job.stage = downloading.size() > 1 || downloadLock.isLocked() ? "排队下载结果" : "正在下载结果";
     job.message = "";
     job.transferBytes = 0;
     job.transferTotal = expectedDownloadSize(job);
     persist(); emit("job");
-    if (!job.usesCodex()) { downloadMedia(job); return; }
-    io.execute(
+    if (!job.usesCodex()) { downloadMedia(job, refreshSpecs); return; }
+    artifactDownloads.execute(
         () -> {
           List<File> files = new ArrayList<>();
-          String failure = "";
+          Exception failure = null;
+          downloadLock.lock();
           try {
-            JSONArray artifacts = job.result.optJSONArray("artifacts");
+            activeDownload(job);
+            MediaApi client = mediaClient(job.base, "codex");
+            JSONArray artifacts = downloadResult(job, refreshSpecs).optJSONArray("artifacts");
             DownloadProgress progress = new DownloadProgress(job, artifacts);
             if (artifacts != null)
               for (int i = 0; i < artifacts.length(); i++) {
@@ -1007,24 +1065,31 @@ public final class PrismApp extends Application {
                       case "image/gif" -> ".gif";
                       default -> ".png";
                     };
-                File out = new File(artifactDir(), job.id + "-" + i + ext);
-                if (!out.isFile()) {
-                  byte[] bytes = api(job.base).artifact(item.getString("downloadUrl"), progress.listener(i));
-                  File part = new File(out + ".part");
-                  try {
-                    if (item.optLong("size", bytes.length) != bytes.length || bytes.length == 0)
-                      throw new IOException("产物下载不完整");
-                    Files.write(part.toPath(), bytes);
-                    Files.move(part.toPath(), out.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                  } finally { part.delete(); }
+                File out = new File(artifactDir(), downloadPrefix(job) + "-" + i + ext);
+                long size = item.optLong("size", -1);
+                // Retain already-cached files from histories written before
+                // output names were scoped to the service/job identity.
+                File legacy = new File(artifactDir(), job.id + "-" + i + ext);
+                if (job.files.contains(legacy) && legacy.isFile() && legacy.length() > 0 &&
+                    (size <= 0 || legacy.length() == size)) out = legacy;
+                if (!out.isFile() || out.length() == 0 || size > 0 && out.length() != size) {
+                  String url = item.getString("downloadUrl");
+                  int index = item.optInt("index", i);
+                  if (index < 0 || !Protocol.serviceLink(job.base, url).equals(
+                      Protocol.endpoint(job.base, "v1/jobs/" + job.id + "/artifacts/" + index)))
+                    throw new JSONException("Invalid artifact link");
+                  Api.ProgressListener listener = progress.listener(i);
+                  client.downloadArtifact(url, client.credential(), out, Api.MAX_IMAGES, size > 0 ? size : -1, listener);
                 }
                 progress.finished(i, out.length());
                 files.add(out);
               }
           } catch (Exception e) {
-            failure = friendly(e);
+            failure = e;
+          } finally {
+            downloadLock.unlock();
           }
-          String error = failure;
+          Exception error = failure;
           main.post(
               () -> {
                 finishDownload(job, files, error);
@@ -1098,13 +1163,14 @@ public final class PrismApp extends Application {
 
   private synchronized MediaApi mediaClient(String endpoint, String slot) throws Exception {
     String current = switch (slot) {
+      case "codex" -> base;
       case "media", "studio" -> mediaBase;
       case "llm" -> llmBase;
       default -> "";
     };
     if (!endpoint.equals(current) || current.isBlank())
       throw new Api.Failure(400, "请先连接此任务所属的服务");
-    String token = vault.readBound(slot, endpoint);
+    String token = "codex".equals(slot) ? vault.read() : vault.readBound(slot, endpoint);
     if (token.isBlank()) throw new Api.Failure(401, "请先填写对应服务的凭证");
     return new MediaApi(endpoint, token);
   }
@@ -1421,6 +1487,143 @@ public final class PrismApp extends Application {
     }
   }
 
+  /** Per-slot transient state. It is never a Job or part of persisted history. */
+  static final class InlineExtraction {
+    String text="", status="", errorCode="", errorMessage="";
+    long done, total;
+    InlineAttempt attempt;
+  }
+  static final class InlineAttempt {
+    volatile boolean cancelled;
+    private MediaApi client;
+    private String url;
+    synchronized void upstream(MediaApi api, String statusUrl) {
+      client=api;url=statusUrl;
+    }
+    synchronized void terminal() { url=null; }
+    void cancelUpstream() {
+      MediaApi api;String target;
+      synchronized(this) { api=client;target=url;url=null; }
+      if(target!=null)try{api.cancel(target,api.credential());}catch(Exception ignored){}
+    }
+    void check() { if(cancelled)throw new CancellationException(); }
+  }
+  void cancelInlineExtraction(MediaStudioSection.Draft draft,String slot) {
+    InlineExtraction state=draft.extracts.get(slot);
+    if(state==null || state.attempt==null)return;
+    InlineAttempt attempt=state.attempt;
+    attempt.cancelled=true;
+    state.attempt=null;state.status="cancelled";state.errorCode="";state.errorMessage="";
+    io.execute(attempt::cancelUpstream);
+  }
+  void startInlineExtraction(String task,String slot) {
+    MediaStudioSection.Draft draft=mediaDraft.draft(task);
+    InlineExtraction state=draft.extraction(slot);
+    if(state.attempt!=null)return;
+    String text=state.text.trim();
+    state.errorCode="";
+    if(text.isEmpty() || preview || !hasToken("media")) {
+      state.status="failed";
+      state.errorMessage=text.isEmpty()?"请输入抖音分享链接":preview?"请退出界面预览后提取视频":"请先配置媒体工坊密钥";
+      emit("draft");return;
+    }
+    InlineAttempt attempt=new InlineAttempt();
+    state.attempt=attempt;state.status="running";state.done=state.total=0;state.errorMessage="";
+    String endpoint=mediaBase;
+    emit("draft");
+    io.execute(()->runInlineExtraction(draft,slot,state,attempt,endpoint,text));
+  }
+  private void runInlineExtraction(MediaStudioSection.Draft draft,String slot,InlineExtraction state,
+                                   InlineAttempt attempt,String endpoint,String text) {
+    File output=null;
+    String code="", message="", status="failed";
+    try {
+      attempt.check();
+      MediaApi api=mediaClient(endpoint,"media");
+      JSONObject submitted=api.submitExtract(text);
+      String jobId=submitted.getString("jobId"),url=submitted.getString("statusUrl");
+      attempt.upstream(api,url);attempt.check();
+      long deadline=SystemClock.elapsedRealtime()+300_000;
+      JSONObject response;
+      while(true) {
+        attempt.check();
+        if(SystemClock.elapsedRealtime()>=deadline)
+          throw new Api.Failure(408,MediaProtocol.describeError("EXTRACT_TIMEOUT"),"EXTRACT_TIMEOUT");
+        response=api.poll(url,api.credential());
+        if(!jobId.equals(response.getString("jobId")) || !"extract".equals(response.getString("kind")))
+          throw new JSONException("Invalid extraction response");
+        String remote=response.getString("status");
+        if(Set.of("completed","failed","cancelled").contains(remote)) {
+          attempt.terminal();attempt.check();
+          if(remote.equals("failed")){
+            String error=MediaProtocol.extractErrorCode(response);
+            throw new Api.Failure(502,MediaProtocol.describeError(error),error);
+          }
+          if(remote.equals("cancelled"))throw new CancellationException();
+          break;
+        }
+        if(!Set.of("queued","running","upscaling").contains(remote))throw new JSONException("Invalid status");
+        Thread.sleep(1000);
+      }
+      JSONArray artifacts=response.getJSONObject("result").getJSONArray("artifacts");
+      JSONObject artifact=null;
+      for(int i=0;i<artifacts.length();i++) {
+        JSONObject item=artifacts.getJSONObject(i);
+        if(item.optInt("index",i)==0){artifact=item;break;}
+      }
+      if(artifact==null || !"video/mp4".equals(artifact.optString("mime",artifact.optString("mimeType"))))
+        throw new JSONException("Invalid extraction artifact");
+      String link=artifact.optString("url",artifact.optString("downloadUrl"));
+      if(!Protocol.serviceLink(endpoint,link).equals(Protocol.endpoint(endpoint,"v1/jobs/"+jobId+"/artifacts/0")))
+        throw new JSONException("Invalid artifact link");
+      long size=artifact.optLong("size",-1);
+      if(size>MediaProtocol.EXTRACT_LIMIT)
+        throw new Api.Failure(413,MediaProtocol.describeError("EXTRACT_TOO_LARGE"),"EXTRACT_TOO_LARGE");
+      if(size<=0)throw new JSONException("Invalid artifact size");
+      attempt.check();
+      File dir=new File(getCacheDir(),"shared");
+      if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("Cache unavailable");
+      output=File.createTempFile("extract-",".mp4",dir);
+      main.post(()->{if(state.attempt==attempt){state.status="downloading";state.total=size;emit("progress");}});
+      // Progress callbacks run on the I/O thread. Throttle UI updates and check
+      // cancellation at every chunk before the temporary file can be attached.
+      long[] last={0};
+      while (!downloadLock.tryLock(300, TimeUnit.MILLISECONDS)) attempt.check();
+      try {
+        attempt.check();
+        api.downloadArtifact(link,api.credential(),output,MediaProtocol.EXTRACT_LIMIT,size,(done,total)->{
+          attempt.check();
+          long now=SystemClock.elapsedRealtime();
+          if(now-last[0]>=100 || done==size){
+            last[0]=now;
+            main.post(()->{if(state.attempt==attempt){state.done=done;state.total=total>0?total:size;emit("progress");}});
+          }
+        });
+      } finally { downloadLock.unlock(); }
+      attempt.check();
+      if(output.length()!=size)throw new IOException("Incomplete extract");
+      status="completed";
+    } catch(CancellationException e) {
+      status="cancelled";
+    } catch(Exception e) {
+      code=e instanceof Api.Failure f && MediaProtocol.isExtractError(f.code)?f.code:
+          e instanceof MediaApi.LimitExceeded?"EXTRACT_TOO_LARGE":
+          e instanceof java.net.SocketTimeoutException?"EXTRACT_TIMEOUT":"EXTRACT_FAILED";
+      message=MediaProtocol.describeError(code);
+    } finally {
+      attempt.cancelUpstream();
+      if(output!=null) MediaApi.resumePart(output).delete();
+      if(!status.equals("completed") && output!=null){output.delete();output=null;}
+      File file=output;String finalStatus=status,finalCode=code,finalMessage=message;
+      main.post(()->{
+        if(state.attempt!=attempt || attempt.cancelled) {if(file!=null)file.delete();return;}
+        state.attempt=null;state.status=finalStatus;state.errorCode=finalCode;state.errorMessage=finalMessage;
+        if(file!=null){draft.slots.put(slot,new MediaPayload.Slot(file,"video/mp4"));draft.consent=false;state.text="";}
+        emit("draft");
+      });
+    }
+  }
+
   public void extractDouyinVideo(String shareText, ExtractCallback callback) {
     try { submitGateway("extract", MediaProtocol.extractRequest(shareText), Map.of(), shareText, callback); }
     catch (JSONException | IllegalArgumentException e) {
@@ -1564,30 +1767,19 @@ public final class PrismApp extends Application {
         }
         if ("failed".equals(status)) {
           JSONObject err = raw.optJSONObject("error");
-          result.put("errorMessage", MediaProtocol.describeError(err == null ? raw.optString("code") : err.optString("code")));
+          String code = "extract".equals(job.kind) ? MediaProtocol.extractErrorCode(response) :
+              raw.optString("errorCode",err == null ? raw.optString("code") : err.optString("code"));
+          if(MediaProtocol.isExtractError(code))result.put("errorCode",code);
+          result.put("errorMessage", MediaProtocol.describeError(code));
         }
-        JSONArray artifacts = raw.optJSONArray("artifacts");
-        if (artifacts != null) {
-          JSONArray items = new JSONArray();
-          Set<Integer> indexes = new HashSet<>();
-          for (int i = 0; i < artifacts.length(); i++) {
-            JSONObject item = artifacts.getJSONObject(i);
-            int index = item.getInt("index");
-            String mime = item.getString("mime");
-            long size = item.getLong("size");
-            if (index < 0 || !indexes.add(index) || size <= 0 || size > MediaApi.MAX_ARTIFACT
-                || !mime.matches("(image|audio|video)/[a-zA-Z0-9.+-]+")) throw new JSONException("Invalid artifact");
-            String url = item.getString("url");
-            if (!Protocol.serviceLink(job.base, url).equals(Protocol.endpoint(job.base, "v1/jobs/" + job.id + "/artifacts/" + index)))
-              throw new JSONException("Invalid artifact link");
-            items.put(new JSONObject().put("index", index).put("mime", mime).put("mimeType", mime)
-                .put("kind", mime.substring(0, mime.indexOf('/'))).put("size", size).put("url", url));
-          }
-          result.put("artifacts", items);
-        }
+        JSONArray artifacts = mediaArtifacts(job, raw);
+        if (artifacts != null) result.put("artifacts", artifacts);
       }
-      if ("failed".equals(status) && !result.has("errorMessage"))
-        result.put("errorMessage", MediaProtocol.describeError(null));
+      if ("failed".equals(status) && !result.has("errorMessage")) {
+        String code="extract".equals(job.kind)?MediaProtocol.extractErrorCode(response):"";
+        if(MediaProtocol.isExtractError(code))result.put("errorCode",code);
+        result.put("errorMessage", MediaProtocol.describeError(code));
+      }
       main.post(() -> {
         if (active != job) return;
         if (!"completed".equals(status)) updateStatus(job, status);
@@ -1622,16 +1814,90 @@ public final class PrismApp extends Application {
     return job.engine + "|" + job.kind + "|" + job.base + "|" + job.id;
   }
 
-  private void downloadMedia(Job job) {
-    io.execute(() -> {
+  private String downloadPrefix(Job job) {
+    return UUID.nameUUIDFromBytes(downloadKey(job).getBytes(StandardCharsets.UTF_8)).toString();
+  }
+
+  private void clearDownloadParts(Job job) {
+    String prefix = ".resume-" + downloadPrefix(job) + "-";
+    File[] parts = artifactDir().listFiles((dir, name) -> name.startsWith(prefix) && name.endsWith(".part"));
+    if (parts != null) for (File part : parts) part.delete();
+  }
+
+  private void activeDownload(Job job) {
+    main.post(() -> {
+      if ("downloading".equals(job.status)) {
+        job.stage = "正在下载结果";
+        emit("progress");
+      }
+    });
+  }
+
+  private static JSONArray mediaArtifacts(Job job, JSONObject raw) throws JSONException {
+    JSONArray artifacts = raw.optJSONArray("artifacts");
+    if (artifacts == null) return null;
+    JSONArray items = new JSONArray();
+    Set<Integer> indexes = new HashSet<>();
+    for (int i = 0; i < artifacts.length(); i++) {
+      JSONObject item = artifacts.getJSONObject(i);
+      int index = item.getInt("index");
+      String mime = item.getString("mime");
+      long size = item.getLong("size");
+      if (index < 0 || !indexes.add(index) || size <= 0 || size > MediaApi.MAX_ARTIFACT
+          || !mime.matches("(image|audio|video)/[a-zA-Z0-9.+-]+")) throw new JSONException("Invalid artifact");
+      String url = item.getString("url");
+      if (!Protocol.serviceLink(job.base, url).equals(Protocol.endpoint(job.base, "v1/jobs/" + job.id + "/artifacts/" + index)))
+        throw new JSONException("Invalid artifact link");
+      items.put(new JSONObject().put("index", index).put("mime", mime).put("mimeType", mime)
+          .put("kind", mime.substring(0, mime.indexOf('/'))).put("size", size).put("url", url));
+    }
+    return items;
+  }
+
+  // Legacy failures may not have persisted the completed result. Query the original
+  // status URL, not a submission endpoint, before transferring any artifacts.
+  private JSONObject downloadResult(Job job, boolean refreshSpecs) throws Exception {
+    if (!refreshSpecs) return job.result;
+    JSONObject response;
+    if (job.usesCodex()) response = api(job.base).poll(job.url);
+    else {
+      MediaApi client = mediaClient(job.base, slot(job));
+      response = client.poll(job.url, client.credential());
+      if (!job.id.equals(response.getString("jobId")) || !job.kind.equals(response.getString("kind")))
+        throw new JSONException("Invalid job response");
+    }
+    if (!"completed".equals(response.optString("status"))) throw new Api.Failure(409, "服务端任务尚无可下载结果");
+    JSONObject raw = response.getJSONObject("result");
+    JSONArray artifacts = job.usesCodex() ? raw.optJSONArray("artifacts") : mediaArtifacts(job, raw);
+    if (artifacts == null || artifacts.length() == 0) throw new Api.Failure(409, "服务端任务没有可下载产物");
+    JSONObject result = new JSONObject();
+    for (String field : List.of("text", "effectiveModel", "reasoningEffort", "usage", "questions", "backend", "taskId",
+        "task", "profile", "upscaled", "upscaleModel", "title", "duration", "width", "height", "fps", "stats", "gpus")) {
+      if (raw.has(field)) result.put(field, raw.get(field));
+    }
+    result.put("artifacts", artifacts);
+    main.post(() -> {
+      job.result = result;
+      job.upscaled = result.optBoolean("upscaled", job.upscaled);
+      job.upscaleModel = result.optString("upscaleModel", job.upscaleModel);
+      job.transferTotal = expectedDownloadSize(job);
+      persist(); emit("job");
+    });
+    return result;
+  }
+
+  private void downloadMedia(Job job, boolean refreshSpecs) {
+    artifactDownloads.execute(() -> {
       List<File> files = new ArrayList<>();
-      String failure = "";
+      Exception failure = null;
+      downloadLock.lock();
       try {
-        JSONArray artifacts = job.result.optJSONArray("artifacts");
+        activeDownload(job);
+        JSONArray artifacts = downloadResult(job, refreshSpecs).optJSONArray("artifacts");
         DownloadProgress progress = new DownloadProgress(job, artifacts);
         if (artifacts != null && artifacts.length() > 0) {
           MediaApi client = mediaClient(job.base, slot(job));
-          String prefix = UUID.nameUUIDFromBytes(downloadKey(job).getBytes(StandardCharsets.UTF_8)).toString();
+          String prefix = downloadPrefix(job);
           for (int i = 0; i < artifacts.length(); i++) {
             JSONObject item = artifacts.getJSONObject(i);
             int index = item.getInt("index");
@@ -1642,14 +1908,17 @@ public final class PrismApp extends Application {
             if (!Protocol.serviceLink(job.base, url).equals(Protocol.endpoint(job.base, "v1/jobs/" + job.id + "/artifacts/" + index)))
               throw new JSONException("Invalid artifact link");
             File out = new File(artifactDir(), prefix + "-" + index + extension(mime));
-            if (!out.isFile() || out.length() != size) client.downloadArtifact(url, client.credential(), out, progress.listener(i));
-            if (out.length() != size) { out.delete(); throw new IOException("产物下载不完整"); }
+            if (!out.isFile() || out.length() != size) {
+              Api.ProgressListener listener = progress.listener(i);
+              client.downloadArtifact(url, client.credential(), out, MediaApi.MAX_ARTIFACT, size, listener);
+            }
             progress.finished(i, out.length());
             files.add(out);
           }
         }
-      } catch (Exception e) { failure = friendly(e); }
-      String message = failure;
+      } catch (Exception e) { failure = e; }
+      finally { downloadLock.unlock(); }
+      Exception message = failure;
       main.post(() -> {
         finishDownload(job, files, message);
       });
@@ -1690,14 +1959,18 @@ public final class PrismApp extends Application {
     }
   }
 
-  private void finishDownload(Job job, List<File> files, String message) {
+  private void finishDownload(Job job, List<File> files, Exception failure) {
     downloading.remove(downloadKey(job));
     if (active == job) active = null;
+    boolean expired = DownloadRetry.expired(failure);
+    if (expired) clearDownloadParts(job);
+    String message = expired ? DOWNLOAD_EXPIRED : failure == null ? "" :
+        "产物下载不完整".equals(failure.getMessage()) ? "产物下载不完整" : friendly(failure);
     job.files = files;
     job.message = message;
     job.transferBytes = job.transferTotal = 0;
     updateStatus(job, message.isEmpty() ? "completed" : "failed");
-    job.stage = message.isEmpty() ? "completed" : "下载失败";
+    job.stage = message.isEmpty() ? "completed" : expired ? "缓存已过期" : "下载失败";
     trimJobs(); persist(); emit("job");
     finishExtract(job, message);
   }
@@ -1717,6 +1990,7 @@ public final class PrismApp extends Application {
   public void deleteJob(Job job) {
     if (submitting || active == job || downloading.contains(downloadKey(job))) { error("请先结束任务跟踪或下载"); return; }
     if (jobs.remove(job)) {
+      clearDownloadParts(job);
       for (File f : job.files) f.delete();
       for (File f : job.references) f.delete();
       for (File f : job.draftReferences) f.delete();
@@ -1822,6 +2096,7 @@ public final class PrismApp extends Application {
     io.execute(
         () -> {
           for (Job job : removed) {
+            clearDownloadParts(job);
             for (File f : job.files) f.delete();
             for (File f : job.references) f.delete();
             for (File f : job.draftReferences) f.delete();
