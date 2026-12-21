@@ -44,3 +44,15 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
 }
+
+// Local JVM tests use the JDK's loopback HTTP server. AGP normally restricts
+// javac to an Android-only system image; keep that restriction for the app,
+// but compile JVM unit tests against the host JDK, just as they run on it.
+gradle.projectsEvaluated {
+    tasks.withType(JavaCompile).matching { it.name.endsWith('UnitTestJavaWithJavac') }.each {
+        it.options.compilerArgumentProviders.removeAll { provider ->
+            provider.class.name == 'com.android.build.gradle.tasks.JdkImageInput'
+        }
+        it.options.compilerArgs += ['--add-modules', 'jdk.httpserver']
+    }
+}

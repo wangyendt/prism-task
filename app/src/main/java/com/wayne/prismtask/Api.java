@@ -11,10 +11,16 @@ public final class Api {
 
   public static class Failure extends IOException {
     public final int status;
+    public final String code;
 
     public Failure(int status, String message) {
+      this(status, message, "");
+    }
+
+    public Failure(int status, String message, String code) {
       super(message);
       this.status = status;
+      this.code = code;
     }
   }
 
@@ -94,6 +100,10 @@ public final class Api {
 
   public JSONObject poll(String url) throws IOException, JSONException {
     return json(Protocol.serviceLink(base, url), "GET", null, 200);
+  }
+
+  JSONObject failureResult(JSONObject response, String model, String effort) throws JSONException {
+    return TaskFailure.failureResult(response, model, effort, token);
   }
 
   public void cancel(String url) throws IOException, JSONException {
@@ -204,16 +214,16 @@ public final class Api {
           }
         }
         int status = connection.getResponseCode();
-        // Only allowlisted Studio codes may leave an error response; never reflect its text.
+        // Only allowlisted media codes may leave an error response; never reflect its text.
         if (status < 200 || status >= 300) {
           String code = "";
-          if (status == 400 || status == 413 || status == 422) {
+          if (isMediaErrorStatus(status)) {
             try (InputStream in = connection.getErrorStream()) {
               if (in != null) {
                 JSONObject raw = new JSONObject(new String(readLimited(in, 8192), StandardCharsets.UTF_8));
                 JSONObject error = raw.optJSONObject("error");
-                String candidate = error == null ? raw.optString("code") : error.optString("code");
-                if (MediaProtocol.isStudioError(candidate)) code = candidate;
+                String candidate = error == null ? raw.optString("errorCode",raw.optString("code")) : error.optString("code");
+                if (MediaProtocol.isStudioError(candidate) || MediaProtocol.isExtractError(candidate)) code = candidate;
               }
             } catch (IOException | JSONException ignored) {}
           }
@@ -225,6 +235,11 @@ public final class Api {
       } finally {
         connection.disconnect();
       }
+    }
+
+    private static boolean isMediaErrorStatus(int status) {
+      return status == 400 || status == 403 || status == 413 || status == 422 || status == 429
+          || status == 500 || status == 503 || status == 504;
     }
   }
 }

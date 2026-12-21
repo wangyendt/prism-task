@@ -151,7 +151,7 @@ public final class MediaProtocol {
 
   public static String stageLabel(String stage) {
     return switch (stage == null ? "" : stage) {
-      case "准备素材", "上传中", "正在下载结果", "上传失败", "下载失败", "上传中断" -> stage;
+      case "准备素材", "上传中", "正在下载结果", "上传失败", "下载失败", "上传中断", "缓存已过期" -> stage;
       case "uploading" -> "上传中";
       case "downloading" -> "正在下载结果";
       case "queued" -> "等待处理";
@@ -239,6 +239,25 @@ public final class MediaProtocol {
         "VIDEO_NO_FACE", "VIDEO_LIMIT", "OUTPUT_LIMIT").contains(code);
   }
 
+  static final long EXTRACT_LIMIT = 48L * 1024 * 1024;
+  static boolean isExtractError(String code) {
+    return code != null && Set.of("EXTRACT_CHALLENGE_OR_BLOCKED", "EXTRACT_UNSUPPORTED_URL",
+        "EXTRACT_TOO_LARGE", "EXTRACT_TIMEOUT", "EXTRACT_TOOL_MISSING",
+        "EXTRACT_RAM_UNAVAILABLE", "EXTRACT_FAILED").contains(code);
+  }
+
+  static String extractErrorCode(JSONObject response) {
+    JSONObject result = response.optJSONObject("result");
+    if (result == null) result = new JSONObject();
+    JSONObject error = result.optJSONObject("error"), outer = response.optJSONObject("error");
+    for (String code : List.of(result.optString("errorCode"), error == null ? "" : error.optString("code"),
+        result.optString("code"), response.optString("errorCode"), outer == null ? "" : outer.optString("code"),
+        response.optString("code"))) {
+      if (isExtractError(code)) return code;
+    }
+    return "EXTRACT_FAILED";
+  }
+
   public static String describeError(String code) {
     return switch (code == null ? "" : code.toUpperCase(Locale.ROOT)) {
       case "REF_NO_FACE" -> "参考图未检测到清晰人脸，请更换正面清晰单人照";
@@ -250,21 +269,25 @@ public final class MediaProtocol {
       case "UNAUTHORIZED" -> "凭证无效，请更新连接设置";
       case "WRONG_CREDENTIAL" -> "凭证权限不匹配，请检查媒体或高级视频工坊凭证";
       case "JOB_NOT_FOUND", "ARTIFACT_NOT_FOUND", "NOT_FOUND" -> "任务或产物不存在或已过期";
-      case "BODY_TOO_LARGE", "EXTRACT_TOO_LARGE" -> "视频或上传内容过大，请压缩或减少素材";
+      case "BODY_TOO_LARGE" -> "视频或上传内容过大，请压缩或减少素材";
       case "JOB_BUFFER_FULL", "BUSY" -> "媒体工坊繁忙，请稍后重试";
       case "INVALID_JOB", "INVALID_KIND", "INVALID_BODY", "INVALID_JSON", "REJECTED" -> "请求参数有误，请检查任务设置和素材";
-      case "INVALID_TEXT", "INVALID_URL", "UNSUPPORTED_URL", "NO_URL", "EXTRACT_UNSUPPORTED_URL" -> "分享内容无效，请重新复制视频分享链接";
-      case "EXTRACT_CHALLENGE_OR_BLOCKED" -> "视频平台限制了提取，请检查分享链接";
-      case "EXTRACT_TOOL_MISSING", "EXTRACT_RAM_UNAVAILABLE", "SERVICE_UNAVAILABLE" -> "媒体工坊暂不可用";
+      case "INVALID_TEXT", "INVALID_URL", "UNSUPPORTED_URL", "NO_URL" -> "分享内容无效，请重新复制视频分享链接";
+      case "EXTRACT_CHALLENGE_OR_BLOCKED" -> "抖音限制了无登录自动提取（需要登录或验证），请先在抖音保存视频后直接导入";
+      case "EXTRACT_UNSUPPORTED_URL" -> "链接格式不支持，请粘贴公开的抖音视频分享链接";
+      case "EXTRACT_TOO_LARGE" -> "该视频超过 48 MiB 提取上限，请先保存到本地裁剪后导入";
+      case "EXTRACT_TIMEOUT" -> "视频提取超时，请稍后重试或直接导入本地视频";
+      case "EXTRACT_TOOL_MISSING", "EXTRACT_RAM_UNAVAILABLE" -> "服务端视频提取环境暂不可用，请直接导入本地视频";
+      case "SERVICE_UNAVAILABLE" -> "媒体工坊暂不可用";
       case "TASK_DISABLED", "DISABLED" -> "当前任务暂不可用";
       case "NOT_READY", "IMAGE_NOT_READY", "STARTUP_TIMEOUT" -> "模型尚未就绪，请稍后重试";
-      case "TIMED_OUT", "TIMEOUT", "EXTRACT_TIMEOUT" -> "任务处理超时，请缩短素材或稍后重试";
+      case "TIMED_OUT", "TIMEOUT" -> "任务处理超时，请缩短素材或稍后重试";
       case "ASSET_ERROR" -> "素材读取失败，请检查文件格式";
       case "SPEECH_UNAVAILABLE" -> "语音服务暂不可用";
       case "SEGMENT_FAILED" -> "分段视频生成失败";
       case "POST_FAILED" -> "后期处理失败";
       case "WORKER_ERROR", "INFERENCE_ERROR" -> "模型推理失败，请稍后重试";
-      case "EXTRACT_FAILED" -> "视频提取失败，请检查链接或稍后重试";
+      case "EXTRACT_FAILED" -> "视频提取失败，请检查链接是否有效或直接导入本地视频";
       case "EMPTY" -> "模型未返回有效结果";
       default -> "任务处理失败，请检查素材或稍后重试";
     };
