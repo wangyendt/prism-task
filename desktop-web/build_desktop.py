@@ -92,7 +92,13 @@ def main():
     if linux:
         run([python, "-c", "import gi; gi.require_version('Gtk','3.0'); "
              "from gi.repository import Gtk; import webview.platforms.gtk"])
-    output = ROOT/"outputs"/("windows-apps" if windows else "mac-apps" if mac else "linux-apps")
+    # An alternate output directory allows rebuilding while the installed
+    # Windows application's files are in use, without killing the process
+    # or letting PyInstaller partially remove its existing distribution.
+    default_output = ROOT/"outputs"/("windows-apps" if windows else "mac-apps" if mac else "linux-apps")
+    output = ROOT / os.environ["PRISM_DESKTOP_OUTPUT"] if os.environ.get("PRISM_DESKTOP_OUTPUT") else default_output
+    if not output.resolve().is_relative_to((ROOT/"outputs").resolve()) or output.resolve() == (ROOT/"outputs").resolve():
+        raise RuntimeError("Build output must be a subdirectory of outputs")
     product = output/("PrismTask.app" if mac else "PrismTask")
     for path in (ROOT/"outputs", output, output/"PrismTask", product):
         if path.is_symlink() or not path.resolve().is_relative_to(ROOT.resolve()):
@@ -103,6 +109,9 @@ def main():
         options = ["--onedir", "--windowed", "--name", "PrismTask",
                    "--specpath", work, "--python-option", "X utf8",
                    "--add-data", str(HERE/"static")+os.pathsep+"static",
+                   # Keep the exact backend source alongside the compiled module
+                   # so a distribution can be verified against its checkout.
+                   "--add-data", str(HERE/"server.py")+os.pathsep+"desktop-web",
                    "--collect-all", "webview",
                    "--collect-all", "imageio_ffmpeg",
                    "--collect-all", "sherpa_onnx"]

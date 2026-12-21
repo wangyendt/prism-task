@@ -1,6 +1,7 @@
 """Local HTTP integration tests using simulated HTTPS gateways."""
 import base64
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -28,7 +29,7 @@ class Gateway:
         self.artifact_links = {}
         self.override = None
 
-    def __call__(self, url, method, token, body=None, expected=200, limit=8*server.MIB, destination=None, on_upload=None, on_download=None):
+    def __call__(self, url, method, token, body=None, expected=200, limit=8*server.MIB, destination=None, on_upload=None, on_download=None, resume=False):
         self.calls.append((url, method, token, body, expected))
         if on_upload:
             total = len(server.pack_json(body))
@@ -130,6 +131,163 @@ class Integration(unittest.TestCase):
         self.api("settings/media", {"mediaToken":"media-fixture-private","studioToken":"studio-fixture-private"})
         return self.api("settings/llm", {"llmReuseMedia":False,"llmBase":"https://local.example/service",
                                          "llmToken":"llm-fixture-private"})
+
+    def wait_for(self, predicate):
+        deadline = time.monotonic() + 5
+        while True:
+            value = predicate()
+            if value:
+                return value
+            self.assertLess(time.monotonic(), deadline, "inline extraction did not settle")
+            time.sleep(.02)
+
+    def inline_begin(self):
+        initial = self.api("extract/inline", {"text":"分享 https://v.douyin.com/example/"}, status=202)
+        self.assertEqual("running", initial["status"])
+        self.assertRegex(initial["id"], r"^[a-f0-9]{32}$")
+        self.assertNotIn("token", json.dumps(initial))
+        route = "extract/inline/" + initial["id"]
+        url = self.wait_for(lambda: next(iter(self.gateway.jobs), None))
+        return route, url
+
+    def inline_wait(self, route, status):
+        def poll():
+            result = self.api(route, settle=False)
+            return result if result["status"] == status else None
+        return self.wait_for(poll)
+
+    def assert_no_inline_history(self):
+        self.assertEqual([], self.server.store.jobs)
+        self.assertEqual([], self.api("state")["jobs"])
+        self.assertEqual([], json.loads((self.home/"jobs.json").read_text(encoding="utf-8")))
+        self.assertEqual([], list((self.home/"artifacts").iterdir()))
+
+    def test_inline_extraction_lifecycle_and_streamed_progress(self):
+        self.configure()
+        self.api("extract/inline", {"text":"  "}, status=400)
+        route, url = self.inline_begin()
+        # Pause the streaming download after its first bytes are visible.
+        download_started, finish = threading.Event(), threading.Event()
+        def transport(*args, **kwargs):
+            if kwargs.get("destination"):
+                path = kwargs["destination"]
+                progress = kwargs["on_download"]
+                with path.open("wb") as file:
+                    file.write(VIDEO[:4])
+                    progress(4, len(VIDEO))
+                    download_started.set()
+                    if not finish.wait(4):
+                        raise RuntimeError("test download stalled")
+                    file.write(VIDEO[4:])
+                    progress(len(VIDEO), len(VIDEO))
+                return len(VIDEO)
+            return self.gateway(*args, **kwargs)
+        self.server.store.transport = transport
+        self.gateway.complete({"statusUrl":url,"kind":"extract"}, "video/mp4", VIDEO)
+        try:
+            self.assertTrue(download_started.wait(4))
+            current = self.api(route, settle=False)
+            self.assertEqual(("downloading", 4, len(VIDEO)), (current["status"],current["transferBytes"],current["transferTotal"]))
+            self.assertEqual(404, self.request("/api/"+route+"/file")[0])
+            self.assert_no_inline_history()
+        finally:
+            finish.set()
+        completed = self.inline_wait(route, "completed")
+        self.assertEqual(len(VIDEO), completed["size"])
+        self.assertEqual("/api/"+route+"/file", completed["url"])
+        self.assertEqual("video/mp4", completed["mime"])
+        code, headers, raw = self.request(completed["url"])
+        self.assertEqual((200, "video/mp4", VIDEO), (code,headers["Content-Type"],raw))
+        self.wait_for(lambda: not list((self.home/"tmp-extract").iterdir()))
+        self.api(route, method="DELETE")
+        self.api(route, status=404)
+        self.assertEqual({}, self.server.store.inline_extracts)
+        self.assert_no_inline_history()
+
+    def test_inline_cancel_cleans_download_and_cancels_active_upstream(self):
+        self.configure()
+        route, url = self.inline_begin()
+        self.assertEqual("cancelled", self.api(route+"/cancel", {})["status"])
+        self.wait_for(lambda: self.gateway.jobs[url]["status"] == "cancelled")
+        self.api(route, method="DELETE")
+        route, url = self.inline_begin()
+        # Select the newly submitted upstream job.
+        url = self.wait_for(lambda: list(self.gateway.jobs)[1] if len(self.gateway.jobs)>1 else None)
+        started, finish = threading.Event(), threading.Event()
+        def transport(*args, **kwargs):
+            if kwargs.get("destination"):
+                with kwargs["destination"].open("wb") as file:
+                    file.write(VIDEO[:4])
+                    kwargs["on_download"](4,len(VIDEO))
+                    started.set()
+                    finish.wait(4)
+                    kwargs["on_download"](5,len(VIDEO))
+                return len(VIDEO)
+            return self.gateway(*args, **kwargs)
+        self.server.store.transport = transport
+        self.gateway.complete({"statusUrl":url,"kind":"extract"}, "video/mp4", VIDEO)
+        try:
+            self.assertTrue(started.wait(4))
+            self.assertEqual("cancelled", self.api(route+"/cancel", {})["status"])
+            self.api(route, method="DELETE")
+        finally:
+            finish.set()
+        self.wait_for(lambda: not list((self.home/"tmp-extract").iterdir()))
+        self.assertEqual({}, self.server.store.inline_extracts)
+        self.assert_no_inline_history()
+
+    def test_inline_blocked_mapping_and_expiration(self):
+        self.configure()
+        route, url = self.inline_begin()
+        code = "EXTRACT_CHALLENGE_OR_BLOCKED"
+        expected = "抖音限制了无登录自动提取（需要登录或验证），请先在抖音保存视频后直接导入"
+        self.gateway.jobs[url] = {"status":"failed","result":{"error":{"code":code,"details":{"text":"private"}}}}
+        failed = self.inline_wait(route, "failed")
+        self.assertEqual((code,expected),(failed["errorCode"],failed["errorMessage"]))
+        self.assert_no_inline_history()
+        self.api(route, method="DELETE")
+        with patch.object(server,"INLINE_EXTRACT_TTL", .2):
+            route, _ = self.inline_begin()
+            self.wait_for(lambda: not self.server.store.inline_extracts)
+        self.assertEqual([], list((self.home/"tmp-extract").iterdir()))
+        self.assert_no_inline_history()
+
+    def test_inline_cancel_before_upstream_acceptance(self):
+        self.api("extract/inline", {"text":"share"}, status=400)
+        self.configure()
+        accepted, release = threading.Event(), threading.Event()
+        def transport(url, method, token, *args, **kwargs):
+            if method == "POST" and url.endswith("/v1/extract/video"):
+                accepted.set()
+                release.wait(4)
+            return self.gateway(url,method,token,*args,**kwargs)
+        self.server.store.transport = transport
+        initial = self.api("extract/inline", {"text":"share"}, status=202)
+        route = "extract/inline/"+initial["id"]
+        try:
+            self.assertTrue(accepted.wait(4))
+            self.api(route+"/cancel", {})
+            self.api(route, method="DELETE")
+        finally:
+            release.set()
+        self.wait_for(lambda: any(j["status"]=="cancelled" for j in self.gateway.jobs.values()))
+        self.assertEqual(404,self.request("/api/extract/inline/not-an-id/file")[0])
+        self.assertEqual({},self.server.store.inline_extracts)
+        self.assert_no_inline_history()
+
+    def test_legacy_extract_failure_mapping(self):
+        self.configure()
+        for code, expected in server.EXTRACT_ERRORS.items():
+            job = self.api("media/extract", {"text":"share"})
+            self.gateway.jobs[job["statusUrl"]] = {"status":"failed","result":{"error":{"code":code}}}
+            failed = self.api("jobs/"+job["localId"]+"/poll", {})
+            self.assertEqual(expected, failed["errorMessage"])
+            self.assertEqual(code, failed["result"]["errorCode"])
+            # Old history often stored a generic description.
+            with self.server.store.lock:
+                stored = self.server.store.find(job["localId"])
+                stored["errorMessage"] = stored["result"]["errorMessage"] = "旧描述"
+            self.assertEqual(expected,self.api("state")["jobs"][0]["errorMessage"])
 
     def codex(self, mode="image", **extra):
         return self.api("codex/submit", {"mode":mode,"prompt":"画一个棱镜","model":"model-id",
@@ -240,6 +398,169 @@ class Integration(unittest.TestCase):
         finally:
             upload_release.set(); download_release.set()
 
+    def test_download_auto_retry_and_redownload_without_submission(self):
+        self.configure()
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), patch.object(server, "DOWNLOAD_RETRY_DELAY", 0):
+                job = self.api("media/submit", {"kind":"media",
+                    "job":{"capability":"text_to_video","profile":"h3","prompt":"fixture",
+                           "width":832,"height":480,"frames":73},"files":{}})
+                self.gateway.complete(job, "video/mp4", VIDEO)
+                calls = []
+                def interrupted(url, method, token, body=None, **kwargs):
+                    if kwargs.get("destination"):
+                        part = kwargs["destination"]
+                        self.assertTrue(kwargs["resume"])
+                        calls.append(part.stat().st_size if part.exists() else 0)
+                        kwargs["destination"].write_bytes(VIDEO[:3])
+                        kwargs["on_download"](3, len(VIDEO))
+                        if len(calls) == 1:
+                            raise OSError("connection dropped")
+                        return 3
+                    return self.gateway(url, method, token, body, **kwargs)
+                self.server.store.transport = interrupted
+                path = "jobs/"+job["localId"]
+                initial = self.api(path+"/poll", {}, settle=False)
+                self.assertEqual("downloading", initial["status"])
+                failed = self.settle(initial)
+                self.assertEqual([0, 3, 3, 3, 3, 3], calls)
+                part = self.home/"artifacts"/f'.resume-{job["localId"]}-0.part'
+                self.assertEqual(VIDEO[:3], part.read_bytes())
+                self.assertTrue(failed["canRedownload"])
+                self.assertEqual("下载失败", failed["stage"])
+                self.assertTrue(failed["downloadFailed"])
+                self.assertEqual([dict(index=0,mime="video/mp4",url=job["statusUrl"]+"/artifacts/0",
+                                       size=len(VIDEO),limit=server.MAX_ARTIFACT)], failed["pendingDownloads"])
+                if legacy:
+                    with self.server.store.lock:
+                        old = self.server.store.find(job["localId"])
+                        old.pop("pendingDownloads")
+                        old.pop("downloadFailed")
+                        self.server.store.save("jobs", self.server.store.jobs)
+                self.gateway.calls.clear()
+                attempts = []
+                def flaky(url, method, token, body=None, **kwargs):
+                    if kwargs.get("destination"):
+                        attempts.append(kwargs["destination"].stat().st_size)
+                        if len(attempts) == 1:
+                            raise server.Error("服务连接异常", 502)
+                        with kwargs["destination"].open("ab") as stream:
+                            stream.write(VIDEO[3:])
+                        kwargs["on_download"](len(VIDEO), len(VIDEO))
+                        return len(VIDEO)
+                    return self.gateway(url, method, token, body, **kwargs)
+                self.server.store.transport = flaky
+                restarting = self.api(path+"/redownload", {}, settle=False)
+                self.assertEqual(("downloading", job["localId"], 3, len(VIDEO)),
+                                 (restarting["status"], restarting["localId"], restarting["transferBytes"], restarting["transferTotal"]))
+                done = self.settle(restarting)
+                self.assertEqual([3, 3], attempts)
+                self.assertEqual("completed", done["status"])
+                self.assertFalse(done["canRedownload"])
+                self.assertNotIn("pendingDownloads", done)
+                self.assertFalse(done.get("downloadFailed"))
+                self.assertEqual(VIDEO, (self.home/"artifacts"/done["artifacts"][0]["filename"]).read_bytes())
+                self.assertFalse(part.exists())
+                self.assertEqual([job["statusUrl"]] if legacy else [],
+                                 [c[0] for c in self.gateway.calls if c[0] == job["statusUrl"]])
+                self.assertTrue(all(c[1] == "GET" for c in self.gateway.calls))
+                self.server.store.transport = self.gateway
+
+    def test_serial_download_queue_and_cancel_while_waiting(self):
+        self.configure()
+        jobs = []
+        for _ in range(3):
+            job = self.api("media/submit", {"kind":"media", "job":{"capability":"text_to_video",
+                "profile":"h3","prompt":"fixture","width":832,"height":480,"frames":73},"files":{}})
+            self.gateway.complete(job, "video/mp4", VIDEO)
+            jobs.append(job)
+        started, release = threading.Event(), threading.Event()
+        calls = []
+        def gated(url, method, credential, *args, **kwargs):
+            if kwargs.get("destination"):
+                calls.append(url)
+                if url == jobs[0]["statusUrl"]+"/artifacts/0":
+                    started.set()
+                    if not release.wait(5):
+                        raise RuntimeError("test download stalled")
+            return self.gateway(url, method, credential, *args, **kwargs)
+        self.server.store.transport = gated
+        try:
+            first = self.api("jobs/"+jobs[0]["localId"]+"/poll", {}, settle=False)
+            self.assertTrue(started.wait(2))
+            second = self.api("jobs/"+jobs[1]["localId"]+"/poll", {}, settle=False)
+            third = self.api("jobs/"+jobs[2]["localId"]+"/poll", {}, settle=False)
+            self.assertEqual(("downloading", "排队下载结果"), (second["status"], second["stage"]))
+            self.assertEqual("排队下载结果", third["stage"])
+            part = self.server.store.resume_path(jobs[2], 0)
+            part.write_bytes(VIDEO[:3])
+            self.assertEqual("cancelled", self.api("jobs/"+jobs[2]["localId"]+"/cancel", {})["status"])
+            self.assertFalse(part.exists())
+            self.assertEqual(1, len(calls))
+        finally:
+            release.set()
+        self.assertEqual("completed", self.settle(first)["status"])
+        self.assertEqual("completed", self.settle(second)["status"])
+        self.assertEqual([j["statusUrl"]+"/artifacts/0" for j in jobs[:2]], calls)
+        self.assertEqual([], list((self.home/"artifacts").glob(".resume-*.part")))
+
+    def test_resume_cleanup_on_remove_and_expire(self):
+        self.configure()
+        store = self.server.store
+        for operation in ("remove", "expire_download", "cancel"):
+            job = self.api("media/submit", {"kind":"media", "job":{"capability":"text_to_video",
+                "profile":"h3","prompt":"fixture","width":832,"height":480,"frames":73},"files":{}})
+            with store.lock:
+                live = store.find(job["localId"])
+                live["status"] = "downloading"
+                part = store.resume_path(live, 0)
+                part.write_bytes(VIDEO[:3])
+                getattr(store, operation)(live)
+                self.assertFalse(part.exists())
+
+    def test_download_expired_or_unauthorized_is_not_retried(self):
+        self.configure()
+        for status in (401, 403, 404, 410):
+            with self.subTest(status=status):
+                job = self.api("media/submit", {"kind":"media",
+                    "job":{"capability":"text_to_video","profile":"h3","prompt":"fixture",
+                           "width":832,"height":480,"frames":73},"files":{}})
+                self.gateway.complete(job, "video/mp4", VIDEO)
+                calls = []
+                def rejected(url, method, token, body=None, **kwargs):
+                    if kwargs.get("destination"):
+                        calls.append(url)
+                        # exchange() preserves upstream status separately from public 502.
+                        raise server.Error("服务请求失败", 502, upstream_status=status)
+                    return self.gateway(url, method, token, body, **kwargs)
+                self.server.store.transport = rejected
+                path = "jobs/"+job["localId"]
+                failed = self.api(path+"/poll", {})
+                self.assertEqual(1, len(calls))
+                expired = status in (404, 410)
+                self.assertEqual(not expired, failed["canRedownload"])
+                if expired:
+                    self.assertTrue(failed["downloadExpired"])
+                    self.assertFalse(failed["downloadFailed"])
+                    self.assertEqual(server.DOWNLOAD_EXPIRED, failed["errorMessage"])
+                    self.api(path+"/redownload", {}, status=409)
+                with self.server.store.lock:
+                    old = self.server.store.find(job["localId"])
+                    old.update(stage="下载失败", status="failed")
+                    for key in ("pendingDownloads", "downloadExpired", "downloadFailed"):
+                        old.pop(key, None)
+                def gone(url, method, token, body=None, **kwargs):
+                    self.assertEqual((job["statusUrl"], "GET"), (url, method))
+                    raise server.Error("服务请求失败", 502, upstream_status=410 if status % 2 else 404)
+                self.server.store.transport = gone
+                reply = self.api(path+"/redownload", {}, status=410)
+                self.assertEqual(server.DOWNLOAD_EXPIRED, reply["error"])
+                saved = self.server.store.public_job(self.server.store.find(job["localId"]))
+                self.assertFalse(saved["canRedownload"])
+                self.assertTrue(saved["downloadExpired"])
+                self.assertEqual(server.DOWNLOAD_EXPIRED, saved["errorMessage"])
+                self.server.store.transport = self.gateway
+
     def test_upload_failure_and_cancel_preserve_retry(self):
         self.configure()
         started, release = threading.Event(), threading.Event()
@@ -270,6 +591,28 @@ class Integration(unittest.TestCase):
             job = self.codex("text")
             self.gateway.jobs[job["statusUrl"]] = {"status":"failed","result":{"code":code}}
             self.assertEqual(message,self.api("jobs/"+job["localId"]+"/poll", {})["errorMessage"])
+
+    def test_codex_poll_exact_error_code_and_safe_upstream_detail(self):
+        self.configure()
+        explanation = "抱歉，本次图片生成请求被系统拦截，未能生成角色参考图。"
+        for result, extra in (
+            ({"error":{"code":"DIRECT_EMPTY_IMAGE", "details":{"text":explanation + " codex-fixture-private\nTraceback: /private/secret.py"}}}, {}),
+            ({"errorCode":"DIRECT_EMPTY_IMAGE", "details":{"text":explanation + " Authorization: Bearer another-private-token"}}, {}),
+            ({"code":"DIRECT_EMPTY_IMAGE", "details":{"text":explanation + " C:\\private\\stack.java"}}, {}),
+            ({"details":{"text":explanation + "\nFile \"debug.py\", line 10"}}, {"errorCode":"DIRECT_EMPTY_IMAGE"}),
+        ):
+            job = self.codex()
+            self.gateway.jobs[job["statusUrl"]] = {"status":"failed", "result":result, **extra}
+            failed = self.api("jobs/"+job["localId"]+"/poll", {})
+            self.assertEqual("DIRECT_EMPTY_IMAGE", failed["result"]["errorCode"])
+            self.assertTrue(failed["result"]["errorDetail"].startswith(explanation))
+            self.assertIn(server.CODEX_ERRORS["DIRECT_EMPTY_IMAGE"], failed["errorMessage"])
+            self.assertIn(explanation, failed["errorMessage"])
+            self.assertEqual(failed["errorMessage"], failed["result"]["errorMessage"])
+            self.assertNotRegex(json.dumps(failed, ensure_ascii=False), r"fixture-private|another-private-token|Traceback|private[\\/]|debug\.py")
+        self.assertEqual(300, len(server.safe_error_detail("说明" * 200)))
+        self.assertEqual("", server.safe_error_detail({"text":"not a string"}))
+        self.assertEqual("", server.safe_error_detail("Traceback: /private/path"))
 
     def test_retry_all_engines_uses_current_credentials_and_saved_slots(self):
         self.configure()
@@ -920,6 +1263,130 @@ class Integration(unittest.TestCase):
 
 
 class Security(unittest.TestCase):
+    def test_exchange_resumes_real_truncated_http_streams(self):
+        data = bytes(range(250))*4000
+        ranges, progress = [], []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                header = self.headers.get("Range")
+                ranges.append(header)
+                offset = int(header[6:-1]) if header else 0
+                stop = (400000, 750000, len(data))[len(ranges)-1]
+                self.send_response(206 if offset else 200)
+                if offset:
+                    self.send_header("Content-Range", f"bytes {offset}-{len(data)-1}/{len(data)}")
+                self.send_header("Content-Length", str(len(data)-offset))
+                self.end_headers()
+                self.wfile.write(data[offset:stop])
+                self.close_connection = True
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            real_opener = server.urllib.request.build_opener(server.urllib.request.ProxyHandler({}))
+            def open_local(request, timeout):
+                return real_opener.open(server.urllib.request.Request(
+                    f"http://127.0.0.1:{httpd.server_port}/artifact",
+                    headers={"Range": request.get_header("Range")} if request.has_header("Range") else {}),
+                    timeout=timeout)
+            with tempfile.TemporaryDirectory() as home, patch("server.urllib.request.build_opener") as opener:
+                opener.return_value.open.side_effect = open_local
+                dest = Path(home)/"artifact.part"
+                options = dict(destination=dest, resume=True, on_download=lambda done,total: progress.append((done,total)))
+                for expected in (400000, 750000):
+                    with self.assertRaises(server.Error):
+                        server.exchange("https://example.test", "GET", "", **options)
+                    self.assertEqual(data[:expected], dest.read_bytes())
+                self.assertEqual(len(data), server.exchange("https://example.test", "GET", "", **options))
+                self.assertEqual(data, dest.read_bytes())
+            self.assertEqual([None, "bytes=400000-", "bytes=750000-"], ranges)
+            self.assertEqual(sorted(progress), progress)
+            self.assertTrue(all(total == len(data) for _, total in progress))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join()
+
+    def test_exchange_range_ignored_restarts_and_invalid_range_does_not_append(self):
+        import io
+        class Response(io.BytesIO):
+            status = 200
+        with tempfile.TemporaryDirectory() as home, patch("server.urllib.request.build_opener") as opener:
+            dest = Path(home)/"artifact.part"
+            dest.write_bytes(b"old")
+            def open_request(request, timeout):
+                self.assertEqual("bytes=3-", request.get_header("Range"))
+                response = Response(VIDEO)
+                response.headers = {"Content-Length":str(len(VIDEO))}
+                return response
+            opener.return_value.open.side_effect = open_request
+            self.assertEqual(len(VIDEO), server.exchange("https://example.test", "GET", "", destination=dest, resume=True))
+            self.assertEqual(VIDEO, dest.read_bytes())
+            for content_range, length in (("bytes 2-9/10", "8"), ("bytes 3-9/9", "7"),
+                                          ("bytes 3-9/*", "7"), ("bytes 3-9/10", "6")):
+                dest.write_bytes(b"old")
+                response = Response(b"1234567")
+                response.status = 206
+                response.headers = {"Content-Range":content_range, "Content-Length":length}
+                opener.return_value.open.side_effect = None
+                opener.return_value.open.return_value = response
+                with self.assertRaises(server.Error):
+                    server.exchange("https://example.test", "GET", "", destination=dest, resume=True)
+                self.assertEqual(b"old", dest.read_bytes())
+
+    def test_resume_artifact_restarts_once_on_range_unsatisfiable(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(server, "DOWNLOAD_RETRY_DELAY", 0):
+            calls = []
+            def transfer(url, method, credential, destination, **kwargs):
+                calls.append(destination.stat().st_size)
+                if len(calls) == 1:
+                    raise server.Error("range", upstream_status=416)
+                destination.write_bytes(VIDEO)
+                return len(VIDEO)
+            store = server.Store(home, transport=transfer)
+            part = Path(home)/"artifact.part"
+            part.write_bytes(VIDEO[:4])
+            self.assertEqual(len(VIDEO), store.resume_artifact("https://example.test", "", part,
+                len(VIDEO), server.MAX_ARTIFACT, lambda done,total: None))
+            self.assertEqual([4,0], calls)
+            self.assertEqual(VIDEO, part.read_bytes())
+
+    def test_resume_segment_progress_and_attempt_budget(self):
+        data = bytes(range(100))
+        with tempfile.TemporaryDirectory() as home, patch.object(server, "DOWNLOAD_RETRY_DELAY", 0):
+            part = Path(home)/"artifact.part"
+            calls, progress = [], []
+            def segments(url, method, credential, destination, on_download, **kwargs):
+                offset = destination.stat().st_size if destination.exists() else 0
+                calls.append(offset)
+                end = min(offset + 5, len(data))
+                with destination.open("ab") as out:
+                    out.write(data[offset:end])
+                on_download(end, len(data))
+                if end < len(data):
+                    raise OSError("dropped")
+                return end
+            store = server.Store(home, transport=segments)
+            self.assertEqual(len(data), store.resume_artifact("https://example.test", "", part,
+                len(data), server.MAX_ARTIFACT, lambda done,total: progress.append(done)))
+            self.assertEqual(list(range(0,100,5)), calls)
+            self.assertEqual(sorted(progress), progress)
+            self.assertEqual(data, part.read_bytes())
+
+            calls.clear()
+            part.unlink()
+            data = bytes(range(150))
+            with self.assertRaises(OSError):
+                store.resume_artifact("https://example.test", "", part,
+                    len(data), server.MAX_ARTIFACT, lambda done,total: None)
+            self.assertEqual(24, len(calls))
+            self.assertEqual(data[:120], part.read_bytes())
+
     def test_https_and_job_prefix(self):
         base="https://example.test/services/codex-task"
         for invalid in ("http://example.test","https://user@example.test","https://example.test/x/../y",

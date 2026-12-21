@@ -65,6 +65,8 @@ LEGACY_REQUIRED_SLOTS = {
     "video_upscale": {"video"}, "motion_transfer": {"actor", "video"},
 }
 RETRY_UNAVAILABLE = "原任务的输入素材已不可用，请前往创作页重新选择后提交"
+DOWNLOAD_EXPIRED = "服务端缓存已过期，无法重新下载，请点击重试重新生成"
+DOWNLOAD_RETRY_DELAY = 1.5
 MIME_EXT = {
     "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
     "image/gif": ".gif", "audio/wav": ".wav", "audio/x-wav": ".wav",
@@ -89,6 +91,60 @@ STUDIO_ERRORS = {
     "VIDEO_LIMIT": "视频超过允许的分辨率、帧数或时长限制，请先裁剪压缩",
     "OUTPUT_LIMIT": "成片体积超过网关上限，请缩短时长或关闭超清后重试",
 }
+EXTRACT_ERRORS = {
+    "EXTRACT_CHALLENGE_OR_BLOCKED": "抖音限制了无登录自动提取（需要登录或验证），请先在抖音保存视频后直接导入",
+    "EXTRACT_UNSUPPORTED_URL": "链接格式不支持，请粘贴公开的抖音视频分享链接",
+    "EXTRACT_TOO_LARGE": "该视频超过 48 MiB 提取上限，请先保存到本地裁剪后导入",
+    "EXTRACT_TIMEOUT": "视频提取超时，请稍后重试或直接导入本地视频",
+    "EXTRACT_TOOL_MISSING": "服务端视频提取环境暂不可用，请直接导入本地视频",
+    "EXTRACT_RAM_UNAVAILABLE": "服务端视频提取环境暂不可用，请直接导入本地视频",
+    "EXTRACT_FAILED": "视频提取失败，请检查链接是否有效或直接导入本地视频",
+}
+EXTRACT_LIMIT = 48 * MIB
+INLINE_EXTRACT_TTL = 600
+
+
+def extract_error_code(response, default="EXTRACT_FAILED"):
+    raw = response.get("result") if isinstance(response.get("result"), dict) else {}
+    error = raw.get("error") if isinstance(raw.get("error"), dict) else {}
+    outer = response.get("error") if isinstance(response.get("error"), dict) else {}
+    return next((code for code in (raw.get("errorCode"), error.get("code"), raw.get("code"),
+                                   response.get("errorCode"), outer.get("code"), response.get("code"))
+                 if isinstance(code, str) and code in EXTRACT_ERRORS), default)
+CODEX_ERRORS = {
+    "DIRECT_EMPTY_IMAGE": "上游生图请求未返回图片（可能触发版权 IP 或内容限制，建议改用「本地图像模型」或去掉版权 IP 原名后重试）",
+    "MODEL_UNAVAILABLE": "所选模型当前不可用，请刷新目录或切换其他模型",
+    "UNSUPPORTED_MODEL": "所选模型当前不可用，请刷新目录或切换其他模型",
+    "UNSUPPORTED_REASONING_EFFORT": "所选模型不支持当前思考等级，请改回服务默认或其他等级",
+    "DIRECT_TIMEOUT": "任务处理超时，请缩短内容或稍后重试",
+    "TIMED_OUT": "任务处理超时，请缩短内容或稍后重试",
+    "AUTH_ERROR": "凭证无效或已过期，请更新连接设置",
+    "UNAUTHORIZED": "凭证无效或已过期，请更新连接设置",
+    "RATE_LIMITED": "服务繁忙或触发频率限制，请稍后重试",
+    "BUSY": "服务繁忙或触发频率限制，请稍后重试",
+}
+# Only explanatory text is allowed, never diagnostics. Keep the human-readable
+# prefix before a credential, path or stack marker, and discard the rest.
+UNSAFE_DETAIL = re.compile(
+    r"(?i)(?:\b(?:bearer|authorization|(?:access[_ -]?|refresh[_ -]?)token|api[_ -]?key|"
+    r"password|credential|secret|cookie|traceback|stack\s*trace|exception)\b|"
+    r"(?:token|password|secret|key|credential|cookie)\s*[=:]|"
+    r"\b(?:sk-|eyJ)[A-Za-z0-9_.-]+|[A-Za-z0-9_+=.-]{28,}|"
+    r"\b[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\/]|[\\/]|"
+    r"\bFile\s+[\"']|\bat\s+[\w.$<>]+\s*\(|\b\w+(?:Error|Exception)\s*:|"
+    r"\b[\w.-]+\.(?:py|java|js|ts|go|rs|cpp):?\d*|"
+    r"[{}\[\]\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069])",
+    re.ASCII)
+
+
+def safe_error_detail(value):
+    if not isinstance(value, str):
+        return ""
+    match = UNSAFE_DETAIL.search(value)
+    if match:
+        value = value[:match.start()]
+    return " ".join(value.split())[:300].strip()
+
 TRANSFERS = {"uploading", "downloading"}
 STAGES = {
     "queued": "等待处理", "running": "正在处理", "generating": "正在处理",
@@ -100,9 +156,24 @@ STAGES = {
 
 
 class Error(Exception):
-    def __init__(self, message, status=400):
+    def __init__(self, message, status=400, code="", upstream_status=None):
         super().__init__(message)
         self.status = status
+        self.code = code
+        self.upstream_status = upstream_status
+
+
+def download_status(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code
+    return getattr(exc, "upstream_status", None) or getattr(exc, "status", None)
+
+
+def transient_download_error(exc):
+    status = download_status(exc)
+    if status is not None:
+        return status in {502, 503, 504}
+    return isinstance(exc, (OSError, http.client.HTTPException))
 
 
 def require(condition, message="请求参数无效", status=400):
@@ -214,7 +285,7 @@ class _ProgressBytesIO(io.BytesIO):
 
 
 def exchange(url, method, token, body=None, expected=200, limit=8*MIB, destination=None,
-             on_upload=None, on_download=None):
+             on_upload=None, on_download=None, resume=False):
     """Stream fixed-length request bodies and artifacts; never expose raw errors."""
     require(urllib.parse.urlsplit(url).scheme == "https", "仅允许 HTTPS 服务")
     data = None if body is None else pack_json(body)
@@ -227,11 +298,21 @@ def exchange(url, method, token, body=None, expected=200, limit=8*MIB, destinati
         if on_upload is not None:
             on_upload(0, len(data))
             data = _ProgressBytesIO(data, on_upload)
+    offset = 0
+    if destination is not None and resume:
+        offset = destination.stat().st_size if destination.exists() else 0
+        require(offset <= limit, "产物超过大小限制", 502)
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
     request = urllib.request.Request(url, data, headers, method=method)
     try:
         with urllib.request.build_opener(NoRedirect(), ChunkedHTTPSHandler()).open(request, timeout=180 if data is not None or destination is not None else 45) as response:
-            require(response.status == expected, "服务返回了异常状态", 502)
+            partial = destination is not None and resume and offset > 0 and response.status == 206
+            require(partial or response.status == (200 if destination is not None and resume else expected),
+                    "服务返回了异常状态", 502)
             length = response.headers.get("Content-Length")
+            if destination is not None and limit == EXTRACT_LIMIT and length is not None and int(length) > limit:
+                raise Error(EXTRACT_ERRORS["EXTRACT_TOO_LARGE"], 413, "EXTRACT_TOO_LARGE")
             require(length is None or 0 <= int(length) <= limit, "服务返回内容过大", 502)
             if destination is None:
                 raw = response.read(limit+1)
@@ -240,34 +321,64 @@ def exchange(url, method, token, body=None, expected=200, limit=8*MIB, destinati
                 result = json.loads(raw)
                 require(isinstance(result, dict), "服务响应格式无效", 502)
                 return result
-            total = 0
-            if on_download:
-                on_download(0, int(length) if length is not None else 0)
-            with destination.open("wb") as out:
-                while chunk := response.read(65536):
-                    total += len(chunk)
-                    require(total <= limit, "产物超过大小限制", 502)
+            total = offset if partial else 0
+            expected_total = int(length) if length is not None else None
+            segment_end = expected_total
+            if partial:
+                match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""), re.ASCII)
+                require(match is not None, "产物范围无效", 502)
+                start, end, expected_total = map(int, match.groups())
+                require(start == offset and end >= start and end < expected_total <= limit
+                        and (length is None or int(length) == end-start+1), "产物范围无效", 502)
+                segment_end = end+1
+            with destination.open("ab" if partial else "wb") as out:
+                if on_download:
+                    on_download(total, expected_total or 0)
+
+                def write_chunk(chunk):
+                    nonlocal total
+                    if limit == EXTRACT_LIMIT and total + len(chunk) > limit:
+                        raise Error(EXTRACT_ERRORS["EXTRACT_TOO_LARGE"], 413, "EXTRACT_TOO_LARGE")
+                    require(total + len(chunk) <= limit, "产物超过大小限制", 502)
+                    require(segment_end is None or total + len(chunk) <= segment_end, "产物范围无效", 502)
                     out.write(chunk)
+                    total += len(chunk)
                     if on_download:
-                        on_download(total, int(length) if length is not None else 0)
-            require(total > 0 and (length is None or total == int(length)), "产物下载不完整", 502)
+                        on_download(total, expected_total or 0)
+
+                # read1 avoids losing buffered bytes when a subsequent socket read fails.
+                read = response.read1 if isinstance(response, http.client.HTTPResponse) else response.read
+                try:
+                    while chunk := read(65536):
+                        write_chunk(chunk)
+                except http.client.IncompleteRead as exc:
+                    if exc.partial:
+                        write_chunk(exc.partial)
+                    raise Error("产物下载不完整", 502) from None
+            require(total > 0 and (expected_total is None or total == expected_total),
+                    "产物下载不完整", 502)
             return total
     except urllib.error.HTTPError as exc:
         message = ERRORS.get(exc.code, "服务请求失败，请检查连接")
+        error_code = ""
         try:
-            if exc.code in {400, 413, 422}:
+            if exc.code in {400, 403, 413, 422, 429, 500, 503, 504}:
                 raw = json.loads(exc.read(8192))
                 if isinstance(raw, dict):
                     error = raw.get("error")
-                    code = error.get("code") if isinstance(error, dict) else raw.get("code")
+                    code = error.get("code") if isinstance(error, dict) else raw.get("errorCode", raw.get("code"))
                     if isinstance(code, str):
-                        message = STUDIO_ERRORS.get(code, message)
-        except (OSError, ValueError, TypeError):
+                        if code in EXTRACT_ERRORS:
+                            error_code = code
+                        message = {**STUDIO_ERRORS, **EXTRACT_ERRORS}.get(code, message)
+        except (OSError, http.client.HTTPException, ValueError, TypeError):
             pass
         finally:
             exc.close()
-        raise Error(message, 502) from None
-    except (OSError, ValueError, TypeError):
+        raise Error(message, 502, error_code, upstream_status=exc.code) from None
+    except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
+        if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+            raise Error("服务连接超时，请稍后重试", 502, "EXTRACT_TIMEOUT") from None
         raise Error("服务连接或响应异常，请检查连接后重试", 502) from None
 
 
@@ -398,8 +509,14 @@ class Store:
         self.home = Path(home).expanduser().resolve()
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self.download_lock = threading.Lock()
         self.transport = transport
         self.polling = set()
+        self.inline_extracts = {}
+        self.extract_dir = self.home / "tmp-extract"
+        self.extract_dir.mkdir(mode=0o700, exist_ok=True)
+        for path in self.extract_dir.glob("extract-*.mp4"):
+            path.unlink(missing_ok=True)
         self.asr = LocalAsrManager(self.home, resolve_ffmpeg)
         self.streaming = StreamingSessionManager(self.home, self.asr)
         self.polish = LocalPolishManager(self.home)
@@ -417,6 +534,16 @@ class Store:
                            finished=int(time.time()*1000), transferBytes=0, transferTotal=0)
             elif job["status"] == "downloading":
                 job.update(status="running", stage="等待恢复下载", transferBytes=0, transferTotal=0)
+        # Preserve only parts belonging to resumable jobs across process restarts.
+        resumable = {job["localId"] for job in self.jobs
+                     if job["status"] not in {"completed", "cancelled"} and not job.get("downloadExpired")}
+        for part in (self.home/"artifacts").glob(".resume-*.part"):
+            match = re.fullmatch(r"\.resume-([a-f0-9]{32})-\d+\.part", part.name)
+            if match and match[1] not in resumable:
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError:
+                    pass
         self.characters = read_json(self.home / "characters.json", {"groups": [], "items": []})
         self.voices = read_json(self.home / "voices.json", [])
         self.catalogs = read_json(self.home / "catalogs.json",
@@ -538,7 +665,20 @@ class Store:
         require(job is not None, "本地任务不存在", 404)
         return job
 
+    def resume_path(self, job, index):
+        return self.home/"artifacts"/f'.resume-{job["localId"]}-{index}.part'
+
+    def clear_resume_parts(self, job):
+        for part in (self.home/"artifacts").glob(f'.resume-{job["localId"]}-*.part'):
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                # Windows may still have an active download handle; its worker
+                # repeats cleanup after closing the stream.
+                pass
+
     def remove(self, job):
+        self.clear_resume_parts(job)
         for directory in ("artifacts", "references"):
             for path in (self.home/directory).glob(job["localId"]+"-*"):
                 path.unlink(missing_ok=True)
@@ -672,8 +812,21 @@ class Store:
         except (Error, TypeError, KeyError, AttributeError):
             return False
 
+    def can_redownload(self, job):
+        return (job.get("status") == "failed" and not job.get("downloadExpired")
+                and (job.get("stage") == "下载失败" or job.get("downloadFailed") is True)
+                and bool(job.get("statusUrl")))
+
     def public_job(self, job):
-        return dict(job, canRetry=self.can_retry(job),
+        result = dict(job.get("result") or {})
+        code = result.get("errorCode") or job.get("errorCode")
+        if job.get("kind") == "extract" and job.get("status") == "failed":
+            code = extract_error_code(job, code)
+        mapped = dict(job)
+        if job.get("status") == "failed" and not (job.get("downloadExpired") or self.can_redownload(job)) and isinstance(code, str) and code in EXTRACT_ERRORS:
+            mapped.update(errorMessage=EXTRACT_ERRORS[code],
+                          result=dict(result, errorCode=code, errorMessage=EXTRACT_ERRORS[code]))
+        return dict(mapped, canRetry=self.can_retry(job), canRedownload=self.can_redownload(job),
                     references=[dict(r, available=self.reference_available(r)) for r in job.get("references", [])],
                     draftReferences=[dict(r, available=self.reference_available(r)) for r in job.get("draftReferences", [])])
 
@@ -783,7 +936,23 @@ class Store:
                 job.update(status="failed", stage=stage,
                            errorMessage=self.scrub(str(exc)) if isinstance(exc, Error) else "连接或本地存储异常，请重试",
                            finished=int(time.time()*1000))
+                code = getattr(exc, "code", "")
+                if status == "downloading":
+                    job["downloadFailed"] = True
+                    if download_status(exc) in {404, 410}:
+                        self.expire_download(job)
+                elif job["kind"] == "extract" and code in EXTRACT_ERRORS:
+                    job["result"] = dict(job.get("result") or {}, errorCode=code, errorMessage=EXTRACT_ERRORS[code])
+                    job["errorMessage"] = EXTRACT_ERRORS[code]
                 self.save("jobs", self.jobs)
+
+    def expire_download(self, job):
+        self.clear_resume_parts(job)
+        job.update(status="failed", stage="缓存已过期", downloadExpired=True, downloadFailed=False,
+                   errorMessage=DOWNLOAD_EXPIRED, finished=int(time.time()*1000),
+                   transferBytes=0, transferTotal=0)
+        job.pop("pendingDownloads", None)
+        self.save("jobs", self.jobs)
 
     def upload_job(self, job, base, route, token, payload):
         try:
@@ -876,6 +1045,158 @@ class Store:
         return self.submit("media", "extract", "v1/extract/video",
                            {"text": nonblank(body.get("text"), "请输入分享内容")}, [], body, "视频提取")
 
+    def inline_snapshot(self, session):
+        return {k: v for k, v in session.items() if not k.startswith("_")}
+
+    def inline_start(self, body):
+        text = nonblank(body.get("text"), "请输入分享内容")
+        base, token = self.credentials("media")
+        require(len(self.inline_extracts) < 32, "临时提取数量过多，请稍后重试", 429)
+        ident = uuid.uuid4().hex
+        session = dict(id=ident, status="running", stage="正在提取抖音视频…",
+                       transferBytes=0, transferTotal=0, errorCode="", errorMessage="",
+                       mime="", filename="", size=0, _cancel=threading.Event(),
+                       _path=self.extract_dir / ("extract-" + ident + ".mp4"),
+                       _upstream=None)
+        timer = threading.Timer(INLINE_EXTRACT_TTL, self.inline_expire, args=(ident,))
+        timer.daemon = True
+        session["_timer"] = timer
+        self.inline_extracts[ident] = session
+        timer.start()
+        snapshot = self.inline_snapshot(session)
+        threading.Thread(target=self.inline_worker, args=(session, base, token, text), daemon=True).start()
+        return snapshot
+
+    @staticmethod
+    def inline_unlink(session):
+        # On Windows a download/response may still hold the file open.
+        # Its owner also cleans up in finally when the handle has closed.
+        try:
+            session["_path"].unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def inline_expire(self, ident):
+        with self.lock:
+            session = self.inline_extracts.get(ident)
+            if session:
+                self.inline_stop(session, delete=True)
+
+    def inline_stop(self, session, delete=False):
+        session["_cancel"].set()
+        upstream = session.pop("_upstream", None)
+        if upstream:
+            threading.Thread(target=self.inline_cancel_upstream, args=upstream, daemon=True).start()
+        session.update(status="cancelled", stage="已取消", url="", size=0)
+        self.inline_unlink(session)
+        if delete:
+            session["_timer"].cancel()
+            self.inline_extracts.pop(session["id"], None)
+        return self.inline_snapshot(session)
+
+    def inline_cancel_upstream(self, url, token):
+        try:
+            self.transport(url+"/cancel", "POST", token, {})
+        except Exception:
+            pass
+
+    def inline_worker(self, session, base, token, text):
+        cancel = session["_cancel"]
+        path = session["_path"]
+        deadline = time.monotonic() + 300
+        def check():
+            if cancel.is_set():
+                raise Error("已取消")
+            if time.monotonic() >= deadline:
+                raise Error(EXTRACT_ERRORS["EXTRACT_TIMEOUT"], code="EXTRACT_TIMEOUT")
+        try:
+            check()
+            response = self.transport(base+"/v1/extract/video", "POST", token, {"text": text}, expected=202)
+            ident = response.get("jobId")
+            require(isinstance(ident, str) and ID.fullmatch(ident), "任务地址无效", 502)
+            url = service_link(base, response.get("statusUrl"))
+            require(url == base+"/v1/jobs/"+ident and response.get("status", "queued") == "queued",
+                    "任务地址或状态无效", 502)
+            with self.lock:
+                if cancel.is_set():
+                    threading.Thread(target=self.inline_cancel_upstream, args=(url, token), daemon=True).start()
+                    return
+                session["_upstream"] = (url, token)
+            while True:
+                check()
+                response = self.transport(url, "GET", token)
+                status = response.get("status")
+                require(status in STATUS, "服务任务状态无效", 502)
+                if status in TERMINAL:
+                    with self.lock:
+                        session.pop("_upstream", None)
+                    break
+                cancel.wait(1)
+            check()
+            if status == "failed":
+                code = extract_error_code(response)
+                raise Error(EXTRACT_ERRORS[code], code=code)
+            if status == "cancelled":
+                with self.lock:
+                    session.update(status="cancelled", stage="已取消")
+                return
+            require(status == "completed", "视频提取未完成", 502)
+            artifacts = response.get("result", {}).get("artifacts") or []
+            item = next((a for i, a in enumerate(artifacts) if a.get("index", i) == 0), {})
+            require(item.get("mime", item.get("mimeType")) == "video/mp4", "产物格式无效", 502)
+            download = service_link(base, item.get("url", item.get("downloadUrl")))
+            require(download == url+"/artifacts/0", "产物地址无效", 502)
+            size = item.get("size")
+            if type(size) is int and size > EXTRACT_LIMIT:
+                raise Error(EXTRACT_ERRORS["EXTRACT_TOO_LARGE"], code="EXTRACT_TOO_LARGE")
+            require(size is None or type(size) is int and size > 0, "产物大小无效", 502)
+            with self.lock:
+                check()
+                session.update(status="downloading", stage="正在下载视频", transferTotal=size or 0)
+            def progress(done, total):
+                with self.lock:
+                    check()
+                    if max(done, total) > EXTRACT_LIMIT:
+                        raise Error(EXTRACT_ERRORS["EXTRACT_TOO_LARGE"], code="EXTRACT_TOO_LARGE")
+                    session.update(transferBytes=done, transferTotal=total or size or 0)
+            with self.lock:
+                if self.download_lock.locked():
+                    session["stage"] = "排队下载结果"
+            while not self.download_lock.acquire(timeout=0.3):
+                check()
+            try:
+                with self.lock:
+                    check()
+                    session["stage"] = "正在下载视频"
+                actual = self.resume_artifact(download, token, path, size, EXTRACT_LIMIT, progress)
+            finally:
+                self.download_lock.release()
+            require(0 < actual <= EXTRACT_LIMIT and (size is None or actual == size)
+                    and path.stat().st_size == actual, "产物下载不完整", 502)
+            with self.lock:
+                check()
+                session.update(status="completed", stage="已完成", mime="video/mp4", filename="抖音视频.mp4",
+                               size=actual, transferBytes=actual, transferTotal=actual,
+                               url="/api/extract/inline/"+session["id"]+"/file")
+        except Exception as exc:
+            with self.lock:
+                if not cancel.is_set():
+                    code = getattr(exc, "code", "")
+                    code = code if code in EXTRACT_ERRORS else "EXTRACT_FAILED"
+                    session.update(status="failed", stage="提取失败", errorCode=code, errorMessage=EXTRACT_ERRORS[code])
+        finally:
+            with self.lock:
+                upstream = session.pop("_upstream", None)
+                if cancel.is_set() or session["status"] != "completed":
+                    self.inline_unlink(session)
+            if upstream:
+                self.inline_cancel_upstream(*upstream)
+
+    def close_inline(self):
+        with self.lock:
+            for session in list(self.inline_extracts.values()):
+                self.inline_stop(session, delete=True)
+
     def job_credentials(self, job):
         base, token = self.credentials(job["credential"])
         require(base == job["base"], "服务地址已变化，请恢复原连接后重试")
@@ -893,6 +1214,77 @@ class Store:
                 if job not in self.jobs or job["status"] in TERMINAL | TRANSFERS:
                     return self.public_job(job)
                 return self.apply_poll(job, base, token, response)
+        finally:
+            with self.lock:
+                self.polling.discard(job["localId"])
+
+    def artifact_specs(self, job, base, items, saved=False):
+        require(isinstance(items, list), "产物列表无效", 502)
+        specs = []
+        limit = 50*MIB if job["kind"] == "codex" else MAX_ARTIFACT
+        for i, item in enumerate(items):
+            require(isinstance(item, dict), "产物格式无效", 502)
+            mime = item.get("mime", item.get("mimeType", "image/png"))
+            require(isinstance(mime, str) and mime in MIME_EXT, "产物格式无效", 502)
+            index = item.get("index", i)
+            require(type(index) is int and index >= 0 and index not in {a[0] for a in specs},
+                    "产物编号无效", 502)
+            url = service_link(base, item.get("url", item.get("downloadUrl")))
+            require(url == job["statusUrl"]+"/artifacts/"+str(index), "产物地址无效", 502)
+            size = item.get("size")
+            require(size is None or type(size) is int and 0 < size <= limit, "产物超过大小限制", 502)
+            if saved:
+                require({"index", "mime", "url", "size", "limit"} <= item.keys()
+                        and type(item["limit"]) is int and item["limit"] == limit, "产物下载记录无效", 502)
+            specs.append((index, mime, url, size, limit))
+        return specs
+
+    def start_download(self, job, token, specs, result):
+        total = sum(a[3] for a in specs) if all(a[3] is not None for a in specs) else 0
+        stage = "排队下载结果" if self.download_lock.locked() else "正在下载结果"
+        first = self.resume_path(job, specs[0][0])
+        offset = first.stat().st_size if first.exists() else 0
+        size, limit = specs[0][3:]
+        if offset > limit or size is not None and offset >= size:
+            offset = 0
+        job.update(status="downloading", stage=stage, transferBytes=offset, transferTotal=total,
+                   statusSince=int(time.time()*1000), result=result, errorMessage="", downloadFailed=False,
+                   pendingDownloads=[dict(zip(("index", "mime", "url", "size", "limit"), a)) for a in specs])
+        job.pop("finished", None)
+        job.pop("downloadExpired", None)
+        self.save("jobs", self.jobs)
+        snapshot = self.public_job(job)
+        threading.Thread(target=self.download_job, args=(job, token, specs, result), daemon=True).start()
+        return snapshot
+
+    def redownload(self, job):
+        with self.lock:
+            require(job in self.jobs and self.can_redownload(job), "此任务无法重新下载", 409)
+            require(job["localId"] not in self.polling, "正在查询任务，请稍候", 409)
+            base, token = self.job_credentials(job)
+            url = service_link(base, job["statusUrl"])
+            try:
+                specs = self.artifact_specs(job, base, job.get("pendingDownloads", []), saved=True)
+            except Error:
+                specs = []  # Re-fetch authoritative specs if the saved record is invalid.
+            if specs:
+                return self.start_download(job, token, specs, job.get("result") or {})
+            self.polling.add(job["localId"])
+        try:
+            response = self.transport(url, "GET", token)
+            with self.lock:
+                require(job in self.jobs and self.can_redownload(job), "此任务无法重新下载", 409)
+                require(response.get("status") == "completed", "服务端任务尚无可下载结果", 409)
+                raw = response.get("result")
+                require(isinstance(raw, dict) and raw.get("artifacts"), "服务端任务没有可下载产物", 409)
+                return self.apply_poll(job, base, token, response)
+        except Exception as exc:
+            if download_status(exc) in {404, 410}:
+                with self.lock:
+                    if job in self.jobs and self.can_redownload(job):
+                        self.expire_download(job)
+                raise Error(DOWNLOAD_EXPIRED, 410) from None
+            raise
         finally:
             with self.lock:
                 self.polling.discard(job["localId"])
@@ -915,35 +1307,29 @@ class Store:
                 return {key: redact(item) for key, item in value.items() if token != key and (len(token) < 8 or token not in key)}
             return value
         result = redact(result)
-        specs = []
-        if status == "completed":
-            for i, item in enumerate(raw.get("artifacts") or []):
-                mime = item.get("mime", item.get("mimeType", "image/png"))
-                require(mime in MIME_EXT, "产物格式无效", 502)
-                index = item.get("index", i)
-                require(type(index) is int and index >= 0 and index not in {a[0] for a in specs},
-                        "产物编号无效", 502)
-                url = service_link(base, item.get("url", item.get("downloadUrl")))
-                require(url == job["statusUrl"]+"/artifacts/"+str(index), "产物地址无效", 502)
-                size = item.get("size")
-                limit = 50*MIB if job["kind"] == "codex" else MAX_ARTIFACT
-                require(size is None or type(size) is int and 0 < size <= limit, "产物超过大小限制", 502)
-                specs.append((index, mime, url, size, limit))
+        specs = self.artifact_specs(job, base, raw.get("artifacts") or []) if status == "completed" else []
         if specs:
-            total = sum(a[3] for a in specs) if all(a[3] is not None for a in specs) else 0
-            job.update(status="downloading", stage="正在下载结果", transferBytes=0, transferTotal=total,
-                       statusSince=int(time.time()*1000), result=result)
-            self.save("jobs", self.jobs)
-            snapshot = self.public_job(job)
-            threading.Thread(target=self.download_job, args=(job, token, specs, result), daemon=True).start()
-            return snapshot
+            return self.start_download(job, token, specs, result)
         error = ""
         if status == "failed":
-            code = (raw.get("error") or {}).get("code") if isinstance(raw.get("error"), dict) else raw.get("code")
+            upstream = raw.get("error") if isinstance(raw.get("error"), dict) else {}
+            code = next((v for v in (raw.get("errorCode"), upstream.get("code"), raw.get("code"), response.get("errorCode"), response.get("code"))
+                         if isinstance(v, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", v) and redact(self.scrub(v)) == v), None)
+            if job.get("kind") == "extract":
+                code = extract_error_code(response, code or "EXTRACT_FAILED")
+            if code:
+                result["errorCode"] = code
             error = {**STUDIO_ERRORS, "UNAUTHORIZED": ERRORS[401], "WRONG_CREDENTIAL": ERRORS[403],
                      "BODY_TOO_LARGE": ERRORS[413], "BUSY": ERRORS[429], "NOT_READY": "模型尚未就绪，请稍后重试",
-                     "EXTRACT_FAILED": "视频提取失败，请检查链接或稍后重试",
-                     "TIMED_OUT": "任务处理超时，请缩短素材或稍后重试"}.get(code, "任务处理失败，请检查素材或稍后重试")
+                     **EXTRACT_ERRORS,
+                     "TIMED_OUT": "任务处理超时，请缩短素材或稍后重试", **CODEX_ERRORS}.get(code, "任务处理失败，请检查素材或稍后重试")
+            for details in (() if code in EXTRACT_ERRORS else (upstream.get("details"), raw.get("details"))):
+                if isinstance(details, dict):
+                    detail = safe_error_detail(redact(self.scrub(details.get("text"))))
+                    if detail:
+                        result["errorDetail"] = detail
+                        error += " · 上游说明：" + detail
+                        break
         self.finish_poll(job, status, STAGES.get(response.get("stage"), STAGES[status]), result, [], error)
         return self.public_job(job)
 
@@ -958,42 +1344,95 @@ class Store:
             job["finished"] = now
         job.update(status=status, stage=stage, result=result, artifacts=artifacts, errorMessage=error,
                    transferBytes=0, transferTotal=0)
+        if status == "completed":
+            job.pop("pendingDownloads", None)
+            job.pop("downloadExpired", None)
+            job.pop("downloadFailed", None)
         self.save("jobs", self.jobs)
+
+    def resume_artifact(self, url, token, part, size, limit, progress):
+        stalls = 0
+        reset_range = False
+        for attempt in range(24):
+            prev_offset = part.stat().st_size if part.exists() else 0
+            if prev_offset > limit or size is not None and prev_offset >= size:
+                part.write_bytes(b"")
+                prev_offset = 0
+            progress(prev_offset, size or 0)  # Also checks cancellation/deletion.
+            try:
+                actual = self.transport(url, "GET", token, limit=limit, destination=part,
+                                        on_download=progress, resume=True)
+                require(0 < actual <= limit and part.stat().st_size == actual
+                        and (size is None or actual == size), "产物下载不完整", 502)
+                return actual
+            except Exception as exc:
+                if download_status(exc) == 416 and prev_offset > 0 and not reset_range:
+                    part.write_bytes(b"")
+                    reset_range = True
+                    stalls += 1
+                elif transient_download_error(exc):
+                    new_offset = part.stat().st_size if part.exists() else 0
+                    stalls = 0 if new_offset > prev_offset else stalls+1
+                else:
+                    raise
+                if attempt == 23 or stalls >= 5:
+                    raise
+                time.sleep(DOWNLOAD_RETRY_DELAY if stalls else min(DOWNLOAD_RETRY_DELAY, 0.5))
 
     def download_job(self, job, token, specs, result):
         artifacts, staged = [], []
         sizes = [a[3] for a in specs]
         received = 0
+        acquired = False
+
+        def check():
+            require(job in self.jobs and job["status"] == "downloading", "任务已取消", 409)
+
         try:
+            with self.lock:
+                check()
+                if self.download_lock.locked():
+                    job["stage"] = "排队下载结果"
+            while not self.download_lock.acquire(timeout=0.3):
+                with self.lock:
+                    check()
+                    job["stage"] = "排队下载结果"
+            acquired = True
+            with self.lock:
+                check()
+                job["stage"] = "正在下载结果"
             for pos, (index, mime, url, size, limit) in enumerate(specs):
                 filename = job["localId"]+"-"+str(index)+MIME_EXT[mime]
                 path = self.home/"artifacts"/filename
-                fd, name = tempfile.mkstemp(dir=path.parent, prefix=".download-", suffix=".part")
-                os.close(fd)
-                part = Path(name)
+                part = self.resume_path(job, index)
                 staged.append((part, path))
+
                 def progress(done, total):
                     if total > 0:
                         sizes[pos] = total
                     self.transfer_progress(job, "downloading", received+done,
                                            sum(sizes) if all(n is not None for n in sizes) else 0)
-                actual = self.transport(url, "GET", token, limit=limit, destination=part, on_download=progress)
-                require(size is None or actual == size, "产物下载不完整", 502)
+
+                actual = self.resume_artifact(url, token, part, size, limit, progress)
                 sizes[pos] = actual
                 progress(actual, actual)
                 received += actual
                 artifacts.append(dict(index=index, mime=mime, mimeType=mime, kind=mime.split("/")[0],
                                       size=actual, filename=filename, url="/media/artifacts/"+filename))
             with self.lock:
-                if job in self.jobs and job["status"] == "downloading":
-                    for part, path in staged:
-                        os.replace(part, path)
-                    self.finish_poll(job, "completed", "已完成", result, artifacts)
+                check()
+                for part, path in staged:
+                    os.replace(part, path)
+                self.clear_resume_parts(job)
+                self.finish_poll(job, "completed", "已完成", result, artifacts)
         except Exception as exc:
             self.transfer_failed(job, "downloading", "下载失败", exc)
         finally:
-            for part, _ in staged:
-                part.unlink(missing_ok=True)
+            with self.lock:
+                if job not in self.jobs or job["status"] == "cancelled" or job.get("downloadExpired"):
+                    self.clear_resume_parts(job)
+            if acquired:
+                self.download_lock.release()
 
     def cancel(self, job):
         if job["status"] in TRANSFERS:
@@ -1007,6 +1446,8 @@ class Store:
             else:
                 job.update(stage="已请求取消，等待服务确认")
             self.save("jobs", self.jobs)
+        if job["status"] == "cancelled":
+            self.clear_resume_parts(job)
         return self.public_job(job)
 
     def artifact(self, source):
@@ -1256,6 +1697,20 @@ class Store:
         raise Error("接口不存在", 404)
 
     def dispatch(self, method, path, body):
+        if method == "POST" and path == "/api/extract/inline":
+            return self.inline_start(body)
+        inline = re.fullmatch(r"/api/extract/inline/([a-f0-9]{32})(/cancel)?", path)
+        if inline:
+            session = self.inline_extracts.get(inline[1])
+            if method == "DELETE" and not inline[2]:
+                if session:
+                    self.inline_stop(session, delete=True)
+                return {"ok": True}
+            require(session is not None, "临时提取不存在或已过期", 404)
+            if method == "GET" and not inline[2]:
+                return self.inline_snapshot(session)
+            if method == "POST" and inline[2]:
+                return self.inline_stop(session)
         if path.startswith("/api/local/asr/"):
             return self.local_asr(method, path, body)
         if path.startswith(("/api/local/polish/", "/api/local/voice-pack/")):
@@ -1273,7 +1728,7 @@ class Store:
                 return self.codex(body)
             if path == "/api/media/submit":
                 return self.media(body)
-            if path == "/api/media/extract":
+            if path in {"/api/media/extract", "/api/extract/video"}:
                 return self.extract(body)
             if path == "/api/jobs/clear":
                 for job in list(self.jobs):
@@ -1282,7 +1737,7 @@ class Store:
                 return self.state()
             if path == "/api/local/trim-video":
                 return self.trim_video(body)
-        match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})(?:/(poll|cancel|retry|upscale-chain|workflow-done))?", path)
+        match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})(?:/(poll|cancel|retry|redownload|upscale-chain|workflow-done))?", path)
         if match:
             job = self.find(match[1])
             if method == "DELETE" and not match[2]:
@@ -1292,6 +1747,8 @@ class Store:
             if method == "POST":
                 if match[2] == "retry":
                     return self.retry(job, body)
+                if match[2] == "redownload":
+                    return self.redownload(job)
                 if match[2] == "poll":
                     return self.poll(job)
                 if match[2] == "cancel":
@@ -1416,6 +1873,17 @@ class Handler(BaseHTTPRequestHandler):
             self.guard()
             path = urllib.parse.urlsplit(self.path).path
             store = self.server.store
+            inline_file = re.fullmatch(r"/api/extract/inline/([a-f0-9]{32})/file", path)
+            if inline_file and self.command == "GET":
+                with store.lock:
+                    session = store.inline_extracts.get(inline_file[1])
+                    require(session and session["status"] == "completed", "视频尚未就绪或已过期", 404)
+                try:
+                    self.file_reply(session["_path"], "video/mp4")
+                finally:
+                    with store.lock:
+                        store.inline_unlink(session)
+                return
             if path.startswith("/api/"):
                 body = self.body() if self.command in {"POST","PUT","DELETE"} else {}
                 if path.startswith(("/api/local/asr/", "/api/local/polish/", "/api/local/voice-pack/")):
@@ -1424,16 +1892,16 @@ class Handler(BaseHTTPRequestHandler):
                     result = store.dispatch(self.command, path, body)
                     with store.lock:
                         result = store.scrub(result)
-                elif self.command == "POST" and re.fullmatch(r"/api/jobs/[a-f0-9]{32}/poll", path):
+                elif self.command == "POST" and re.fullmatch(r"/api/jobs/[a-f0-9]{32}/(poll|redownload)", path):
                     with store.lock:
                         job = store.find(path.split("/")[3])
-                    result = store.scrub(store.poll(job))
+                    result = store.scrub(store.redownload(job) if path.endswith("/redownload") else store.poll(job))
                 else:
                     with store.lock:
                         result = store.scrub(store.dispatch(self.command, path, body))
                         if path == "/api/state" and self.server.native:
                             result["nativeDesktop"] = True
-                self.json_reply(result, 202 if isinstance(result, dict) and result.get("status") == "uploading"
+                self.json_reply(result, 202 if path == "/api/extract/inline" or isinstance(result, dict) and result.get("status") == "uploading"
                                 and not path.endswith("/poll") else 200)
                 return
             require(self.command in {"GET","HEAD"}, "接口不存在", 404)
@@ -1488,6 +1956,7 @@ class DesktopServer(ThreadingHTTPServer):
         self.actual_port = self.server_address[1]
 
     def server_close(self):
+        self.store.close_inline()
         self.store.streaming.close()
         self.store.polish.close()
         self.store.asr.close()
