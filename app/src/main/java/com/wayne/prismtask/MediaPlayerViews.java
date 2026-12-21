@@ -14,11 +14,44 @@ final class MediaPlayerViews {
   final UiKit ui;
   final Handler handler=new Handler(Looper.getMainLooper());
   final List<Runnable> release=new ArrayList<>();
+  private MediaPlayer voicePlayer;
+  private TextView voiceButton;
+  private boolean voiceReady;
   MediaPlayerViews(MainActivity a) { this.a=a; ui=new UiKit(a); }
   void close() {
+    stopVoice();
     handler.removeCallbacksAndMessages(null);
     for(Runnable r:release) r.run();
     release.clear();
+  }
+  private void stopVoice() {
+    MediaPlayer previous=voicePlayer; voicePlayer=null; voiceReady=false;
+    if(previous!=null)previous.release();
+    if(voiceButton!=null){voiceButton.setText("试听");voiceButton=null;}
+  }
+  /** Voice library cards allocate no decoders until playback is explicitly requested. */
+  void compactAudio(LinearLayout parent,File file) {
+    TextView play=a.pill("试听",false,()->{});
+    play.setOnClickListener(view->{
+      if(voiceButton==play && voicePlayer!=null){
+        if(!voiceReady){stopVoice();return;}
+        try{
+          if(voicePlayer.isPlaying()){voicePlayer.pause();play.setText("继续试听");}
+          else {voicePlayer.start();play.setText("暂停");}
+        }catch(RuntimeException e){stopVoice();a.toast("无法播放音频");}
+        return;
+      }
+      stopVoice();
+      try {
+        MediaPlayer player=new MediaPlayer();voicePlayer=player;voiceButton=play;
+        play.setText("正在加载…");player.setDataSource(file.getAbsolutePath());
+        player.setOnPreparedListener(mp->{if(voicePlayer==mp){voiceReady=true;mp.start();play.setText("暂停");}});
+        player.setOnCompletionListener(mp->{if(voicePlayer==mp)stopVoice();});
+        player.setOnErrorListener((mp,what,extra)->{if(voicePlayer==mp){stopVoice();a.toast("无法播放音频");}return true;});
+        player.prepareAsync();
+      }catch(Exception e){stopVoice();a.toast("无法播放音频");}
+    });
+    parent.addView(play);
   }
   void audio(LinearLayout parent,File file) {
     TextView time=a.text("00:00 / --:--",12,MUTED,false);

@@ -20,6 +20,8 @@ public final class PrismApp extends Application {
   public MediaProtocol.MediaCatalog mediaCatalog;
   public MediaProtocol.LlmCatalog llmCatalog;
   public CharacterLibrary characterLibrary;
+  public VoiceLibrary voiceLibrary;
+  boolean voiceLibraryLoading = true;
   boolean characterLibraryLoading = true;
   public LocalAsrEngine localAsr;
   final MediaStudioSection.State mediaDraft = new MediaStudioSection.State();
@@ -67,11 +69,14 @@ public final class PrismApp extends Application {
     public boolean usesCodex() { return "codex".equals(engine) || "workflow".equals(engine) && "codex".equals(kind); }
     public boolean usesLlm() { return "llm".equals(engine) || "workflow".equals(engine) && "llm".equals(kind); }
     public JSONObject mediaMeta = new JSONObject();
-    public long created;
+    public long created, statusSince, finished;
+    public long transferBytes, transferTotal;
+    public volatile JSONObject retrySpec;
     public boolean tracking = true;
     public JSONObject result = new JSONObject();
     public List<File> files = new ArrayList<>();
-    public List<File> references = new ArrayList<>();
+    public List<File> references = new CopyOnWriteArrayList<>();
+    public List<File> draftReferences = new CopyOnWriteArrayList<>();
 
     public String title() {
       return prompt.length() > 70 ? prompt.substring(0, 70) + "…" : prompt;
@@ -101,6 +106,8 @@ public final class PrismApp extends Application {
       for (File f : files) paths.put(f.getName());
       JSONArray refs = new JSONArray();
       for (File f : references) refs.put(f.getName());
+      JSONArray drafts = new JSONArray();
+      for (File f : draftReferences) drafts.put(f.getName());
       return new JSONObject()
           .put("id", id)
           .put("base", base)
@@ -120,9 +127,13 @@ public final class PrismApp extends Application {
           .put("mediaMeta", mediaMeta)
           .put("tracking", tracking)
           .put("created", created)
+          .put("statusSince", statusSince)
+          .put("finished", finished)
+          .put("retrySpec", retrySpec)
           .put("result", result)
           .put("files", paths)
           .put("references", refs)
+          .put("draftReferences", drafts)
           .put("message", message);
     }
 
@@ -141,15 +152,24 @@ public final class PrismApp extends Application {
       x.kind = j.optString("kind", "");
       x.task = j.optString("task", "");
       x.stage = j.optString("stage", "");
+      if ("uploading".equals(x.status)) {
+        x.status = "failed"; x.stage = "上传中断";
+        x.finished = System.currentTimeMillis();
+      } else if ("downloading".equals(x.status)) {
+        x.status = "running"; x.stage = "等待恢复下载";
+      }
       x.credentialSlot = j.optString("credentialSlot", "");
       x.upscaled = j.optBoolean("upscaled");
       x.upscaleModel = j.optString("upscaleModel", "");
       if (j.optJSONObject("mediaMeta") != null) x.mediaMeta = j.optJSONObject("mediaMeta");
       x.created = j.getLong("created");
+      x.statusSince = j.optLong("statusSince", x.created);
+      if (x.finished == 0) x.finished = j.optLong("finished");
+      x.retrySpec = j.optJSONObject("retrySpec");
       x.tracking = j.optBoolean("tracking", true);
       x.result = j.optJSONObject("result");
       if (x.result == null) x.result = new JSONObject();
-      x.message = j.optString("message", "");
+      x.message = "上传中断".equals(x.stage) ? "上传已中断，请重试" : j.optString("message", "");
       JSONArray paths = j.optJSONArray("files");
       if (paths != null)
         for (int i = 0; i < paths.length(); i++) {
@@ -166,6 +186,13 @@ public final class PrismApp extends Application {
           File f = new File(dir, name);
           if (f.isFile()) x.references.add(f);
         }
+      JSONArray drafts = j.optJSONArray("draftReferences");
+      if (drafts != null) for (int i = 0; i < drafts.length(); i++) {
+        String name = drafts.optString(i);
+        if (!name.matches("reference-[A-Za-z0-9_.-]+")) continue;
+        File f = new File(dir, name);
+        if (f.isFile() && !Files.isSymbolicLink(f.toPath())) x.draftReferences.add(f);
+      }
       return x;
     }
   }
@@ -192,8 +219,14 @@ public final class PrismApp extends Application {
       try { library = new CharacterLibrary(getFilesDir()); }
       catch (IOException | JSONException ignored) { /* Keep the existing data untouched. */ }
       CharacterLibrary loaded = library;
+      VoiceLibrary voice = null;
+      try { voice = new VoiceLibrary(getFilesDir()); }
+      catch (IOException | JSONException | IllegalArgumentException ignored) { /* Preserve damaged index. */ }
+      VoiceLibrary loadedVoices = voice;
       main.post(() -> {
         characterLibrary = loaded;
+        voiceLibrary = loadedVoices; voiceLibraryLoading = false;
+        emit("voices");
         characterLibraryLoading = false;
         emit("workflow");
       });
@@ -234,14 +267,14 @@ public final class PrismApp extends Application {
         () -> {
           File[] abandoned =
               getCacheDir()
-                  .listFiles((dir, name) -> name.startsWith("request-") && name.endsWith(".json"));
+                  .listFiles((dir, name) -> (name.startsWith("request-") && name.endsWith(".json")) || name.startsWith("prepared-"));
           if (abandoned != null) for (File f : abandoned) if (f.lastModified() < startedAt) f.delete();
           File[] parts = getCacheDir().listFiles((dir, name) -> name.startsWith("media-payload-") && name.endsWith(".part"));
           if (parts != null) for (File f : parts) if (f.lastModified() < startedAt) f.delete();
           File[] workflowTemps = getCacheDir().listFiles((dir, name) -> name.startsWith("director-") ||
               name.startsWith("workflow-upscale-"));
           if (workflowTemps != null) for (File f : workflowTemps) if (f.lastModified() < startedAt) f.delete();
-          File[] artifactParts = artifactDir().listFiles((dir, name) -> name.startsWith("artifact-") && name.endsWith(".part"));
+          File[] artifactParts = artifactDir().listFiles((dir, name) -> (name.startsWith("artifact-") || name.startsWith("reference-")) && name.endsWith(".part"));
           if (artifactParts != null) for (File f : artifactParts) if (f.lastModified() < startedAt) f.delete();
           File dir = new File(getCacheDir(), "inputs");
           File[] old = dir.listFiles();
@@ -432,7 +465,7 @@ public final class PrismApp extends Application {
   }
 
   public void submit() {
-    if (submitting || workflowCompleting() || active != null && !terminal(active)) {
+    if (loadingHistory || submitting || workflowCompleting() || active != null && !terminal(active)) {
       error("已有任务在运行，请先等待完成或取消");
       return;
     }
@@ -481,9 +514,11 @@ public final class PrismApp extends Application {
 
   private void submitCodex(Job job, List<InputImage> images, String imageSize, String imageQuality,
       ExtractCallback callback) {
-    submitting = true;
-    notice = "正在上传并提交，请保持 App 打开";
-    emit("job");
+    submitCodex(job, images, imageSize, imageQuality, callback, null);
+  }
+  private void submitCodex(Job job, List<InputImage> images, String imageSize, String imageQuality,
+      ExtractCallback callback, WorkflowHistory.Snapshot workflow) {
+    beginUpload(job);
     io.execute(
         () -> {
           boolean sent = false;
@@ -500,25 +535,28 @@ public final class PrismApp extends Application {
                     imageSize,
                     imageQuality);
             List<Payload.Image> uploads = new ArrayList<>();
-            for (InputImage image : images)
-              uploads.add(new Payload.Image(image.file, image.name, image.mime));
+            JSONArray refs = new JSONArray();
             for (InputImage image : images) {
-              String extension = image.file().getName().replaceFirst(".*(?=\\.[^.]+$)", "");
-              File copy = new File(artifactDir(), "reference-" + UUID.randomUUID() + extension);
-              job.references.add(copy);
-              Files.copy(image.file().toPath(), copy.toPath());
+              File copy = saveReference(job, image.file(), image.mime());
+              uploads.add(new Payload.Image(copy, image.name(), image.mime()));
+              refs.put(new JSONObject().put("filename", copy.getName()).put("name", image.name())
+                  .put("mime", image.mime()));
             }
+            JSONObject retry = new JSONObject().put("type", "codex")
+                .put("mode", job.mode).put("prompt", job.prompt).put("model", job.model)
+                .put("effort", job.effort).put("size", imageSize).put("quality", imageQuality)
+                .put("references", refs);
+            saveWorkflowDraft(job, retry, workflow);
+            job.retrySpec = MediaProtocol.replaySnapshot(retry, currentSecrets());
             Payload.write(payload, body, uploads);
+            main.post(this::persist);
             sent = true;
-            JSONObject response = client.submit(payload, job.mode.equals("image"));
-            job.id = response.getString("jobId");
-            job.url = response.getString("statusUrl");
-            job.status = response.getString("status");
+            JSONObject response = client.submit(payload, job.mode.equals("image"), transferListener(job, "uploading"));
+            String id = response.getString("jobId"), url = response.getString("statusUrl");
             main.post(
                 () -> {
                   submitting = false;
-                  active = job;
-                  jobs.add(0, job);
+                  accepted(job, id, url);
                   if (callback != null) extracts.put(job, callback);
                   trimJobs();
                   persist();
@@ -527,7 +565,6 @@ public final class PrismApp extends Application {
                   schedule(job, 1);
                 });
           } catch (Exception e) {
-            for (File reference : job.references) reference.delete();
             boolean uncertain = sent && !(e instanceof Api.Failure);
             String message =
                 uncertain
@@ -537,15 +574,256 @@ public final class PrismApp extends Application {
                         : friendly(e);
             main.post(
                 () -> {
-                  submitting = false;
-                  error(message);
-                  emit("job");
+                  failUpload(job, message);
                   if (callback != null) callback.finished(null, message);
                 });
           } finally {
             payload.delete();
           }
         });
+  }
+
+  private Collection<String> currentSecrets() {
+    List<String> secrets = new ArrayList<>();
+    for (String slot : List.of("codex", "media", "studio", "llm"))
+      try { secrets.add(vault.read(slot)); } catch (Exception ignored) {}
+    return secrets;
+  }
+
+  private void beginUpload(Job job) {
+    job.id = UUID.randomUUID().toString();
+    job.url = "";
+    updateStatus(job, "uploading");
+    job.stage = "准备素材";
+    submitting = true;
+    active = job;
+    jobs.add(0, job);
+    notice = "正在准备素材";
+    trimJobs();
+    persist();
+    emit("job");
+  }
+
+  private void accepted(Job job, String id, String url) {
+    job.id = id; job.url = url;
+    job.stage = "queued";
+    job.transferBytes = job.transferTotal = 0;
+    updateStatus(job, "queued");
+  }
+
+  private void failUpload(Job job, String message) {
+    submitting = false;
+    if (active == job) active = null;
+    updateStatus(job, "failed");
+    job.stage = "上传失败";
+    job.message = message;
+    persist(); emit("job");
+  }
+
+  private Api.ProgressListener transferListener(Job job, String status) {
+    return new Api.ProgressListener() {
+      long last;
+      @Override public void onProgress(long done, long total) {
+        long now = SystemClock.elapsedRealtime();
+        if (done != 0 && done != total && now - last < 150) return;
+        last = now;
+        main.post(() -> {
+          if (!status.equals(job.status)) return;
+          job.transferBytes = done;
+          job.transferTotal = total;
+          job.stage = status.equals("uploading") ? "上传中" : "正在下载结果";
+          emit("progress");
+        });
+      }
+    };
+  }
+
+  private static boolean transferring(Job job) {
+    return "uploading".equals(job.status) || "downloading".equals(job.status);
+  }
+
+  private static void updateStatus(Job job, String status) {
+    long now = System.currentTimeMillis();
+    if (!status.equals(job.status)) job.statusSince = now;
+    job.status = status;
+    if (Protocol.terminal(status) && job.finished == 0) job.finished = now;
+  }
+
+  private File saveReference(Job job, File source, String mime) throws IOException {
+    return saveReference(job.references, source, mime);
+  }
+  private File saveReference(List<File> target, File source, String mime) throws IOException {
+    File copy = new File(artifactDir(), "reference-" + UUID.randomUUID() + extension(mime));
+    File temp = new File(artifactDir(), copy.getName() + ".part");
+    try {
+      Files.copy(source.toPath(), temp.toPath());
+      Files.move(temp.toPath(), copy.toPath(), StandardCopyOption.ATOMIC_MOVE);
+      target.add(copy);
+      return copy;
+    } finally { temp.delete(); }
+  }
+
+  private void saveWorkflowDraft(Job job, JSONObject retry, WorkflowHistory.Snapshot workflow) throws IOException, JSONException {
+    if (workflow == null) return;
+    retry.put("workflowDraft", workflow.draft());
+    JSONObject refs = new JSONObject();
+    for (var entry : workflow.files().entrySet()) {
+      MediaPayload.Slot slot = entry.getValue();
+      if (!Set.of("image/jpeg", "image/png", "image/webp", "image/gif").contains(slot.mime()) ||
+          !slot.file().isFile() || slot.file().length() <= 0 || slot.file().length() > Api.MAX_IMAGE)
+        throw new IOException("角色参考图格式或大小无效");
+      File copy = saveReference(job.draftReferences, slot.file(), slot.mime());
+      refs.put(entry.getKey(), new JSONObject().put("filename", copy.getName()).put("mime", slot.mime()));
+    }
+    retry.put("draftReferences", refs);
+  }
+
+  private WorkflowHistory.Snapshot retryWorkflow(Job old) {
+    JSONObject draft = old.retrySpec.optJSONObject("workflowDraft");
+    if (draft == null) return null;
+    Map<String, MediaPayload.Slot> files = new LinkedHashMap<>();
+    JSONObject refs = old.retrySpec.optJSONObject("draftReferences");
+    if (refs != null) for (Iterator<String> it = refs.keys(); it.hasNext();) {
+      String key = it.next();
+      JSONObject ref = refs.optJSONObject(key);
+      if (ref == null) continue;
+      File file = WorkflowHistory.saved(ref, old.draftReferences, artifactDir());
+      if (file != null) files.put(key, new MediaPayload.Slot(file, ref.optString("mime")));
+    }
+    return new WorkflowHistory.Snapshot(draft, files);
+  }
+
+  private File retryFile(Job job, JSONObject ref) throws JSONException {
+    return retryFile(job, ref, artifactDir());
+  }
+
+  private static File retryFile(Job job, JSONObject ref, File directory) throws JSONException {
+    String name = ref.getString("filename");
+    if (!name.matches("reference-[A-Za-z0-9_.-]+")) throw new JSONException("Invalid reference");
+    File file = new File(directory, name);
+    if (!job.references.contains(file) || !file.isFile() || Files.isSymbolicLink(file.toPath()))
+      throw new JSONException("Missing reference");
+    return file;
+  }
+
+  public boolean canRetry(Job job) {
+    return canRetry(job, artifactDir());
+  }
+
+  static boolean canRetry(Job job, File directory) {
+    if (!Set.of("failed", "cancelled").contains(job.status) || job.retrySpec == null) return false;
+    try {
+      JSONObject spec = job.retrySpec;
+      Set<File> saved = new HashSet<>();
+      switch (spec.getString("type")) {
+        case "codex" -> {
+          JSONArray refs = spec.getJSONArray("references");
+          for (int i = 0; i < refs.length(); i++) saved.add(retryFile(job, refs.getJSONObject(i), directory));
+        }
+        case "media" -> {
+          JSONObject slots = spec.getJSONObject("fileSlots");
+          for (Iterator<String> it = slots.keys(); it.hasNext();) saved.add(retryFile(job, slots.getJSONObject(it.next()), directory));
+          spec.getJSONObject("body");
+        }
+        case "extract" -> spec.getString("text");
+        default -> { return false; }
+      }
+      return saved.equals(new HashSet<>(job.references));
+    } catch (JSONException e) { return false; }
+  }
+
+  /** Copy, rather than attach the history files themselves: removing a composer
+   * attachment must never delete the saved reference needed for another retry. */
+  static List<InputImage> copyRetryImages(Job job, File directory, File inputDir) {
+    List<InputImage> restored = new ArrayList<>();
+    if (!inputDir.isDirectory() && !inputDir.mkdirs()) return restored;
+    Map<String, JSONObject> metadata = new HashMap<>();
+    JSONArray refs = job.retrySpec == null ? null : job.retrySpec.optJSONArray("references");
+    if (refs != null) for (int i = 0; i < refs.length(); i++) {
+      JSONObject ref = refs.optJSONObject(i);
+      if (ref != null) metadata.put(ref.optString("filename"), ref);
+    }
+    for (File file : job.references) {
+      File target = null;
+      try {
+        if (!file.getName().matches("reference-[A-Za-z0-9_.-]+") ||
+            !file.getParentFile().getCanonicalFile().equals(directory.getCanonicalFile()) ||
+            !file.isFile() || Files.isSymbolicLink(file.toPath())) continue;
+        JSONObject ref = metadata.get(file.getName());
+        String mime = ref == null ? MediaProcessor.normalizeMime(null, file.getName()) : ref.optString("mime");
+        if (!Set.of("image/jpeg", "image/png", "image/webp", "image/gif").contains(mime)) continue;
+        if (file.length() <= 0 || file.length() > Api.MAX_IMAGE) continue;
+        target = new File(inputDir, UUID.randomUUID() + extension(mime));
+        Files.copy(file.toPath(), target.toPath());
+        String name = ref == null ? "reference-" + (restored.size() + 1) + extension(mime) :
+            ref.optString("name", file.getName());
+        restored.add(new InputImage(target, name, mime, (int) target.length()));
+      } catch (IOException e) {
+        if (target != null) target.delete();
+      }
+    }
+    return restored;
+  }
+
+  public void restoreCodexInputs(Job job, java.util.function.Consumer<Integer> finished) {
+    for (InputImage input : List.copyOf(inputs)) removeInput(input);
+    if (job.references.isEmpty()) { finished.accept(0); return; }
+    importing = true;
+    emit("attachment");
+    io.execute(() -> {
+      List<InputImage> restored = copyRetryImages(job, artifactDir(), new File(getCacheDir(), "inputs"));
+      main.post(() -> {
+        inputs.addAll(restored);
+        importing = false;
+        emit("attachment");
+        finished.accept(restored.size());
+      });
+    });
+  }
+
+  /** Explicit UI action only. A new task is submitted with today's bound Vault credentials. */
+  public void retryJob(Job old, boolean studioConsentConfirmed) {
+    if (preview || loadingHistory || submitting || workflowCompleting() || active != null && !terminal(active)) {
+      error("请退出预览并等待当前任务结束"); return;
+    }
+    if (!canRetry(old)) { error("原任务的输入素材已不可用，请重新选择后提交"); return; }
+    try {
+      JSONObject spec = old.retrySpec;
+      switch (spec.getString("type")) {
+        case "codex" -> {
+          Job job = new Job();
+          job.base = base; job.engine = old.engine; job.kind = old.kind; job.task = old.task;
+          job.credentialSlot = "codex"; job.mode = spec.getString("mode"); job.prompt = spec.getString("prompt");
+          job.model = spec.getString("model"); job.effort = Protocol.nullable(spec, "effort");
+          job.created = System.currentTimeMillis(); job.status = "submitting";
+          JSONArray refs = spec.getJSONArray("references");
+          List<InputImage> images = new ArrayList<>();
+          for (int i = 0; i < refs.length(); i++) {
+            JSONObject ref = refs.getJSONObject(i);
+            File f = retryFile(old, ref);
+            images.add(new InputImage(f, ref.getString("name"), ref.getString("mime"), (int) f.length()));
+          }
+          submitCodex(job, images, Protocol.nullable(spec, "size"), Protocol.nullable(spec, "quality"), null, retryWorkflow(old));
+        }
+        case "media" -> {
+          String kind = spec.getString("kind");
+          JSONObject body = new JSONObject(spec.getJSONObject("body").toString());
+          if ("studio".equals(kind)) {
+            if (!studioConsentConfirmed) { error("请确认所有人物及素材的使用授权"); return; }
+            body.getJSONObject("job").put("consent", true);
+          }
+          JSONObject stored = spec.getJSONObject("fileSlots");
+          Map<String, MediaPayload.Slot> slots = new LinkedHashMap<>();
+          for (Iterator<String> it = stored.keys(); it.hasNext();) {
+            String key = it.next();
+            JSONObject ref = stored.getJSONObject(key);
+            slots.put(key, new MediaPayload.Slot(retryFile(old, ref), ref.getString("mime")));
+          }
+          submitGateway(kind, body, slots, null, null, "workflow".equals(old.engine) ? old.task : null, null, retryWorkflow(old));
+        }
+        case "extract" -> extractDouyinVideo(spec.getString("text"), null);
+      }
+    } catch (JSONException e) { error("原任务的输入素材已不可用，请重新选择后提交"); }
   }
 
   private void trimJobs() {
@@ -556,6 +834,7 @@ public final class PrismApp extends Application {
       Job old = jobs.remove(i);
       for (File f : old.files) f.delete();
       for (File f : old.references) f.delete();
+      for (File f : old.draftReferences) f.delete();
     }
   }
 
@@ -565,7 +844,7 @@ public final class PrismApp extends Application {
   }
 
   private void poll(Job job) {
-    if (active != job || terminal(job)) return;
+    if (active != job || terminal(job) || transferring(job)) return;
     if (!job.usesCodex()) { pollMedia(job); return; }
     try {
       JSONObject response = api(job.base).poll(job.url);
@@ -596,21 +875,22 @@ public final class PrismApp extends Application {
       main.post(
           () -> {
             if (active != job) return;
-            job.status = status;
+            if (!"completed".equals(status)) updateStatus(job, status);
             job.result = finalResult;
-            job.message = "";
+            job.message = finalResult.optString("errorMessage", "");
             failures = 0;
-            persist();
-            emit("job");
             if (Protocol.terminal(status)) {
-              active = null;
               if (status.equals("completed")) download(job);
-              else if (status.equals("needs_input"))
+              else active = null;
+              if (status.equals("needs_input"))
                 job.message = "服务需要更多输入；此版本仅提供 Direct 测试，请调整提示词后创建新任务";
               if (!status.equals("completed")) finishExtract(job, "任务未完成");
               persist();
               emit("job");
-            } else schedule(job, status.equals("queued") ? 3 : 2);
+            } else {
+              persist(); emit("job");
+              schedule(job, 2);
+            }
           });
     } catch (Exception e) {
       String message = friendly(e);
@@ -628,6 +908,7 @@ public final class PrismApp extends Application {
   }
 
   public void resume(Job job) {
+    if (transferring(job)) return;
     if (preview || !connected(job)) {
       error("请先连接此任务所属的服务");
       return;
@@ -649,6 +930,7 @@ public final class PrismApp extends Application {
   }
 
   public void stopTracking(Job job) {
+    if (transferring(job)) return;
     job.tracking = false;
     if (active == job) {
       active = null;
@@ -661,6 +943,7 @@ public final class PrismApp extends Application {
   }
 
   public void cancel(Job job) {
+    if (transferring(job)) { error("正在传输素材或作品，请等待传输结束"); return; }
     if (!connected(job)) {
       error("请先连接此任务所属的服务");
       return;
@@ -697,15 +980,21 @@ public final class PrismApp extends Application {
 
   public void download(Job job) {
     if (!connected(job) || preview || !downloading.add(downloadKey(job))) return;
+    updateStatus(job, "downloading");
+    job.finished = 0;
+    job.stage = "正在下载结果";
+    job.message = "";
+    job.transferBytes = 0;
+    job.transferTotal = expectedDownloadSize(job);
+    persist(); emit("job");
     if (!job.usesCodex()) { downloadMedia(job); return; }
-    job.message = "正在下载图片产物";
-    emit("job");
     io.execute(
         () -> {
           List<File> files = new ArrayList<>();
           String failure = "";
           try {
             JSONArray artifacts = job.result.optJSONArray("artifacts");
+            DownloadProgress progress = new DownloadProgress(job, artifacts);
             if (artifacts != null)
               for (int i = 0; i < artifacts.length(); i++) {
                 JSONObject item = artifacts.getJSONObject(i);
@@ -720,11 +1009,16 @@ public final class PrismApp extends Application {
                     };
                 File out = new File(artifactDir(), job.id + "-" + i + ext);
                 if (!out.isFile()) {
-                  byte[] bytes = api(job.base).artifact(item.getString("downloadUrl"));
+                  byte[] bytes = api(job.base).artifact(item.getString("downloadUrl"), progress.listener(i));
                   File part = new File(out + ".part");
-                  Files.write(part.toPath(), bytes);
-                  Files.move(part.toPath(), out.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                  try {
+                    if (item.optLong("size", bytes.length) != bytes.length || bytes.length == 0)
+                      throw new IOException("产物下载不完整");
+                    Files.write(part.toPath(), bytes);
+                    Files.move(part.toPath(), out.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                  } finally { part.delete(); }
                 }
+                progress.finished(i, out.length());
                 files.add(out);
               }
           } catch (Exception e) {
@@ -733,13 +1027,7 @@ public final class PrismApp extends Application {
           String error = failure;
           main.post(
               () -> {
-                downloading.remove(downloadKey(job));
-                job.files = files;
-                job.message = error;
-                trimJobs();
-                persist();
-                emit("job");
-                finishExtract(job, error);
+                finishDownload(job, files, error);
               });
         });
   }
@@ -968,6 +1256,49 @@ public final class PrismApp extends Application {
     catch (JSONException | IllegalArgumentException e) { error("请检查语言模型参数"); }
   }
 
+  /** The composer may perform video encoding after the history card exists. */
+  void submitPreparedMediaJob(JSONObject spec, Map<String, MediaPayload.Slot> slots,
+      boolean studio, boolean upscale, String upscaleMode,
+      MediaProtocol.VideoLimits limits, long binaryBudget) {
+    try {
+      JSONObject body = studio ? MediaProtocol.studioJob(spec) : MediaProtocol.mediaJob(spec, upscale, upscaleMode);
+      submitGateway(studio ? "studio" : "media", body, slots, null, null, null,
+          new MediaPreparation(studio, limits, binaryBudget));
+    } catch (JSONException | IllegalArgumentException e) { error("请检查媒体任务参数及素材授权"); }
+  }
+
+  private record MediaPreparation(boolean studio, MediaProtocol.VideoLimits limits, long binaryBudget) {}
+
+  private Map<String, MediaPayload.Slot> prepareMedia(Map<String, MediaPayload.Slot> snapshot,
+      MediaPreparation prep, List<File> temps) throws IOException {
+    Map<String, MediaPayload.Slot> prepared = new LinkedHashMap<>();
+    int videoCount = (int)snapshot.values().stream().filter(x -> x.mime().startsWith("video/")).count();
+    var entries = new ArrayList<>(snapshot.entrySet());
+    entries.sort(Comparator.comparing(e -> e.getValue().mime().startsWith("video/")));
+    for (var entry : entries) {
+      MediaPayload.Slot value = entry.getValue();
+      if (value.mime().startsWith("image/")) {
+        File dst = File.createTempFile("prepared-", ".jpg", getCacheDir()); temps.add(dst);
+        MediaProcessor.prepareImageForMedia(this, value.file(),
+            prep.studio() ? MediaProcessor.STUDIO_PIXELS : MediaProcessor.MEDIA_PIXELS,
+            MediaProcessor.MEDIA_EDGE, dst);
+        prepared.put(entry.getKey(), new MediaPayload.Slot(dst, "image/jpeg"));
+      } else if (value.mime().startsWith("video/")) {
+        MediaProcessor.VideoMeta meta = MediaProcessor.probeVideo(this, value.file());
+        if (meta.durationMs() > prep.limits().durationMs()) throw new IOException("视频时长超过限制");
+        File dst = File.createTempFile("prepared-", ".mp4", getCacheDir()); temps.add(dst);
+        long used = prepared.values().stream().mapToLong(x -> x.file().length()).sum();
+        long budget = Math.min(MediaPayload.MAX_VIDEO, (prep.binaryBudget() - used) / videoCount--);
+        if (budget < 1024) throw new IOException("素材合计过大");
+        MediaProcessor.prepareVideo(this, value.file(), 0, 0, prep.limits().pixels(), prep.limits().frames(), budget, dst);
+        prepared.put(entry.getKey(), new MediaPayload.Slot(dst, "video/mp4"));
+      } else prepared.put(entry.getKey(), value);
+    }
+    if (prepared.values().stream().mapToLong(x -> x.file().length()).sum() > prep.binaryBudget())
+      throw new IOException("素材合计过大");
+    return prepared;
+  }
+
   public interface ExtractCallback {
     /** Called on main after artifact download, or on terminal failure; job may be null if submission failed. */
     void finished(Job job, String error);
@@ -981,13 +1312,18 @@ public final class PrismApp extends Application {
   /** Completion callbacks run on main after results and local artifacts are available.
    * On failure they receive null; the original job and error remain in history. */
   public void submitWorkflowCodexText(String subTaskLabel, String prompt, String modelId, String effort,
-      java.util.function.Consumer<Job> onComplete) {
-    submitWorkflowCodex(subTaskLabel, prompt, modelId, effort, "text", null, null, onComplete);
+      WorkflowHistory.Snapshot workflow, java.util.function.Consumer<Job> onComplete) {
+    submitWorkflowCodex(subTaskLabel, prompt, modelId, effort, "text", null, null, List.of(), workflow, onComplete);
   }
 
   public void submitWorkflowCodexImage(String subTaskLabel, String prompt, String modelId, String effort,
-      String size, String quality, boolean upscaleAfter, String upscaleMode, java.util.function.Consumer<Job> onComplete) {
-    submitWorkflowCodex(subTaskLabel, prompt, modelId, effort, "image", size, quality, job -> {
+      String size, String quality, boolean upscaleAfter, String upscaleMode, WorkflowHistory.Snapshot workflow, java.util.function.Consumer<Job> onComplete) {
+    submitWorkflowCodexImage(subTaskLabel, prompt, modelId, effort, size, quality, upscaleAfter, upscaleMode, List.of(), workflow, onComplete);
+  }
+  public void submitWorkflowCodexImage(String subTaskLabel, String prompt, String modelId, String effort,
+      String size, String quality, boolean upscaleAfter, String upscaleMode, List<InputImage> images,
+      WorkflowHistory.Snapshot workflow, java.util.function.Consumer<Job> onComplete) {
+    submitWorkflowCodex(subTaskLabel, prompt, modelId, effort, "image", size, quality, images, workflow, job -> {
       if (job == null || !upscaleAfter || job.files.isEmpty() || !hasToken("media")) {
         if (job != null && upscaleAfter && !hasToken("media")) error("未配置媒体工坊，已保留原始生成图");
         if (onComplete != null) onComplete.accept(job);
@@ -1018,7 +1354,7 @@ public final class PrismApp extends Application {
             return;
           }
           submitWorkflowMedia(label + " · 超清", spec, Map.of("image", new MediaPayload.Slot(prepared, "image/jpeg")),
-              false, null, enhanced -> {
+              false, null, retryWorkflow(original), enhanced -> {
                 prepared.delete();
                 if (enhanced == null || enhanced.files.isEmpty()) {
                   error("超清未完成，已保留原始生成图");
@@ -1040,7 +1376,7 @@ public final class PrismApp extends Application {
   }
 
   private void submitWorkflowCodex(String label, String prompt, String modelId, String effort, String mode,
-      String size, String quality, java.util.function.Consumer<Job> complete) {
+      String size, String quality, List<InputImage> images, WorkflowHistory.Snapshot workflow, java.util.function.Consumer<Job> complete) {
     if (preview || loadingHistory || submitting || workflowCompleting() || active != null ||
         !hasToken() || modelId == null || modelId.isBlank() || prompt == null || prompt.isBlank() || prompt.length() > 100000) {
       error("请检查连接、模型和提示词，并等待当前任务结束");
@@ -1051,7 +1387,7 @@ public final class PrismApp extends Application {
     job.engine = "workflow"; job.kind = "codex"; job.task = label; job.credentialSlot = "codex";
     job.base = base; job.mode = mode; job.prompt = prompt; job.model = modelId; job.effort = effort;
     job.created = System.currentTimeMillis(); job.status = "submitting";
-    submitCodex(job, List.of(), size, quality, workflowCallback(complete));
+    submitCodex(job, images, size, quality, workflowCallback(complete), workflow);
   }
 
   private ExtractCallback workflowCallback(java.util.function.Consumer<Job> complete) {
@@ -1061,10 +1397,10 @@ public final class PrismApp extends Application {
   }
 
   public void submitWorkflowLocalLlm(String subTaskLabel, String profile, String prompt, int maxTokens,
-      String systemPrompt, boolean thinking, java.util.function.Consumer<Job> onComplete) {
+      String systemPrompt, boolean thinking, WorkflowHistory.Snapshot workflow, java.util.function.Consumer<Job> onComplete) {
     try {
       submitGateway("llm", MediaProtocol.llmJob(profile, prompt, maxTokens, systemPrompt, thinking),
-          Map.of(), null, workflowCallback(onComplete), subTaskLabel);
+          Map.of(), null, workflowCallback(onComplete), subTaskLabel, null, workflow);
     } catch (JSONException | IllegalArgumentException e) {
       error("请检查语言模型参数");
       if (onComplete != null) onComplete.accept(null);
@@ -1072,10 +1408,13 @@ public final class PrismApp extends Application {
   }
 
   public void submitWorkflowMedia(String subTaskLabel, JSONObject jobBody, Map<String, MediaPayload.Slot> slots,
-      boolean upscale, String upscaleMode, java.util.function.Consumer<Job> onComplete) {
+      boolean upscale, String upscaleMode, WorkflowHistory.Snapshot workflow, java.util.function.Consumer<Job> onComplete) {
     try {
+      MediaPreparation prep = "image_to_image".equals(jobBody.optString("capability")) && !slots.isEmpty()
+          ? new MediaPreparation(false, MediaProtocol.videoLimits(mediaCatalog, null),
+              Math.min(MediaPayload.MAX_BINARY, MediaProtocol.maxBodyBytes(mediaCatalog) * 3 / 4 - 1024)) : null;
       submitGateway("media", MediaProtocol.mediaJob(jobBody, upscale, upscaleMode), slots, null,
-          workflowCallback(onComplete), subTaskLabel);
+          workflowCallback(onComplete), subTaskLabel, prep, workflow);
     } catch (JSONException | IllegalArgumentException e) {
       error("请检查工作流媒体参数");
       if (onComplete != null) onComplete.accept(null);
@@ -1103,6 +1442,15 @@ public final class PrismApp extends Application {
 
   private void submitGateway(String kind, JSONObject body, Map<String, MediaPayload.Slot> slots,
       String shareText, ExtractCallback callback, String workflowLabel) {
+    submitGateway(kind, body, slots, shareText, callback, workflowLabel, null);
+  }
+
+  private void submitGateway(String kind, JSONObject body, Map<String, MediaPayload.Slot> slots,
+      String shareText, ExtractCallback callback, String workflowLabel, MediaPreparation preparation) {
+    submitGateway(kind, body, slots, shareText, callback, workflowLabel, preparation, null);
+  }
+  private void submitGateway(String kind, JSONObject body, Map<String, MediaPayload.Slot> slots,
+      String shareText, ExtractCallback callback, String workflowLabel, MediaPreparation preparation, WorkflowHistory.Snapshot workflow) {
     if (preview || loadingHistory || submitting || workflowCompleting() || (active != null && !terminal(active))) {
       String message = "请退出预览并等待当前任务结束";
       error(message);
@@ -1136,30 +1484,50 @@ public final class PrismApp extends Application {
     job.status = "submitting";
     job.created = System.currentTimeMillis();
     Map<String, MediaPayload.Slot> files = new LinkedHashMap<>(slots);
-    submitting = true;
-    notice = "正在上传并提交，请保持 App 打开";
-    emit("job");
+    long maxBody = MediaProtocol.maxBodyBytes("llm".equals(kind) && !"media".equals(llmSlot()) ? null : mediaCatalog);
+    beginUpload(job);
     io.execute(() -> {
       File payload = new File(getCacheDir(), "request-" + UUID.randomUUID() + ".json");
       boolean sent = false;
+      List<File> preparedTemps = new ArrayList<>();
       try {
+        if (preparation != null) {
+          Map<String, MediaPayload.Slot> prepared = prepareMedia(files, preparation, preparedTemps);
+          files.clear(); files.putAll(prepared);
+        }
         MediaApi client = mediaClient(job.base, job.credentialSlot);
         JSONObject response;
+        JSONObject retry = new JSONObject();
         if (shareText != null) {
-          sent = true;
-          response = client.submitExtract(shareText);
+          retry.put("type", "extract").put("text", shareText);
         } else {
-          MediaPayload.write(payload, body, files);
-          sent = true;
-          response = client.submitJob(payload, client.credential());
+          JSONObject fileSlots = new JSONObject();
+          Map<String, MediaPayload.Slot> savedSlots = new LinkedHashMap<>();
+          for (Map.Entry<String, MediaPayload.Slot> entry : files.entrySet()) {
+            MediaPayload.Slot slot = entry.getValue();
+            File copy = saveReference(job, slot.file(), slot.mime());
+            fileSlots.put(entry.getKey(), new JSONObject().put("filename", copy.getName()).put("mime", slot.mime()));
+            savedSlots.put(entry.getKey(), new MediaPayload.Slot(copy, slot.mime()));
+          }
+          files.clear(); files.putAll(savedSlots);
+          retry.put("type", "media").put("kind", kind).put("body", body).put("fileSlots", fileSlots);
         }
-        job.id = response.getString("jobId");
-        job.url = response.getString("statusUrl");
-        job.stage = job.status = response.getString("status");
+        saveWorkflowDraft(job, retry, workflow);
+        job.retrySpec = MediaProtocol.replaySnapshot(retry, currentSecrets());
+        main.post(this::persist);
+        if (shareText != null) {
+          Files.write(payload.toPath(), body.toString().getBytes(StandardCharsets.UTF_8));
+          sent = true;
+          response = client.submitExtract(payload, transferListener(job, "uploading"));
+        } else {
+          MediaPayload.write(payload, body, files, maxBody);
+          sent = true;
+          response = client.submitJob(payload, client.credential(), transferListener(job, "uploading"));
+        }
+        String id = response.getString("jobId"), url = response.getString("statusUrl");
         main.post(() -> {
           submitting = false;
-          active = job;
-          jobs.add(0, job);
+          accepted(job, id, url);
           if (callback != null) extracts.put(job, callback);
           trimJobs(); persist(); emit("job");
           failures = 0; schedule(job, 1);
@@ -1170,10 +1538,10 @@ public final class PrismApp extends Application {
             : !sent && e instanceof IOException && !(e instanceof Api.Failure)
                 ? "素材准备失败，请检查文件大小与存储空间" : friendly(e);
         main.post(() -> {
-          submitting = false; error(message); emit("job");
+          failUpload(job, message);
           if (callback != null) callback.finished(null, message);
         });
-      } finally { payload.delete(); }
+      } finally { payload.delete(); preparedTemps.forEach(File::delete); }
     });
   }
 
@@ -1191,10 +1559,13 @@ public final class PrismApp extends Application {
       JSONObject raw = response.optJSONObject("result");
       if (raw != null) {
         for (String field : List.of("text", "task", "profile", "upscaled", "upscaleModel", "title",
-            "duration", "width", "height", "fps", "stats")) {
+            "duration", "width", "height", "fps", "stats", "gpus")) {
           if (raw.has(field)) { result.put(field, raw.get(field)); if (!field.equals("text")) meta.put(field, raw.get(field)); }
         }
-        if ("failed".equals(status)) result.put("errorMessage", MediaProtocol.describeError(raw.optString("code")));
+        if ("failed".equals(status)) {
+          JSONObject err = raw.optJSONObject("error");
+          result.put("errorMessage", MediaProtocol.describeError(err == null ? raw.optString("code") : err.optString("code")));
+        }
         JSONArray artifacts = raw.optJSONArray("artifacts");
         if (artifacts != null) {
           JSONArray items = new JSONArray();
@@ -1219,7 +1590,7 @@ public final class PrismApp extends Application {
         result.put("errorMessage", MediaProtocol.describeError(null));
       main.post(() -> {
         if (active != job) return;
-        job.status = status;
+        if (!"completed".equals(status)) updateStatus(job, status);
         job.stage = stage;
         job.result = result;
         job.mediaMeta = meta;
@@ -1227,11 +1598,11 @@ public final class PrismApp extends Application {
         job.upscaleModel = result.optString("upscaleModel", "");
         job.message = result.optString("errorMessage", "");
         failures = 0;
-        if (terminal(job)) {
+        if (status.equals("completed")) download(job);
+        else if (terminal(job)) {
           active = null;
-          if (status.equals("completed")) download(job);
-          else finishExtract(job, status.equals("cancelled") ? "任务已取消" : job.message);
-        } else schedule(job, status.equals("queued") ? 3 : 2);
+          finishExtract(job, status.equals("cancelled") ? "任务已取消" : job.message);
+        } else schedule(job, 2);
         persist(); emit("job");
       });
     } catch (Exception e) {
@@ -1252,13 +1623,12 @@ public final class PrismApp extends Application {
   }
 
   private void downloadMedia(Job job) {
-    job.message = "正在保存任务产物";
-    emit("job");
     io.execute(() -> {
       List<File> files = new ArrayList<>();
       String failure = "";
       try {
         JSONArray artifacts = job.result.optJSONArray("artifacts");
+        DownloadProgress progress = new DownloadProgress(job, artifacts);
         if (artifacts != null && artifacts.length() > 0) {
           MediaApi client = mediaClient(job.base, slot(job));
           String prefix = UUID.nameUUIDFromBytes(downloadKey(job).getBytes(StandardCharsets.UTF_8)).toString();
@@ -1272,21 +1642,64 @@ public final class PrismApp extends Application {
             if (!Protocol.serviceLink(job.base, url).equals(Protocol.endpoint(job.base, "v1/jobs/" + job.id + "/artifacts/" + index)))
               throw new JSONException("Invalid artifact link");
             File out = new File(artifactDir(), prefix + "-" + index + extension(mime));
-            if (!out.isFile() || out.length() != size) client.downloadArtifact(url, client.credential(), out);
+            if (!out.isFile() || out.length() != size) client.downloadArtifact(url, client.credential(), out, progress.listener(i));
             if (out.length() != size) { out.delete(); throw new IOException("产物下载不完整"); }
+            progress.finished(i, out.length());
             files.add(out);
           }
         }
       } catch (Exception e) { failure = friendly(e); }
       String message = failure;
       main.post(() -> {
-        downloading.remove(downloadKey(job));
-        job.files = files;
-        job.message = message;
-        trimJobs(); persist(); emit("job");
-        finishExtract(job, message);
+        finishDownload(job, files, message);
       });
     });
+  }
+
+  private static long expectedDownloadSize(Job job) {
+    JSONArray artifacts = job.result.optJSONArray("artifacts");
+    long total = 0;
+    if (artifacts != null) for (int i = 0; i < artifacts.length(); i++) {
+      JSONObject item = artifacts.optJSONObject(i);
+      if (item == null || item.optLong("size", 0) <= 0) return 0;
+      total += item.optLong("size");
+    }
+    return total;
+  }
+
+  private final class DownloadProgress {
+    final long[] sizes;
+    long received;
+    final Api.ProgressListener listener;
+    DownloadProgress(Job job, JSONArray artifacts) {
+      sizes = new long[artifacts == null ? 0 : artifacts.length()];
+      for (int i = 0; i < sizes.length; i++) sizes[i] = artifacts.optJSONObject(i).optLong("size", 0);
+      listener = transferListener(job, "downloading");
+    }
+    Api.ProgressListener listener(int index) {
+      return (done, total) -> {
+        if (total > 0) sizes[index] = total;
+        long expected = 0;
+        for (long size : sizes) { if (size <= 0) { expected = 0; break; } expected += size; }
+        listener.onProgress(received + done, expected);
+      };
+    }
+    void finished(int index, long bytes) {
+      listener(index).onProgress(bytes, bytes);
+      received += bytes;
+    }
+  }
+
+  private void finishDownload(Job job, List<File> files, String message) {
+    downloading.remove(downloadKey(job));
+    if (active == job) active = null;
+    job.files = files;
+    job.message = message;
+    job.transferBytes = job.transferTotal = 0;
+    updateStatus(job, message.isEmpty() ? "completed" : "failed");
+    job.stage = message.isEmpty() ? "completed" : "下载失败";
+    trimJobs(); persist(); emit("job");
+    finishExtract(job, message);
   }
 
   private static String extension(String mime) {
@@ -1302,10 +1715,11 @@ public final class PrismApp extends Application {
   }
 
   public void deleteJob(Job job) {
-    if (active == job || downloading.contains(downloadKey(job))) { error("请先结束任务跟踪或下载"); return; }
+    if (submitting || active == job || downloading.contains(downloadKey(job))) { error("请先结束任务跟踪或下载"); return; }
     if (jobs.remove(job)) {
       for (File f : job.files) f.delete();
       for (File f : job.references) f.delete();
+      for (File f : job.draftReferences) f.delete();
       finishExtract(job, "任务记录已删除");
       persist(); emit("job");
     }
@@ -1410,6 +1824,7 @@ public final class PrismApp extends Application {
           for (Job job : removed) {
             for (File f : job.files) f.delete();
             for (File f : job.references) f.delete();
+            for (File f : job.draftReferences) f.delete();
           }
           main.post(() -> emit("storage"));
         });
@@ -1419,7 +1834,8 @@ public final class PrismApp extends Application {
     if (preview) return;
     try {
       JSONArray list = new JSONArray();
-      for (Job job : jobs) list.put(job.json());
+      Collection<String> secrets = currentSecrets();
+      for (Job job : jobs) list.put(MediaProtocol.replaySnapshot(job.json(), secrets));
       String data = list.toString();
       // Serial disk writes preserve task ordering, and atomic rename avoids partially written
       // history.

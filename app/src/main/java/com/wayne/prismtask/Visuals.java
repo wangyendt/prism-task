@@ -16,6 +16,38 @@ final class Visuals {
       MINT = Color.rgb(141, 226, 213),
       CORAL = Color.rgb(237, 181, 161);
 
+  /** Native rounded status track; only the fill is invalidated on a timer. */
+  static final class JobProgress extends View {
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private int color;
+    private double percent;
+    private boolean active;
+    JobProgress(Context context) { super(context); }
+    void update(String status, long elapsed, long done, long total) {
+      active = !Protocol.terminal(status);
+      color = UiRules.statusColor(status);
+      percent = UiRules.statusProgress(status, elapsed, done, total);
+      setContentDescription(Math.round(percent) + "%");
+      invalidate();
+    }
+    @Override protected void onDraw(Canvas canvas) {
+      float radius = getHeight() / 2f;
+      paint.setColor(0xff0b171f);
+      canvas.drawRoundRect(0, 0, getWidth(), getHeight(), radius, radius, paint);
+      paint.setColor(color);
+      float filled = (float)(getWidth() * percent / 100);
+      canvas.drawRoundRect(0, 0, filled, getHeight(), radius, radius, paint);
+      if (active && isShown() && android.animation.ValueAnimator.areAnimatorsEnabled() && filled > 0) {
+        float x = (android.os.SystemClock.uptimeMillis() % 2400) / 2400f * filled * 1.5f - filled / 4;
+        paint.setShader(new LinearGradient(x - filled / 4, 0, x + filled / 4, 0,
+            new int[]{0x00ffffff, 0x50ffffff, 0x00ffffff}, null, Shader.TileMode.CLAMP));
+        canvas.drawRoundRect(0, 0, filled, getHeight(), radius, radius, paint);
+        paint.setShader(null);
+        postInvalidateDelayed(40);
+      }
+    }
+  }
+
   static class Icon extends View {
     final String kind;
     int color;
@@ -198,7 +230,7 @@ final class Visuals {
   static CharSequence markdown(String text) {
     SpannableStringBuilder out = new SpannableStringBuilder();
     boolean code = false;
-    for (String line : text.split("\n", -1)) {
+    for (String line : UiKit.safe(text).split("\n", -1)) {
       if (line.startsWith("```")) {
         code = !code;
         continue;

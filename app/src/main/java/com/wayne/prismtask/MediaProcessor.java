@@ -174,7 +174,7 @@ public final class MediaProcessor {
     if (startMs < 0 || end <= startMs) throw new IllegalArgumentException("视频截取区间无效");
     File temp = part(dst);
     try {
-      if ((long) meta.width() * meta.height() <= maxPixels
+      if ((long) meta.width() * meta.height() <= maxPixels && Math.max(meta.width(), meta.height()) <= 2048
           && remux(src, startMs, end, meta.durationMs(), meta.rotation(), maxFrames, maxBytes, temp)
           && fits(context, temp, maxPixels, maxFrames, maxBytes)) {
         publish(temp, dst);
@@ -183,7 +183,7 @@ public final class MediaProcessor {
       long duration = end - startMs;
       int width = meta.width(), height = meta.height();
       if (meta.rotation() == 90 || meta.rotation() == 270) { int t = width; width = height; height = t; }
-      double scale = Math.min(1, Math.sqrt(maxPixels / ((double) width * height)));
+      double scale = Math.min(Math.min(1, 2048d / Math.max(width,height)), Math.sqrt(maxPixels / ((double) width * height)));
       int w = Math.max(2, (int) (width * scale) / 2 * 2);
       int h = Math.max(2, (int) (height * scale) / 2 * 2);
       if ((long) w * h > maxPixels) throw new IOException("视频尺寸限制过小");
@@ -215,7 +215,7 @@ public final class MediaProcessor {
   private static boolean fits(Context context, File file, int pixels, int frames, long bytes) throws IOException {
     if (!file.isFile() || file.length() == 0 || file.length() > bytes) return false;
     VideoMeta m = probeVideo(context, file);
-    if ((long) m.width() * m.height() > pixels) return false;
+    if ((long) m.width() * m.height() > pixels || Math.max(m.width(),m.height()) > 2048) return false;
     MediaExtractor ex = new MediaExtractor();
     try {
       ex.setDataSource(file.getAbsolutePath());

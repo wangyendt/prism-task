@@ -79,7 +79,7 @@ final class VoiceInputDialog {
     a.app.listeners.add(listener);
     dialog=new AlertDialog.Builder(a).setTitle("语音转文字").setView(body).setNegativeButton("关闭",null).create();
     dialog.setOnDismissListener(v->a.app.listeners.remove(listener));
-    dialog.show();update.run();
+    UiKit.showModal(dialog);update.run();
   }
   void restore(Bundle b){
     if(b==null)return;
@@ -93,8 +93,8 @@ final class VoiceInputDialog {
   Destination destination(){return new Destination(target,targetEngine,targetTask,caretStart,caretEnd,
       "workflow".equals(targetEngine) ? a.app.workflows.dictation : null);}
   void confirmRemote(Runnable start) {
-    new AlertDialog.Builder(a).setTitle("使用云端识别？").setMessage("音频将发送到配置的媒体服务。")
-        .setNegativeButton("取消",null).setPositiveButton("同意并继续",(d,w)->start.run()).show();
+    UiKit.showModal(new AlertDialog.Builder(a).setTitle("使用云端识别？").setMessage("音频将发送到配置的媒体服务。")
+        .setNegativeButton("取消",null).setPositiveButton("同意并继续",(d,w)->start.run()));
   }
   void transcribe(File wav,boolean remote) {
     Destination destination=destination();

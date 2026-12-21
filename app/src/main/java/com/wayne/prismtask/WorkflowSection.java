@@ -20,7 +20,7 @@ final class WorkflowSection {
   private WorkflowDrafts d() { return app().workflows; }
   private void refresh() { app().emit("workflow"); }
   private void switchTo(String tab) { d().tab = tab; refresh(); }
-  private boolean busy() { return d().working || d().preparing || d().libraryBusy; }
+  private boolean busy() { return d().working || d().preparing || d().libraryBusy || d().kids.batchActive; }
   private void warn(String message) { app().error(message); }
   private LinearLayout card(String title) {
     a.gap(a.content, 16);
@@ -51,7 +51,15 @@ final class WorkflowSection {
         new String[]{"导演模式","小朋友模式","剧本生成"}, d().tab, this::switchTo);
     if (app().preview) a.hint(a.content, "界面预览：请连接服务并退出预览后生成。", CORAL);
     if (busy()) a.hint(a.content, "正在准备素材或处理工作流，请稍候。", MINT);
-    if (!d().libraryLoaded && !d().libraryBusy && app().characterLibrary != null)
+    // Fresh Director drafts do not need the Kids library. Keep resolving links
+    // when restoring or transferring an existing library-backed cast.
+    boolean needsLibrary = switch (d().tab) {
+      case "kids" -> true;
+      case "script" -> "kids".equals(d().script.target) || hasLibraryLinks(d().script.characters)
+          || hasLibraryLinks(d().script.generatedCharacters);
+      default -> hasLibraryLinks(d().director.characters);
+    };
+    if (needsLibrary && !d().libraryLoaded && !d().libraryBusy && app().characterLibrary != null)
       loadLibrary();
     switch (d().tab) {
       case "kids" -> kids();
@@ -61,6 +69,9 @@ final class WorkflowSection {
     if (app().active != null) btn(a.content, "查看运行中的任务", () -> {
       a.selectedJob = app().active; a.page = "result"; a.render();
     });
+  }
+  private static boolean hasLibraryLinks(List<DirectorCharacter> characters) {
+    return characters.stream().anyMatch(ch -> ch.libraryId() != null || ch.id().startsWith("legacy-cast-"));
   }
 
   // ---- Shared model and output selectors ----
@@ -78,10 +89,10 @@ final class WorkflowSection {
     btn(c, model.model.isBlank() ? "选择模型" : UiKit.safe(m == null ? model.model : m.name()), () -> {
       if (catalog == null) { manualModel(model); return; }
       String[] labels = catalog.models().stream().map(x -> UiKit.safe(x.name() + "\n" + x.id())).toArray(String[]::new);
-      new AlertDialog.Builder(a).setTitle("选择主模型").setItems(labels, (dialog, index) -> {
+      UiKit.showModal(new AlertDialog.Builder(a).setTitle("选择主模型").setItems(labels, (dialog, index) -> {
         Protocol.Model selected = catalog.models().get(index);
         model.model = selected.id(); model.effort = selected.defaultLevel(); model.manual = false; refresh();
-      }).setNegativeButton("取消", null).show();
+      }).setNegativeButton("取消", null));
     });
     a.hint(c, model.manual ? "手动 ID · " + model.model : model.model, MINT);
     btn(c, app().refreshing ? "正在刷新目录…" : "刷新模型目录", () -> app().refresh(true));
@@ -114,16 +125,17 @@ final class WorkflowSection {
     if ("codex".equals(text.engine)) { codex(c, text.codex); return; }
     List<MediaProtocol.LlmModel> ready = app().llmCatalog == null ? List.of() :
         app().llmCatalog.models().stream().filter(m -> m.ready() && m.runnable()).toList();
+    if (!text.restoredModel || text.profile.isBlank()) text.profile = MediaProtocol.selectLlmModel(app().llmCatalog, text.profile);
+    if (!text.profile.isBlank() && ready.stream().noneMatch(m -> m.id().equals(text.profile))) a.hint(c, "原模型尚未就绪：" + UiKit.safe(text.profile), CORAL);
     if (ready.isEmpty()) a.hint(c, "尚无已就绪模型，请配置本地模型连接并刷新。", CORAL);
     else {
-      if (text.profile.isBlank()) text.profile = ready.get(0).id();
       choose(c, ready.stream().map(MediaProtocol.LlmModel::id).toArray(String[]::new),
-          ready.stream().map(m -> UiKit.safe(m.id())).toArray(String[]::new), text.profile, v -> text.profile = v);
+          ready.stream().map(m -> UiKit.safe(m.id()) + " · " + MediaProtocol.gpuLabel(m)).toArray(String[]::new), text.profile, v -> text.profile = v);
     }
     btn(c, app().refreshingLlm ? "正在刷新…" : "刷新本地模型", () -> app().refreshLlmModels(true));
     gap(c);
     a.eyebrow(c, "MAX TOKENS / 生成长度");
-    choices(c, new String[]{"1024","2048","4096"}, "" + text.maxTokens, v -> text.maxTokens = Integer.parseInt(v));
+    choices(c, new String[]{"512","1024","2048","4096","8192","16384"}, "" + text.maxTokens, v -> text.maxTokens = Integer.parseInt(v));
     ui.check(c, "深度思考", text.thinking, v -> text.thinking = v);
   }
   private boolean validText(WorkflowDrafts.TextEngine text) {
@@ -144,7 +156,7 @@ final class WorkflowSection {
     }
     return true;
   }
-  private void generateText(String label, String prompt, WorkflowDrafts.TextEngine config, Consumer<PrismApp.Job> done) {
+  private void generateText(String label, String prompt, WorkflowDrafts.TextEngine config, WorkflowHistory.Snapshot draft, Consumer<PrismApp.Job> done) {
     d().working = true; refresh();
     Consumer<PrismApp.Job> completion = job -> {
       d().working = false;
@@ -152,14 +164,27 @@ final class WorkflowSection {
       else done.accept(job);
       refresh();
     };
-    if ("codex".equals(config.engine)) app().submitWorkflowCodexText(label, prompt, config.codex.model, config.codex.effort, completion);
+    if ("codex".equals(config.engine)) app().submitWorkflowCodexText(label, prompt, config.codex.model, config.codex.effort, draft, completion);
     else app().submitWorkflowLocalLlm(label, config.profile, prompt, config.maxTokens,
-        "仅返回用户要求的视觉分镜 JSON，不添加其他格式或说明。", config.thinking, completion);
+        "仅返回用户要求的 JSON，不添加其他格式或说明。", config.thinking, draft, completion);
   }
   private void duration(LinearLayout c, int seconds, Consumer<Integer> set) {
     a.eyebrow(c, "DURATION / 目标时长");
-    choose(c, new String[]{"5","10","15","20"}, new String[]{"5 秒","10 秒","15 秒","20 秒"},
+    choose(c, new String[]{"5","10","20","30","60","180","300","600"}, new String[]{"5 秒","10 秒","20 秒","30 秒","1 分钟","3 分钟","5 分钟","10 分钟"},
         "" + seconds, v -> set.accept(Integer.parseInt(v)));
+    customNumber(c, "自定义时长（5–600 秒）", seconds, 5, MAX_DIRECTOR_SECONDS, set);
+  }
+  private void shotCount(LinearLayout c,int count,Consumer<Integer> set) {
+    a.eyebrow(c, "SHOT COUNT / 镜头数");
+    choose(c,new String[]{"0","1","2","3","4","6","10","20","40","60"},new String[]{"自动","1","2","3","4","6","10","20","40","60"},
+        ""+count,v->set.accept(Integer.parseInt(v)));
+    customNumber(c,"自定义镜头数（1–120，0 自动）",count,0,MAX_DIRECTOR_SHOTS,set);
+  }
+  private void customNumber(LinearLayout c, String label, int value, int min, int max, Consumer<Integer> set) {
+    a.eyebrow(c, label);
+    ui.edit(c, Integer.toString(value), label, false, v -> {
+      try { int n = Integer.parseInt(v); if (n >= min && n <= max) set.accept(n); } catch (NumberFormatException ignored) {}
+    }).setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
   }
   private void dimensions(LinearLayout c, WorkflowDrafts.Video v) {
     choices(c, new String[]{"832×480","480×832","512×320","768×896"}, v.width + "×" + v.height, value -> {
@@ -180,17 +205,17 @@ final class WorkflowSection {
   private void input(String title, String initial, Consumer<String> done) {
     LinearLayout body = a.vertical(); a.pad(body, 20);
     EditText edit = ui.edit(body, UiKit.safe(initial), title, false, v -> {});
-    new AlertDialog.Builder(a).setTitle(title).setView(body).setNegativeButton("取消", null)
-        .setPositiveButton("确认", (dialog, which) -> done.accept(edit.getText().toString())).show();
+    UiKit.showModal(new AlertDialog.Builder(a).setTitle(title).setView(body).setNegativeButton("取消", null)
+        .setPositiveButton("确认", (dialog, which) -> done.accept(edit.getText().toString())));
   }
   private void confirm(String title, Runnable action) {
-    new AlertDialog.Builder(a).setTitle(title).setNegativeButton("取消", null)
-        .setPositiveButton("确认", (dialog, i) -> action.run()).show();
+    UiKit.showModal(new AlertDialog.Builder(a).setTitle(title).setNegativeButton("取消", null)
+        .setPositiveButton("确认", (dialog, i) -> action.run()));
   }
   private void imageSource(Consumer<File> receiver) {
     if (busy()) { warn("请等待当前素材操作结束"); return; }
-    new AlertDialog.Builder(a).setTitle("选择角色图片").setItems(new String[]{"相册 / 文件","实时拍照"},
-        (dialog, index) -> a.inputsUi.workflowImage(index == 1, receiver)).setNegativeButton("取消", null).show();
+    UiKit.showModal(new AlertDialog.Builder(a).setTitle("选择角色图片").setItems(new String[]{"相册 / 文件","实时拍照"},
+        (dialog, index) -> a.inputsUi.workflowImage(index == 1, receiver)).setNegativeButton("取消", null));
   }
   private void thumb(LinearLayout c, File image) {
     if (image != null && image.isFile())
@@ -204,10 +229,9 @@ final class WorkflowSection {
     LinearLayout chars = card("CAST / 角色列表 · 0–8 位");
     a.hint(chars, "无参考角色时使用纯文生视频；有参考图时可逐镜选择出场角色。", MUTED);
     characterCards(chars, director.characters, director.shots, true);
-    btn(chars, "从素材库选取", () -> pickLibrary(director.characters, true));
-    btn(chars, "相册选图", () -> addImageCharacter(director.characters, false));
+    btn(chars, "批量导入角色图片", () -> addImageCharacter(director.characters, false));
     btn(chars, "实时拍照", () -> addImageCharacter(director.characters, true));
-    LinearLayout scenes = card("STORYBOARD / 分镜剧本编辑 · 1–6 镜");
+    LinearLayout scenes = card("STORYBOARD / 分镜剧本编辑 · 1–120 镜");
     shotCards(scenes, director.shots, director.characters);
     btn(scenes, "＋ 添加镜头", () -> addShot(director.shots));
     btn(scenes, "去剧本生成自动编写", () -> {
@@ -267,16 +291,21 @@ final class WorkflowSection {
   private void addImageCharacter(List<DirectorCharacter> chars, boolean camera) {
     if (busy()) { warn("请等待当前素材操作结束"); return; }
     if (chars.size() >= 8) { warn("最多添加八位角色"); return; }
-    input("角色名称", "", name -> {
-      if (name.isBlank()) { warn("请输入角色名称"); return; }
-      a.inputsUi.workflowImage(camera, file -> {
-        if (chars.size() < 8) chars.add(new DirectorCharacter(UUID.randomUUID().toString(), name.trim(), file, null));
-        refresh();
-      });
-    });
+    Consumer<List<WorkflowDrafts.NamedImage>> append = images -> {
+      int count = Math.min(Math.max(0, 8 - chars.size()), images.size());
+      for (int i = 0; i < count; i++) {
+        WorkflowDrafts.NamedImage image = images.get(i);
+        chars.add(new DirectorCharacter(UUID.randomUUID().toString(), image.name(chars.size() + 1), image.file(), null));
+      }
+      for (int i = count; i < images.size(); i++) images.get(i).file().delete();
+      if (count < images.size()) warn("最多添加八位角色");
+      refresh();
+    };
+    if (camera) a.inputsUi.workflowImage(true, file -> append.accept(List.of(new WorkflowDrafts.NamedImage(null, file))));
+    else a.inputsUi.workflowImages(8 - chars.size(), append);
   }
   private void addShot(List<DirectorShot> shots) {
-    if (shots.size() >= 6) { warn("最多六个镜头"); return; }
+    if (shots.size() >= MAX_DIRECTOR_SHOTS) { warn("最多 120 个镜头"); return; }
     shots.add(new DirectorShot("", 73, List.of())); refresh();
   }
   private static int shotIndex(List<DirectorShot> shots, DirectorShot target) {
@@ -285,8 +314,8 @@ final class WorkflowSection {
   }
   private void shotCards(LinearLayout c, List<DirectorShot> shots, List<DirectorCharacter> characters) {
     int total = totalFrames(shots);
-    TextView summary = a.text(String.format(Locale.ROOT, "共 %d 镜 · %d / 500 帧（约 %.1f 秒）",
-        shots.size(), total, total / 24d), 14, total > 500 ? CORAL : MINT, true);
+    TextView summary = a.text(String.format(Locale.ROOT, "共 %d 镜 · %,d / 14,400 帧（约 %d 分 %d 秒）",
+        shots.size(), total, total / 1440, total / 24 % 60), 14, total > MAX_DIRECTOR_FRAMES ? CORAL : MINT, true);
     a.pad(summary, 10); summary.setBackground(a.shape(BG, 14, true)); c.addView(summary);
     for (int i = 0; i < shots.size(); i++) {
       int index = i;
@@ -350,8 +379,8 @@ final class WorkflowSection {
     if (!canStart()) return;
     PrismApp app = app();
     List<DirectorCharacter> snapshot = List.copyOf(characters);
-    JSONObject job;
-    try { job = buildDirectorJob(snapshot, shots, settings.width, settings.height, seed); }
+    JSONObject job; WorkflowHistory.Snapshot draft;
+    try { job = buildDirectorJob(snapshot, shots, settings.width, settings.height, seed); draft = WorkflowHistory.director(d(), snapshot, settings); }
     catch (JSONException | IllegalArgumentException e) {
       warn(e instanceof IllegalArgumentException ? e.getMessage() : "请检查分镜参数"); return;
     }
@@ -376,7 +405,7 @@ final class WorkflowSection {
             temp.forEach(File::delete); warn("连接或任务状态已变化，请重新提交"); refresh(); return;
           }
           d().working = true; refresh();
-          app.submitWorkflowMedia(label, job, slots, upscale, mode, result -> {
+          app.submitWorkflowMedia(label, job, slots, upscale, mode, draft, result -> {
             temp.forEach(File::delete); d().working = false;
             if (result != null) warn("视频已生成，可在任务页查看");
             else warn("视频生成未完成，请查看任务记录");
@@ -394,8 +423,11 @@ final class WorkflowSection {
   private interface LibraryAction { void run(CharacterLibrary library) throws Exception; }
   private void loadLibrary() { libraryWork(library -> {}, false); }
   private void libraryWork(LibraryAction action, boolean announce) {
-    if (announce && d().working) { warn("请等待当前角色生成完成"); return; }
-    if (d().libraryBusy) { if (announce) warn("素材库正在更新"); return; }
+    libraryWork(action, announce, null);
+  }
+  private void libraryWork(LibraryAction action, boolean announce, Consumer<Boolean> complete) {
+    if (announce && (d().working || d().kids.batchActive)) { warn("请等待当前角色生成完成"); return; }
+    if (d().libraryBusy) { if (announce) warn("素材库正在更新"); if (complete != null) complete.accept(false); return; }
     PrismApp app = app();
     d().libraryBusy = true;
     app.io.execute(() -> {
@@ -433,19 +465,20 @@ final class WorkflowSection {
           // Selection changes invalidate the model's reference numbering.
           d().kids.shots.clear();
         }
-        if (!g.contains(d().kids.group)) d().kids.group = g.isEmpty() ? "" : g.get(0);
+        if (d().kids.group.isBlank()) d().kids.group = g.isEmpty() ? "" : g.get(0);
+        if (d().kids.ipName.isBlank()) d().kids.ipName = d().kids.group;
         if (failure != null) warn(failure);
         else if (announce) warn("角色素材库已更新");
         refresh();
+        if (complete != null) complete.accept(failure == null);
       });
     });
   }
   private static void updateLibraryLinks(List<DirectorCharacter> draft, List<DirectorCharacter> refs) {
     for (int i = 0; i < draft.size(); i++) {
       DirectorCharacter old = draft.get(i);
-      if (old.libraryId() == null) continue;
-      for (DirectorCharacter ref : refs) if (old.libraryId().equals(ref.id())) {
-        draft.set(i, new DirectorCharacter(old.id(), old.name(), ref.image(), old.libraryId()));
+      for (DirectorCharacter ref : refs) if (Objects.equals(old.libraryId(), ref.id()) || old.id().startsWith("legacy-cast-") && old.name().equalsIgnoreCase(ref.name())) {
+        draft.set(i, new DirectorCharacter(old.id(), old.name(), ref.image(), ref.id()));
         break;
       }
     }
@@ -464,7 +497,7 @@ final class WorkflowSection {
       names[i] = UiKit.safe(d().libraryEntries.get(i).group() + " · " + options.get(i).name());
       checked[i] = indexOf(target, options.get(i).id()) >= 0;
     }
-    new AlertDialog.Builder(a).setTitle("从素材库选取（最多八位）")
+    UiKit.showModal(new AlertDialog.Builder(a).setTitle("从素材库选取（最多八位）")
         .setMultiChoiceItems(names, checked, (dialog, i, selected) -> checked[i] = selected)
         .setNegativeButton("取消", null).setPositiveButton("添加", (dialog, index) -> {
           for (int i = 0; i < checked.length; i++) {
@@ -475,7 +508,7 @@ final class WorkflowSection {
             }
           }
           refresh();
-        }).show();
+        }));
   }
   private void kids() {
     WorkflowDrafts.Kids k = d().kids;
@@ -493,16 +526,67 @@ final class WorkflowSection {
     }
     if (d().groups.isEmpty()) a.hint(groups, d().libraryBusy ? "正在读取…" : "新建一个 IP 分组，收集同一系列的角色。", MUTED);
     else choose(groups, d().groups.toArray(String[]::new),
-        d().groups.stream().map(UiKit::safe).toArray(String[]::new), k.group, v -> k.group = v);
+        d().groups.stream().map(UiKit::safe).toArray(String[]::new), k.group, v -> selectIp(k, v));
     btn(groups, "＋ 新建 IP 分组", () -> input("IP 分组名称", "", name -> {
       if (name.isBlank()) { warn("分组名称不能为空"); return; }
-      k.group = name.trim();
+      selectIp(k, name.trim());
       libraryWork(lib -> lib.addGroup(name), true);
     }));
     if (!k.group.isEmpty()) btn(groups, "删除空分组", () -> {
       String group = k.group;
       confirm("删除分组「" + UiKit.safe(group) + "」？", () -> libraryWork(lib -> lib.deleteGroup(group), true));
     });
+    if (k.batchActive) {
+      LinearLayout status = card("正在批量生成 " + Math.min(k.batchDone + k.batchFailed + 1, k.batchTotal) + " / " + k.batchTotal + " · " + k.batchCurrent);
+      a.hint(status, k.batchGroup + "（已完成 " + k.batchDone + "，失败 " + k.batchFailed + "）", MINT);
+      btn(status, k.batchCancel ? "正在等待当前角色完成" : "停止剩余队列", () -> { k.batchCancel = true; refresh(); });
+    } else if (k.batchTotal > 0) a.hint(groups, (k.batchCancel ? "已停止剩余队列" : "批量生成结束")
+        + " · 完成 " + k.batchDone + " / " + k.batchTotal + "，失败 " + k.batchFailed, MINT);
+
+    LinearLayout discovery = card("按 IP 自动生成主要角色");
+    ui.edit(discovery, UiKit.safe(k.ipName), "IP 名称（如 汪汪队、小马宝莉）", false, v -> k.ipName = v);
+    gap(discovery); ui.edit(discovery, UiKit.safe(k.ipNotes), "补充要求（可选）", true, v -> k.ipNotes = v);
+    gap(discovery); a.eyebrow(discovery, "角色数量");
+    choose(discovery, new String[]{"4","6","8","0"}, new String[]{"4 位","6 位（推荐）","8 位","自动"},
+        "" + k.ipCount, v -> k.ipCount = Integer.parseInt(v));
+    gap(discovery); a.eyebrow(discovery, "生图形态");
+    choose(discovery, new String[]{"single","turnaround","expressions"}, new String[]{"标准全身设定图","多角度三视图","多角度 + 多表情图鉴（推荐）"},
+        k.sheetStyle, v -> k.sheetStyle = v);
+    gap(discovery); a.eyebrow(discovery, "角色发现引擎"); textEngine(discovery, k.discoverText);
+    a.hint(discovery, "自动整理仅生成可编辑清单；一键批量生图使用下方图像引擎与超清设置。", MUTED);
+    btn(discovery, "自动整理主要角色", () -> discoverIp(k, false));
+    ui.submit(discovery, "一键整理并批量生图", () -> discoverIp(k, true), busy());
+    if (!k.roster.isEmpty()) {
+      long selected = k.roster.stream().filter(c -> c.selected).count();
+      LinearLayout roster = card("已整理 " + k.roster.size() + " 位主要角色 · 已勾选 " + selected + " 位");
+      a.hint(roster, "清单 IP：" + (k.rosterIp.isBlank() ? k.ipName : k.rosterIp) + (k.rosterStyle.isBlank() ? "" : " · " + k.rosterStyle), MUTED);
+      btn(roster, "全选", () -> { k.roster.forEach(c -> c.selected = true); refresh(); });
+      btn(roster, "取消全选", () -> { k.roster.forEach(c -> c.selected = false); refresh(); });
+      btn(roster, "+ 补充一位", () -> addIpCandidate(k));
+      btn(roster, "清空清单", () -> { k.roster.clear(); k.rosterStyle = ""; refresh(); });
+      for (IpCandidate c : k.roster) {
+        gap(roster);
+        ui.check(roster, "选中 " + UiKit.safe(c.name), c.selected, v -> { c.selected = v; refresh(); });
+        ui.edit(roster, UiKit.safe(c.name), "角色名称", false, v -> c.name = v);
+        if (!c.role.isBlank()) a.hint(roster, UiKit.safe(c.role), MINT);
+        ui.edit(roster, UiKit.safe(c.appearance), "外观描述", true, v -> c.appearance = v);
+        btn(roster, "仅生成这位", () -> startBatch(k, List.of(c), rosterGroup(k), k.ipNotes, k.imageSettings()));
+        btn(roster, "移除", () -> { k.roster.remove(c); refresh(); });
+      }
+    } else btn(discovery, "+ 补充一位", () -> addIpCandidate(k));
+    imageSettings(k);
+    long count = k.roster.stream().filter(c -> c.selected).count();
+    if (count > 0) submit("一键生成已选角色（" + count + " 位）",
+        () -> startBatch(k, k.roster.stream().filter(c -> c.selected).toList(), rosterGroup(k), k.ipNotes, k.imageSettings()));
+    LinearLayout manual = card("手动添加单个角色 +");
+    btn(manual, k.manualOpen ? "收起手动添加" : "展开手动添加", () -> { k.manualOpen = !k.manualOpen; refresh(); });
+    if (k.manualOpen) {
+      ui.edit(manual, UiKit.safe(k.characterName), "角色名称", false, v -> k.characterName = v);
+      gap(manual); prompt(manual, "外观描述：轮廓、配色、服装与标志特征", () -> k.appearance, v -> k.appearance = v);
+      a.hint(manual, "使用上方生图形态与引擎设置，保存到当前 IP 分组。", MUTED);
+      ui.submit(manual, "生成角色素材", () -> generateCharacter(k, null), busy());
+    }
+    btn(manual, "直接从相册 / 拍照导入", () -> importLibraryImages(k));
     for (CharacterLibrary.Character item : d().libraryEntries) if (item.group().equals(k.group)) {
       LinearLayout c = card(UiKit.safe(item.name()));
       DirectorCharacter ref = d().libraryCharacters.get(indexOf(d().libraryCharacters, item.id()));
@@ -516,15 +600,44 @@ final class WorkflowSection {
         k.characterName = item.name(); k.appearance = item.prompt();
         generateCharacter(k, item);
       });
+      btn(c, "多角度 / 表情", () -> expandCharacter(k, item, ref.image()));
       btn(c, "换图（相册 / 拍照）", () -> imageSource(file -> libraryWork(lib -> {
         try { lib.replaceImage(item.id(), file, "import"); } finally { file.delete(); }
       }, true)));
       btn(c, "删除角色", () -> confirm("删除「" + UiKit.safe(item.name()) + "」及本地素材？",
           () -> libraryWork(lib -> lib.delete(item.id()), true)));
     }
-    LinearLayout form = card("CHARACTER / 生成或新增角色素材");
-    ui.edit(form, UiKit.safe(k.characterName), "角色名称", false, v -> k.characterName = v);
-    gap(form); prompt(form, "外观描述：轮廓、配色、服装与标志特征", () -> k.appearance, v -> k.appearance = v);
+  }
+  private void importLibraryImages(WorkflowDrafts.Kids k) {
+    if (!canStart()) return;
+    String group = k.ipName.isBlank() ? k.group : k.ipName.trim();
+    if (group.isBlank()) { warn("请输入 IP 名称或选择分组"); return; }
+    String name = k.characterName.trim(), notes = k.appearance;
+    Consumer<List<WorkflowDrafts.NamedImage>> save = images -> {
+      if (!canStart()) { images.forEach(image -> image.file().delete()); return; }
+      k.group = group;
+      libraryWork(lib -> {
+        int number = lib.list(group).size() + 1;
+        boolean single = images.size() == 1;
+        int failures = 0;
+        for (WorkflowDrafts.NamedImage image : images) {
+          try {
+            lib.add(group, single && !name.isBlank() ? name : image.name(number),
+                single ? notes : "", image.file(), "import");
+            number++;
+          } catch (Exception e) { failures++; }
+        }
+        if (failures > 0) throw new IOException("部分角色未能收录");
+      }, true, ok -> images.forEach(image -> image.file().delete()));
+    };
+    UiKit.showModal(new AlertDialog.Builder(a).setTitle("导入角色图片")
+        .setItems(new String[]{"相册 / 文件多选","实时拍照"}, (dialog, index) -> {
+          if (index == 0) a.inputsUi.workflowImages(Integer.MAX_VALUE, save);
+          else a.inputsUi.workflowImage(true, file -> save.accept(List.of(new WorkflowDrafts.NamedImage(null, file))));
+        }).setNegativeButton("取消", null));
+  }
+  private void imageSettings(WorkflowDrafts.Kids k) {
+    LinearLayout form = card("图像引擎与超清设置");
     gap(form);
     ui.segmented(form, new String[]{"codex","media"}, new String[]{"CodexTask","本地图像模型"}, k.imageEngine,
         v -> { k.imageEngine = v; refresh(); });
@@ -533,67 +646,183 @@ final class WorkflowSection {
       codex(form, k.imageCodex); gap(form);
       a.eyebrow(form, "图片尺寸与质量");
       choices(form, new String[]{"1024x1024","1536x1024","1024x1536","auto"}, k.imageSize, v -> k.imageSize = v);
+      a.hint(form, "多角度 / 表情图鉴推荐 1536x1024；标准全身图推荐 1024x1024。", MUTED);
       gap(form); choices(form, new String[]{"auto","low","medium","high"}, k.imageQuality, v -> k.imageQuality = v);
     } else {
-      choose(form, new String[]{"flux","qwen","portrait"}, new String[]{"FLUX.3","Qwen 2.1","Portrait"},
+      choose(form, new String[]{"flux","qwen","portrait"}, new String[]{"FLUX.3","Qwen 2.1","写实定妆"},
           k.imageProfile, v -> k.imageProfile = v);
       gap(form);
-      choices(form, new String[]{"1024×1024","768×896","832×480","480×832"}, k.imageWidth + "×" + k.imageHeight, v -> {
+      choices(form, new String[]{"1024×1024","1344×768","768×896","832×480","480×832"}, k.imageWidth + "×" + k.imageHeight, v -> {
         String[] wh = v.split("×"); k.imageWidth = Integer.parseInt(wh[0]); k.imageHeight = Integer.parseInt(wh[1]);
       });
+      btn(form, "自定义宽高（" + k.imageWidth + "×" + k.imageHeight + "）", () ->
+          input("输入宽×高（例如 1344x768）", k.imageWidth + "x" + k.imageHeight, v -> {
+            try {
+              String[] wh = v.trim().split("[xX×]");
+              int w = Integer.parseInt(wh[0].trim()), h = Integer.parseInt(wh[1].trim());
+              if (!MediaProtocol.validDimensions(w, h)) throw new IllegalArgumentException();
+              k.imageWidth = w; k.imageHeight = h; refresh();
+            } catch (RuntimeException e) { warn("画面尺寸不符合要求"); }
+          }));
     }
     upscale(form, k.upscaleEnabled, k.upscaleMode, b -> k.upscaleEnabled = b, v -> k.upscaleMode = v, false);
     a.hint(form, "生成完成后将自动保存到当前 IP 分组；任务记录也会保留。", MINT);
-    submit("生成角色素材", () -> generateCharacter(k, null));
-    btn(a.content, "直接从相册 / 拍照导入", () -> {
-      if (k.group.isBlank() || k.characterName.isBlank()) { warn("请选择 IP 分组并填写角色名称"); return; }
-      String group = k.group, name = k.characterName, notes = k.appearance;
-      imageSource(file -> libraryWork(lib -> {
-        try { lib.add(group, name, notes, file, "import"); } finally { file.delete(); }
-      }, true));
-    });
   }
   private void editLibrary(CharacterLibrary.Character item) {
     LinearLayout body = a.vertical(); a.pad(body, 20);
     EditText name = ui.edit(body, UiKit.safe(item.name()), "角色名称", false, v -> {});
     EditText description = ui.edit(body, UiKit.safe(item.prompt()), "外观描述", true, v -> {});
-    new AlertDialog.Builder(a).setTitle("编辑角色素材").setView(body).setNegativeButton("取消", null)
+    UiKit.showModal(new AlertDialog.Builder(a).setTitle("编辑角色素材").setView(body).setNegativeButton("取消", null)
         .setPositiveButton("保存", (dialog, i) -> {
           String n = name.getText().toString(), p = description.getText().toString();
           libraryWork(lib -> lib.edit(item.id(), item.group(), n, p), true);
-        }).show();
+        }));
+  }
+  private void selectIp(WorkflowDrafts.Kids k, String group) {
+    k.group = group; k.ipName = group;
+    if (!group.equals(k.rosterIp)) { k.roster.clear(); k.rosterIp = ""; k.rosterStyle = ""; }
+  }
+  private String rosterGroup(WorkflowDrafts.Kids k) { return k.rosterIp.isBlank() ? k.ipName.trim() : k.rosterIp; }
+  private void addIpCandidate(WorkflowDrafts.Kids k) {
+    if (k.roster.size() >= 12) { warn("最多 12 位角色"); return; }
+    if (k.roster.isEmpty()) { k.rosterIp = k.ipName.trim(); k.rosterStyle = ""; }
+    k.roster.add(new IpCandidate(UUID.randomUUID().toString(), "", "", "")); refresh();
+  }
+  private void discoverIp(WorkflowDrafts.Kids k, boolean auto) {
+    if (!canStart()) return;
+    String group = k.ipName.trim(), notes = k.ipNotes;
+    if (group.isBlank()) { warn("请输入 IP 名称"); return; }
+    WorkflowDrafts.ImageSettings settings = k.imageSettings();
+    if (auto && !validImageSettings(settings)) return;
+    WorkflowHistory.Snapshot draft;
+    try { draft = WorkflowHistory.discovery(k); }
+    catch (JSONException e) { warn("角色发现参数有误"); return; }
+    generateText("IP 角色发现", ipRosterPrompt(group, notes, k.ipCount), k.discoverText, draft, result -> {
+      IpRoster roster = parseIpRoster(result.result.optString("text"));
+      if (roster.characters().isEmpty()) { warn("未发现有效角色，请调整要求后重试"); return; }
+      k.ipName = group; k.rosterIp = group; k.rosterStyle = roster.style(); k.roster.clear(); k.roster.addAll(roster.characters());
+      if (auto) startBatch(k, k.roster, group, notes, settings);
+      else warn("已整理 " + k.roster.size() + " 位主要角色，请核对清单");
+    });
+  }
+  private boolean validImageSettings(WorkflowDrafts.ImageSettings s) {
+    if ("codex".equals(s.engine())) {
+      String invalid = Protocol.imageSelectionError(s.model());
+      if (invalid != null) { warn(invalid); return false; }
+    } else if (!MediaProtocol.validDimensions(s.width(), s.height())) { warn("画面尺寸不符合要求"); return false; }
+    return true;
+  }
+  private void startBatch(WorkflowDrafts.Kids k, List<IpCandidate> candidates, String group, String notes, WorkflowDrafts.ImageSettings settings) {
+    if (!canStart()) return;
+    group = group.trim();
+    if (group.isEmpty() || candidates.isEmpty() || candidates.stream().anyMatch(c -> c.name.isBlank())) {
+      warn("请输入 IP 名称并选择名称完整的角色"); return;
+    }
+    if (!validImageSettings(settings)) return;
+    k.batchGroup = group; k.batchNotes = String.join("；", java.util.stream.Stream.of(k.rosterStyle, notes).filter(v -> !v.isBlank()).toList());
+    k.batchSettings = settings; k.group = group;
+    k.batchQueue.clear(); for (IpCandidate c : candidates) k.batchQueue.add(c.copy());
+    k.batchTotal = k.batchQueue.size(); k.batchDone = 0; k.batchFailed = 0; k.batchCurrent = "";
+    k.batchActive = true; k.batchCancel = false; refresh();
+    String target = group;
+    libraryWork(lib -> { if (!lib.listGroups().contains(target)) lib.addGroup(target); }, false, ok -> {
+      if (ok) nextBatch(k);
+      else { k.batchCancel = true; finishBatch(k); }
+    });
+  }
+  private void finishBatch(WorkflowDrafts.Kids k) {
+    k.batchActive = false; k.batchQueue.clear(); k.batchCurrent = ""; k.batchSettings = null;
+    warn((k.batchCancel ? "已停止剩余队列" : "批量生成结束") + " · 完成 " + k.batchDone + "，失败 " + k.batchFailed);
+    refresh();
+  }
+  private void nextBatch(WorkflowDrafts.Kids k) {
+    if (!k.batchActive) return;
+    if (app().active != null || app().submitting) k.batchCancel = true;
+    if (k.batchCancel || k.batchQueue.isEmpty()) { finishBatch(k); return; }
+    IpCandidate c = k.batchQueue.removeFirst(); k.batchCurrent = c.name.trim();
+    String notes = String.join("；", java.util.stream.Stream.of(c.appearance, c.role, k.batchNotes).filter(v -> !v.isBlank()).toList());
+    submitCharacter(k.batchSettings, k.batchGroup, k.batchCurrent, notes, null, null, ok -> {
+      if (ok) k.batchDone++; else k.batchFailed++;
+      refresh();
+      app().main.post(() -> nextBatch(k));
+    });
   }
   private void generateCharacter(WorkflowDrafts.Kids k, CharacterLibrary.Character existing) {
     if (!canStart()) return;
-    String group = existing == null ? k.group : existing.group();
-    String name = k.characterName.trim(), notes = k.appearance, engine = k.imageEngine;
-    if (group.isBlank() || name.isBlank()) { warn("请选择 IP 分组并填写角色名称"); return; }
-    if ("codex".equals(engine)) {
-      String invalid = Protocol.imageSelectionError(k.imageCodex.model);
-      if (invalid != null) { warn(invalid); return; }
-    }
-    String prompt = buildIpCharacterPrompt(group, name, notes);
+    String group = existing == null ? (k.ipName.isBlank() ? k.group : k.ipName.trim()) : existing.group();
+    if (group.isBlank() || k.characterName.isBlank()) { warn("请输入 IP 名称与角色名称"); return; }
+    k.group = group;
+    WorkflowDrafts.ImageSettings settings = k.imageSettings();
+    String name = k.characterName.trim(), notes = k.appearance;
+    Runnable generate = () -> submitCharacter(settings, group, name, notes, existing, null, ok -> {
+      if (ok) warn("角色素材库已更新"); refresh();
+    });
+    if (d().groups.contains(group)) generate.run();
+    else libraryWork(lib -> lib.addGroup(group), false, ok -> { if (ok) generate.run(); });
+  }
+  private void expandCharacter(WorkflowDrafts.Kids k, CharacterLibrary.Character item, File reference) {
+    if (!canStart()) return;
+    LinearLayout body = a.vertical(); a.pad(body, 20);
+    String[] sheet = {"expressions"}; boolean[] replace = {false};
+    RadioGroup styles = new RadioGroup(a);
+    RadioButton expressions = new RadioButton(a), turnaround = new RadioButton(a);
+    expressions.setId(android.view.View.generateViewId()); expressions.setText("多角度 + 多表情图鉴（推荐）");
+    turnaround.setId(android.view.View.generateViewId()); turnaround.setText("多角度三视图");
+    styles.addView(expressions); styles.addView(turnaround); styles.check(expressions.getId());
+    styles.setOnCheckedChangeListener((g, id) -> sheet[0] = id == turnaround.getId() ? "turnaround" : "expressions");
+    body.addView(styles);
+    RadioGroup saves = new RadioGroup(a);
+    RadioButton newItem = new RadioButton(a), replaceItem = new RadioButton(a);
+    newItem.setId(android.view.View.generateViewId()); newItem.setText("另存为新角色素材");
+    replaceItem.setId(android.view.View.generateViewId()); replaceItem.setText("覆盖替换原图");
+    saves.addView(newItem); saves.addView(replaceItem); saves.check(newItem.getId());
+    saves.setOnCheckedChangeListener((g, id) -> replace[0] = id == replaceItem.getId());
+    body.addView(saves);
+    a.hint(body, "使用当前图像引擎和超清设置，参考原始图片以保持角色一致。", MUTED);
+    UiKit.showModal(new AlertDialog.Builder(a).setTitle("多角度 / 表情").setView(body).setNegativeButton("取消", null)
+        .setPositiveButton("生成", (dialog, i) -> {
+          if (!canStart()) return;
+          String name = replace[0] ? item.name() : item.name() + " · " + ("expressions".equals(sheet[0]) ? "多表情" : "三视图");
+          submitCharacter(k.imageSettings().withSheetStyle(sheet[0]), item.group(), name, item.prompt(),
+              replace[0] ? item : null, reference, ok -> { if (ok) warn("角色素材库已更新"); refresh(); });
+        }));
+  }
+  private void submitCharacter(WorkflowDrafts.ImageSettings s, String group, String name, String notes,
+      CharacterLibrary.Character existing, File reference, Consumer<Boolean> complete) {
+    if (!validImageSettings(s)) { complete.accept(false); return; }
+    if (reference != null && !reference.isFile()) { warn("原始角色图片不存在"); complete.accept(false); return; }
+    String prompt = buildIpCharacterPrompt(group, name, notes, s.sheetStyle(), reference != null);
+    WorkflowHistory.Snapshot draft;
+    try { draft = WorkflowHistory.character(s, group, name, notes); }
+    catch (JSONException e) { warn("角色草稿参数有误"); complete.accept(false); return; }
     d().working = true; refresh();
     Consumer<PrismApp.Job> done = job -> {
       d().working = false;
       if (job == null || job.files.stream().noneMatch(f -> "image".equals(job.artifactKind(f)))) {
-        warn("角色生成未取得图片，请查看任务记录"); refresh(); return;
+        warn("角色生成未取得图片，请查看任务记录"); complete.accept(false); refresh(); return;
       }
       File image = job.files.stream().filter(f -> "image".equals(job.artifactKind(f))).findFirst().orElseThrow();
       libraryWork(lib -> {
-        if (existing == null) lib.add(group, name, notes, image, engine);
-        else lib.replaceImage(existing.id(), image, engine);
-      }, true);
+        if (existing == null) lib.add(group, name, notes, image, s.engine());
+        else lib.replaceImage(existing.id(), image, s.engine());
+      }, false, complete);
       refresh();
     };
-    if ("codex".equals(engine)) app().submitWorkflowCodexImage("IP 角色生成", prompt,
-        k.imageCodex.model, k.imageCodex.effort, k.imageSize, k.imageQuality, k.upscaleEnabled, k.upscaleMode, done);
-    else {
+    String mime = reference == null ? "" : MediaProcessor.normalizeMime(null, reference.getName());
+    if ("codex".equals(s.engine())) {
+      List<PrismApp.InputImage> images = reference == null ? List.of() :
+          List.of(new PrismApp.InputImage(reference, name, mime, (int)Math.min(Integer.MAX_VALUE, reference.length())));
+      app().submitWorkflowCodexImage("IP 角色生成", prompt, s.model(), s.effort(), s.size(), s.quality(),
+          s.upscale(), s.upscaleMode(), images, draft, done);
+    } else {
       try {
-        JSONObject request = new JSONObject().put("capability", "text_to_image").put("profile", k.imageProfile)
-            .put("prompt", prompt).put("width", k.imageWidth).put("height", k.imageHeight);
-        app().submitWorkflowMedia("IP 角色生成", request, Map.of(), k.upscaleEnabled, k.upscaleMode, done);
-      } catch (JSONException e) { d().working = false; warn("图片生成参数有误"); refresh(); }
+        String capability = reference == null ? "text_to_image" : "image_to_image";
+        String profile = reference != null && "portrait".equals(s.profile()) ? "flux" : s.profile();
+        JSONObject request = new JSONObject().put("capability", capability).put("profile", profile).put("prompt", prompt);
+        if (reference == null || !"qwen".equals(profile)) request.put("width", s.width()).put("height", s.height());
+        app().submitWorkflowMedia("IP 角色生成", request, reference == null ? Map.of() :
+            Map.of("image", new MediaPayload.Slot(reference, mime)), s.upscale(), s.upscaleMode(), draft, done);
+      } catch (JSONException e) { d().working = false; warn("图片生成参数有误"); complete.accept(false); refresh(); }
     }
   }
 
@@ -634,7 +863,8 @@ final class WorkflowSection {
     prompt(idea, "例：汪汪队和小马宝莉一起去恐龙岛冒险，发现迷路的小三角龙…",
         () -> k.premise, v -> k.premise = v);
     if (!k.shots.isEmpty()) a.hint(idea, "修改创意后，请重新生成扩展剧情以更新已有分镜。", MUTED);
-    gap(idea); duration(idea, k.seconds, v -> { if (k.seconds != v) { k.seconds = v; k.shots.clear(); } });
+    gap(idea); duration(idea, k.seconds, v -> { if (k.seconds != v) { k.seconds = v; k.shots.clear(); if (v > 30) k.text.maxTokens = Math.max(k.text.maxTokens, v >= 180 ? 16384 : 8192); } });
+    shotCount(idea,k.shotCount,v->{if(k.shotCount!=v){k.shotCount=v;k.shots.clear();}});
     ui.check(idea, "自动扩展剧情", k.expandStory, v -> { k.expandStory = v; refresh(); });
     if (k.expandStory) {
       LinearLayout text = card("EXPAND / 剧情扩展引擎");
@@ -648,9 +878,10 @@ final class WorkflowSection {
     }
     LinearLayout output = card("VIDEO / 视频设置与超清");
     video(output, k.video);
+    ui.edit(output, k.video.seed, "随机种子（可选）", false, v -> k.video.seed = v);
     submit("一键生成小朋友故事视频", () -> {
       if (k.expandStory && k.shots.isEmpty()) expand(k, true);
-      else submitVideo("小朋友故事视频", storyCharacters(k), storyShots(k), k.video, null);
+      else submitKidsVideo(k, storyCharacters(k), storyShots(k));
     });
     btn(a.content, "导入导演模式精调", () -> {
       if (k.expandStory && k.shots.isEmpty()) { warn("请先生成扩展剧情，或关闭自动扩展"); return; }
@@ -675,27 +906,33 @@ final class WorkflowSection {
   private List<DirectorShot> storyShots(WorkflowDrafts.Kids k) {
     if (!k.shots.isEmpty()) return List.copyOf(k.shots);
     if (k.premise.isBlank()) return List.of();
-    List<Integer> plan = planShotFrames(k.seconds, 0);
+    List<Integer> plan = planShotFrames(k.seconds, k.shotCount);
     List<String> ids = storyCharacters(k).stream().map(DirectorCharacter::id).toList();
     List<DirectorShot> shots = new ArrayList<>();
     for (int i = 0; i < plan.size(); i++) shots.add(new DirectorShot(
         k.premise + "。连续故事的第 " + (i + 1) + " 镜，适合儿童的生动动画画面。", plan.get(i), ids));
     return shots;
   }
+  private void submitKidsVideo(WorkflowDrafts.Kids k, List<DirectorCharacter> chars, List<DirectorShot> shots) {
+    try { submitVideo("小朋友故事视频", chars, shots, k.video, k.video.seed.isBlank() ? null : Long.valueOf(k.video.seed.trim())); }
+    catch (NumberFormatException e) { warn("随机种子需要为整数"); }
+  }
   private void expand(WorkflowDrafts.Kids k, boolean chain) {
     if (!canStart() || !validText(k.text)) return;
     if (k.premise.isBlank()) { warn("请先填写故事创意"); return; }
     String premise = k.premise;
-    int seconds = k.seconds;
+    int seconds = k.seconds, count = k.shotCount;
     List<DirectorCharacter> characters = storyCharacters(k);
-    generateText("故事扩展", buildKidsExpansionPrompt(premise, characters, seconds, "温暖、明快的儿童动画"), k.text, job -> {
+    WorkflowHistory.Snapshot draft;
+    try { draft = WorkflowHistory.kids(k, characters); } catch (JSONException e) { warn("故事草稿参数有误"); return; }
+    generateText("故事扩展", buildKidsExpansionPrompt(premise, characters, seconds, count, "温暖、明快的儿童动画"), k.text, draft, job -> {
       ParsedScript parsed = parseGeneratedScript(job.result.optString("text", ""), characters, seconds);
       if (parsed.shots().isEmpty()) { warn("未生成有效剧本，请查看原始任务结果"); return; }
-      if (!premise.equals(k.premise) || seconds != k.seconds || !characters.equals(storyCharacters(k))) {
+      if (!premise.equals(k.premise) || seconds != k.seconds || count != k.shotCount || !characters.equals(storyCharacters(k))) {
         warn("故事草稿已更改；本次扩展结果保留在任务页"); return;
       }
       replace(k.shots, parsed.shots());
-      if (chain && k.expandStory) submitVideo("小朋友故事视频", characters, k.shots, k.video, null);
+      if (chain && k.expandStory) submitKidsVideo(k, characters, k.shots);
       else warn("扩展剧本已填入，可编辑分镜或导入导演模式");
     });
   }
@@ -711,7 +948,9 @@ final class WorkflowSection {
       ui.edit(cast, UiKit.safe(s.descriptions.getOrDefault(ch.id(), "")), UiKit.safe(ch.name()) + " · 外观描述", false,
           v -> s.descriptions.put(ch.id(), v));
     }
-    btn(cast, "从素材库选取", () -> pickLibrary(s.characters, false));
+    if ("kids".equals(s.target)) btn(cast, "从素材库选取", () -> pickLibrary(s.characters, false));
+    btn(cast, "批量导入角色图片", () -> addImageCharacter(s.characters, false));
+    btn(cast, "实时拍照", () -> addImageCharacter(s.characters, true));
     btn(cast, "＋ 临时角色", () -> {
       if (s.characters.size() >= 8) { warn("最多八位角色"); return; }
       input("临时角色名称", "", name -> {
@@ -722,10 +961,8 @@ final class WorkflowSection {
     LinearLayout idea = card("IDEA / 创意、风格与节奏");
     prompt(idea, "故事梗概 / 希望发生的情节", () -> s.premise, v -> s.premise = v);
     gap(idea); ui.edit(idea, UiKit.safe(s.style), "风格备注（可选）", true, v -> s.style = v);
-    gap(idea); duration(idea, s.seconds, v -> s.seconds = v);
-    gap(idea); a.eyebrow(idea, "SHOT COUNT / 镜头数");
-    choose(idea, new String[]{"0","2","3","4","5","6"}, new String[]{"自动","2","3","4","5","6"},
-        "" + s.shotCount, v -> s.shotCount = Integer.parseInt(v));
+    gap(idea); duration(idea, s.seconds, v -> { s.seconds = v; if (v > 30) s.text.maxTokens = Math.max(s.text.maxTokens, v >= 180 ? 16384 : 8192); });
+    gap(idea); shotCount(idea,s.shotCount,v -> s.shotCount=v);
     LinearLayout engine = card("ENGINE / 文字生成引擎");
     textEngine(engine, s.text);
     submit("生成详细剧本", () -> generateScript(s));
@@ -743,7 +980,9 @@ final class WorkflowSection {
     String prompt = "kids".equals(s.target)
         ? scriptPrompt("扩写适合儿童观看的温暖、生动、友善的动画故事，鼓励合作与友谊。", s.premise, characters, seconds, s.shotCount, notes.toString())
         : buildDirectorScriptPrompt(s.premise, characters, seconds, s.shotCount, notes.toString());
-    generateText("剧本生成", prompt, s.text, job -> {
+    WorkflowHistory.Snapshot draft;
+    try { draft = WorkflowHistory.script(s); } catch (JSONException e) { warn("剧本草稿参数有误"); return; }
+    generateText("剧本生成", prompt, s.text, draft, job -> {
       s.raw = WorkflowProtocol.safe(job.result.optString("text", ""));
       s.parsed = parseGeneratedScript(s.raw, characters, seconds);
       s.generatedCharacters = characters;
@@ -777,7 +1016,7 @@ final class WorkflowSection {
         WorkflowDrafts.Kids k = d().kids;
         replace(k.temporary, s.generatedCharacters); k.selectedIds.clear();
         for (DirectorCharacter ch : s.generatedCharacters) k.selectedIds.add(ch.id());
-        replace(k.shots, s.parsed.shots()); k.premise = s.generatedPremise; k.seconds = s.generatedSeconds;
+        replace(k.shots, s.parsed.shots()); k.premise = s.generatedPremise; k.seconds = s.generatedSeconds; k.shotCount = s.parsed.shots().size();
         k.expandStory = true; k.tab = "story"; switchTo("kids");
       });
     }
@@ -786,7 +1025,7 @@ final class WorkflowSection {
     WorkflowDrafts.Director dest = d().director;
     replace(dest.characters, characters); replace(dest.shots, shots);
     if (video != null) {
-      dest.width = video.width; dest.height = video.height;
+      dest.width = video.width; dest.height = video.height; dest.seed = video.seed;
       dest.upscaleEnabled = video.upscaleEnabled; dest.upscaleMode = video.upscaleMode;
     }
     switchTo("director");

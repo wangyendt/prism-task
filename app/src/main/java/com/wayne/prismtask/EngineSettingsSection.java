@@ -59,8 +59,8 @@ final class EngineSettingsSection {
     progress=new ProgressBar(a,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);asr.addView(progress);
     download=a.button("下载模型（约 240 MB）","download",false,app::downloadAsrModel);asr.addView(download);
     cancel=a.button("取消下载","close",false,app.localAsr::cancelDownload);asr.addView(cancel);
-    delete=a.button("删除离线模型","close",false,()->new AlertDialog.Builder(a).setTitle("删除离线模型？")
-        .setNegativeButton("取消",null).setPositiveButton("删除",(d,w)->app.deleteAsrModel()).show());asr.addView(delete);
+    delete=a.button("删除离线模型","close",false,()->UiKit.showModal(new AlertDialog.Builder(a).setTitle("删除离线模型？")
+        .setNegativeButton("取消",null).setPositiveButton("删除",(d,w)->app.deleteAsrModel())));asr.addView(delete);
     ui.check(asr,"允许远程 ASR 回退（上传音频）",app.prefs.getBoolean("remoteAsr",false),v->{
       app.prefs.edit().putBoolean("remoteAsr",v).apply();app.localAsr.setRemoteAllowed(v);
     });
@@ -71,8 +71,8 @@ final class EngineSettingsSection {
     a.gap(policy,10);
     storage=a.text("计算存储占用…",12,MUTED,false);policy.addView(storage);
     a.hint(policy,"仅在本机保存与跟踪；清除不会删除服务端任务。",MUTED);
-    ui.button(policy,"清除历史记录",()->new AlertDialog.Builder(a).setTitle("清除全部本机记录与已下载产物？")
-        .setNegativeButton("保留",null).setPositiveButton("清除",(d,w)->app.clearHistory()).show());
+    ui.button(policy,"清除历史记录",()->UiKit.showModal(new AlertDialog.Builder(a).setTitle("清除全部本机记录与已下载产物？")
+        .setNegativeButton("保留",null).setPositiveButton("清除",(d,w)->app.clearHistory())));
     update();
   }
   void update(){

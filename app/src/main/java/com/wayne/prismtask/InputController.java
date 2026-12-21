@@ -14,11 +14,13 @@ import androidx.core.content.FileProvider;
 import java.io.*;
 import java.util.*;
 import java.util.function.Consumer;
+import com.wayne.prismtask.WorkflowDrafts.NamedImage;
 
 /** Activity-result and external share routing. All URI data is staged privately before use. */
 final class InputController {
   final MainActivity a;
-  final ActivityResultLauncher<String[]> pick;
+  final ActivityResultLauncher<String[]> pick, pickManyReferences, pickManyWorkflow, pickManyVoices;
+  private static final String REFERENCE_GROUP="reference-group";
   final ActivityResultLauncher<Uri> photo, movie;
   final ActivityResultLauncher<String> audioExport, videoExport;
   final ActivityResultLauncher<String> permission;
@@ -35,6 +37,11 @@ final class InputController {
       if(uri!=null) receive(List.of(uri),mime,task,slot);
       else if ("workflow".equals(task)) a.app.workflows.imageReceiver = null;
     });
+    pickManyReferences=a.registerForActivityResult(new ActivityResultContracts.OpenMultipleDocuments(),uris->{
+      if(!uris.isEmpty()) receive(uris,mime,task,slot);
+    });
+    pickManyWorkflow=a.registerForActivityResult(new ActivityResultContracts.OpenMultipleDocuments(),this::receiveWorkflowImages);
+    pickManyVoices=a.registerForActivityResult(new ActivityResultContracts.OpenMultipleDocuments(),this::receiveVoices);
     photo=a.registerForActivityResult(new ActivityResultContracts.TakePicture(),ok->cameraResult(ok));
     movie=a.registerForActivityResult(new ActivityResultContracts.CaptureVideo(),ok->cameraResult(ok));
     audioExport=a.registerForActivityResult(new ActivityResultContracts.CreateDocument("audio/*"),this::save);
@@ -59,19 +66,63 @@ final class InputController {
     if(a.checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED)go.run();
     else { permitted=go; permission.launch(Manifest.permission.RECORD_AUDIO); }
   }
+  void pickVoices() {
+    if (busy || a.app.voiceLibrary == null) return;
+    pickManyVoices.launch(new String[]{"audio/*", "video/webm", "application/octet-stream"});
+  }
+  private void receiveVoices(List<Uri> uris) {
+    if (uris.isEmpty() || busy || a.app.voiceLibrary == null) return;
+    busy=true;
+    VoiceLibrary library=a.app.voiceLibrary;
+    a.app.io.execute(()->{
+      int done=0, failed=0;
+      for (Uri uri:uris) {
+        File temp=null;
+        try {
+          String name=displayName(uri);
+          String mime=voiceMime(a.getContentResolver().getType(uri),name);
+          if (!VoiceLibrary.isAudioMime(mime)) throw new IOException();
+          temp=File.createTempFile("voice-import-", ".tmp", a.getCacheDir());
+          MediaProcessor.copyUriBounded(a,uri,temp,VoiceLibrary.MAX_AUDIO);
+          library.add(VoiceLibrary.defaultName(name),"",mime,temp);
+          done++;
+        } catch(Exception e) { failed++; }
+        finally { if(temp!=null)temp.delete(); }
+      }
+      int count=done, errors=failed;
+      a.runOnUiThread(()->{busy=false;a.toast("已导入 "+count+" 个音色"+(errors>0?"，"+errors+" 个失败":""));a.renderPreservingScroll();});
+    });
+  }
+  static String voiceMime(String mime, String name) {
+    String low=name==null?"":name.toLowerCase(Locale.ROOT);
+    String known = low.endsWith(".webm") ? "audio/webm" : MediaProcessor.normalizeMime(null,name);
+    return VoiceLibrary.isAudioMime(known) ? known : MediaProcessor.normalizeMime(mime,name);
+  }
+  void pickReferences(String task) {
+    if(busy){a.toast("正在导入素材，请稍后");return;}
+    if(MediaStudioSection.emptyReferenceSlots(task,a.app.mediaDraft.draft(task)).isEmpty())return;
+    this.task=task;this.slot=REFERENCE_GROUP;this.mime="image/*";
+    pickManyReferences.launch(new String[]{mime});
+  }
+  void cameraReference(String task) {
+    List<String> free=MediaStudioSection.emptyReferenceSlots(task,a.app.mediaDraft.draft(task));
+    if(!free.isEmpty())camera(task,free.get(0),"image/*");
+  }
   void sources(String task,String slot) {
     String mime=MediaStudioSection.slotMime(slot);
-    String[] choices=mime.startsWith("image")?new String[]{"相册 / 文件选择","实时拍照","外部 App 分享导入"}:
+    String[] choices=mime.startsWith("image")?new String[]{"相册 / 文件多选","实时拍照","外部 App 分享导入"}:
         mime.startsWith("audio")?new String[]{"选择音频文件","应用内录音","外部 App 分享导入"}:
         new String[]{"相册 / 文件选择","实时录像","抖音链接提取","外部 App 分享导入"};
-    new AlertDialog.Builder(a).setTitle("添加"+MediaStudioSection.slotLabel(slot)).setItems(choices,(dialog,n)->{
+    UiKit.showModal(new AlertDialog.Builder(a).setTitle("添加"+MediaStudioSection.slotLabel(slot)).setItems(choices,(dialog,n)->{
+      if(busy){a.toast("正在导入素材，请稍后");return;}
       this.task=task;this.slot=slot;this.mime=mime;
-      if(n==0) pick.launch(new String[]{mime});
+      if(n==0 && mime.startsWith("image")) pickManyReferences.launch(new String[]{mime});
+      else if(n==0) pick.launch(mime.startsWith("audio")?new String[]{mime,"video/webm","application/octet-stream"}:new String[]{mime});
       else if(n==1 && mime.startsWith("audio")) record(file->attach(task,slot,new MediaPayload.Slot(file,"audio/wav")));
       else if(n==1) camera(task,slot,mime);
       else if(n==2 && mime.startsWith("video")) douyin("",task,slot);
       else a.toast("在其他 App 的分享菜单中选择 Prism Task");
-    }).setNegativeButton("取消",null).show();
+    }).setNegativeButton("取消",null));
   }
   void camera(String task,String slot,String type) {
     if(busy)return;
@@ -97,11 +148,63 @@ final class InputController {
     } else attach(task,slot,new MediaPayload.Slot(f,mime.startsWith("video")?"video/mp4":"image/jpeg"));
   }
   void workflowImage(boolean useCamera, Consumer<File> receiver) {
-    if (busy) { a.toast("正在导入素材，请稍后"); return; }
+    if (busy || a.app.workflows.preparing) { a.toast("正在导入素材，请稍后"); return; }
     a.app.workflows.imageReceiver = receiver;
     task = "workflow"; slot = "image"; mime = "image/*";
     if (useCamera) camera(task, slot, mime);
     else pick.launch(new String[]{"image/*"});
+  }
+
+  void workflowImages(int maxCount, Consumer<List<NamedImage>> receiver) {
+    WorkflowDrafts work = a.app.workflows;
+    if (busy || work.preparing) { a.toast("正在导入素材，请稍后"); return; }
+    if (maxCount <= 0) { a.toast("已达到可添加的图片数量"); return; }
+    work.imagesReceiver = receiver;
+    work.imageMaxCount = maxCount;
+    try { pickManyWorkflow.launch(new String[]{"image/*"}); }
+    catch (RuntimeException e) {
+      work.imagesReceiver = null; work.imageMaxCount = 0;
+      a.toast("此设备没有可用的文件选择器");
+    }
+  }
+
+  private void receiveWorkflowImages(List<Uri> uris) {
+    PrismApp app = a.app;
+    WorkflowDrafts work = app.workflows;
+    Consumer<List<NamedImage>> receiver = work.imagesReceiver;
+    int limit = Math.min(work.imageMaxCount, uris.size());
+    work.imagesReceiver = null; work.imageMaxCount = 0;
+    if (receiver == null || limit <= 0) return;
+    work.preparing = true;
+    app.emit("workflow");
+    app.io.execute(() -> {
+      List<NamedImage> images = new ArrayList<>();
+      File dir = new File(app.getCacheDir(), "shared");
+      for (Uri uri : uris.subList(0, limit)) {
+        File source = null, dest = null;
+        try {
+          if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException();
+          String filename = queryDisplayName(uri);
+          source = File.createTempFile("character-import-", ".img", dir);
+          MediaProcessor.copyUriBounded(app, uri, source, 64L * 1048576);
+          dest = File.createTempFile("character-", ".jpg", dir);
+          MediaProcessor.prepareImageForMedia(app, source, MediaProcessor.MEDIA_PIXELS, MediaProcessor.MEDIA_EDGE, dest);
+          images.add(new NamedImage(filename, dest));
+          dest = null; // Ownership passes to the workflow receiver.
+        } catch (Exception e) {
+          if (dest != null) dest.delete();
+        } finally { if (source != null) source.delete(); }
+      }
+      app.main.post(() -> {
+        work.preparing = false;
+        if (images.isEmpty()) app.error("图片导入失败，请重新选择");
+        else {
+          receiver.accept(List.copyOf(images));
+          if (images.size() < uris.size()) app.error("已导入 " + images.size() + " 张图片，跳过超出数量限制或无法读取的图片");
+        }
+        app.emit("workflow");
+      });
+    });
   }
 
   private void workflowFile(File source) {
@@ -153,10 +256,10 @@ final class InputController {
     intent.removeExtra(Intent.EXTRA_STREAM);intent.removeExtra(Intent.EXTRA_TEXT);intent.setClipData(null);intent.setAction(null);
     if(type.equals("text/plain")&&text!=null) {
       String incoming=text;
-      if(UiRules.hasDouyinUrl(text)) new AlertDialog.Builder(a).setTitle("检测到抖音链接")
+      if(UiRules.hasDouyinUrl(text)) UiKit.showModal(new AlertDialog.Builder(a).setTitle("检测到抖音链接")
           .setItems(new String[]{"提取视频","填入提示词"},(d,i)->{
             if(i==0)douyin(incoming,"extend_video","video");else fillPrompt(incoming);
-          }).setNegativeButton("取消",null).show();
+          }).setNegativeButton("取消",null));
       else fillPrompt(text);
       return;
     }
@@ -219,11 +322,14 @@ final class InputController {
     }
     List<String> destinationSlots=new ArrayList<>();
     if(!target.equals("codex")){
-      destinationSlots.add(targetSlot);
       var draft=a.app.mediaDraft.draft(target);
-      if(type.startsWith("image"))for(String candidate:MediaStudioSection.allowed(target,draft)){
-        if(!candidate.equals(targetSlot)&&MediaStudioSection.slotMime(candidate).startsWith("image")
-            &&!draft.slots.containsKey(candidate))destinationSlots.add(candidate);
+      if(REFERENCE_GROUP.equals(targetSlot)) {
+        destinationSlots.addAll(MediaStudioSection.emptyReferenceSlots(target,draft));
+        if(destinationSlots.isEmpty()){a.toast("参考图已满");return;}
+      } else {
+        if(type.startsWith("image"))destinationSlots.addAll(MediaStudioSection.imageDestinationSlots(target,draft,targetSlot));
+        else destinationSlots.add(targetSlot);
+        if(destinationSlots.isEmpty()){a.toast("当前任务没有可用的图片位置");return;}
       }
     }
     busy=true;
@@ -236,7 +342,7 @@ final class InputController {
         for(int i=0;i<limit;i++){
           Uri uri=uris.get(i);
           if(uri==null||!"content".equals(uri.getScheme()))throw new IOException();
-          String actual=MediaProcessor.normalizeMime(a.getContentResolver().getType(uri),displayName(uri));
+          String actual=type.startsWith("audio")?voiceMime(a.getContentResolver().getType(uri),displayName(uri)):MediaProcessor.normalizeMime(a.getContentResolver().getType(uri),displayName(uri));
           if(actual.equals("application/octet-stream"))actual=type;
           if(!actual.startsWith(type.split("/")[0]+"/")||actual.endsWith("/*"))throw new IOException();
           String ext=switch(actual){
@@ -260,10 +366,28 @@ final class InputController {
             a.navigate("studio");
           }else {
             var draft=a.app.mediaDraft.draft(target);
-            for(int i=0;i<copied.size();i++)draft.slots.put(destinationSlots.get(i),copied.get(i));
-            draft.consent=false;
+            int count=copied.size();
+            if(REFERENCE_GROUP.equals(targetSlot)) {
+              // Re-evaluate available capacity on the UI thread: the draft may have changed while copying.
+              count=MediaStudioSection.appendReferences(target,draft,copied);
+              for(int i=count;i<copied.size();i++)copied.get(i).file().delete();
+            } else {
+              // The task profile or occupied slots may change during I/O. Never overwrite
+              // a newly populated overflow slot, or attach images to an obsolete profile.
+              List<String> current=type.startsWith("image")?
+                  MediaStudioSection.imageDestinationSlots(target,draft,targetSlot):destinationSlots;
+              count=Math.min(count,current.size());
+              for(int i=0;i<count;i++)draft.slots.put(current.get(i),copied.get(i));
+              for(int i=count;i<copied.size();i++)copied.get(i).file().delete();
+              if(count>0){
+                draft.consent=false;
+                if(target.equals("tts") && targetSlot.equals("audio")){
+                  draft.voiceId="";draft.promptText="";draft.audioName=VoiceLibrary.defaultName(displayName(uris.get(0)));
+                }
+              }
+            }
             showTask(target);
-            if(copied.size()<uris.size())a.toast("已导入当前任务支持的素材数量");
+            if(count<uris.size())a.toast("已导入当前任务支持的素材数量");
           }
         });
       }catch(Exception e){
@@ -273,18 +397,24 @@ final class InputController {
     });
   }
   String displayName(Uri uri){
+    String name=queryDisplayName(uri);
+    return name==null?uri.getLastPathSegment():name;
+  }
+  private String queryDisplayName(Uri uri){
     try(android.database.Cursor cursor=a.getContentResolver().query(uri,
         new String[]{android.provider.OpenableColumns.DISPLAY_NAME},null,null,null)){
       if(cursor!=null&&cursor.moveToFirst())return cursor.getString(0);
     }catch(RuntimeException ignored){}
-    return uri.getLastPathSegment();
+    return null;
   }
   void showTask(String task) {
     a.app.mediaDraft.task=task;a.app.setEngine("media");a.navigate("studio");
   }
   void attach(String task,String slot,MediaPayload.Slot value) {
     var d=a.app.mediaDraft.draft(task);
-    d.slots.put(slot,value);d.consent=false;showTask(task);
+    d.slots.put(slot,value);d.consent=false;
+    if(task.equals("tts") && slot.equals("audio")){d.voiceId="";d.promptText="";d.audioName="新音色";}
+    showTask(task);
   }
   void relay(File file,String task,String slot) {
     // Copy so deleting the originating history item cannot invalidate the new draft.
@@ -315,7 +445,7 @@ final class InputController {
         a.toast("未找到视频产物");
       }));
     }));
-    dialog.show();
+    UiKit.showModal(dialog);
   }
   void record(Consumer<File> callback) {
     mic(()->{
@@ -362,7 +492,7 @@ final class InputController {
       });
       body.addView(action);body.addView(container);
       d.setOnDismissListener(x->{recorder.cancel();preview.close();if(file[0]!=null)file[0].delete();recording=null;});
-      d.show();
+      UiKit.showModal(d);
     });
   }
   void stop() { if(recording!=null)recording.dismiss(); }

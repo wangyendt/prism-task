@@ -2,6 +2,9 @@ package com.wayne.prismtask;
 
 import static com.wayne.prismtask.Visuals.*;
 import android.graphics.Bitmap;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
 import android.widget.*;
 import java.io.*;
 import java.util.*;
@@ -20,9 +23,11 @@ final class MediaStudioSection {
   static final Set<String> VIDEO_GENERATION = Set.of("text_to_video","image_to_video","first_last",
       "reference_video","extend_video","motion_transfer");
   static final class Draft {
+    boolean restoredModel;
     String profile = "", prompt = "", width = "", height = "", frames = "73", seed = "", voice = "";
     String mode = "swap", algorithm = "v4", variant = "1a", activeFrames = "", upscaleMode = "restore";
-    boolean upscale, consent;
+    boolean upscale, consent, cloneVoice;
+    String promptText="", voiceId="", audioName="新音色";
     final Map<String, MediaPayload.Slot> slots = new LinkedHashMap<>();
   }
   static final class State {
@@ -89,6 +94,7 @@ final class MediaStudioSection {
   static List<String> required(String task, Draft d) {
     return switch (task) {
       case "asr" -> List.of("audio");
+      case "tts" -> d.cloneVoice ? List.of("audio") : List.of();
       case "image_to_image","image_to_video","image_upscale","depth","pose","segment" -> List.of("image");
       case "first_last" -> List.of("first","last");
       case "multi_image" -> List.of("actor","partner");
@@ -108,6 +114,46 @@ final class MediaStudioSection {
       if (d.mode.equals("refine")) slots.add("audio_source");
     }
     return slots;
+  }
+  static List<String> referenceSlots(String task, Draft d) {
+    return allowed(task,d).stream().filter(slot -> slot.startsWith("ref")).toList();
+  }
+  static List<String> emptyReferenceSlots(String task, Draft d) {
+    return referenceSlots(task,d).stream().filter(slot -> !d.slots.containsKey(slot)).toList();
+  }
+  static List<String> imageDestinationSlots(String task, Draft d, String clicked) {
+    List<String> allowed = allowed(task,d);
+    List<String> result = new ArrayList<>();
+    if (!allowed.contains(clicked) || !slotMime(clicked).startsWith("image")) return result;
+    result.add(clicked);
+    for (String candidate : allowed) {
+      if (!candidate.equals(clicked) && slotMime(candidate).startsWith("image") && !d.slots.containsKey(candidate))
+        result.add(candidate);
+    }
+    return result;
+  }
+  static void removeReference(String task, Draft d, String slot) {
+    List<String> keys=referenceSlots(task,d);
+    if (!keys.contains(slot)) return;
+    d.slots.remove(slot);
+    writeReferences(d,keys,keys.stream().map(d.slots::get).filter(Objects::nonNull).toList());
+  }
+  private static void writeReferences(Draft d,List<String> keys,List<MediaPayload.Slot> values) {
+    for (int i=0;i<keys.size();i++) {
+      if (i<values.size()) d.slots.put(keys.get(i),values.get(i));
+      else d.slots.remove(keys.get(i));
+    }
+    d.consent=false;
+  }
+  static int appendReferences(String task,Draft d,List<MediaPayload.Slot> added) {
+    List<String> keys=referenceSlots(task,d);
+    List<MediaPayload.Slot> values=new ArrayList<>(keys.stream().map(d.slots::get).filter(Objects::nonNull).toList());
+    int count=Math.min(keys.size()-values.size(),added.size());
+    if (count>0) {
+      values.addAll(added.subList(0,count));
+      writeReferences(d,keys,values);
+    }
+    return count;
   }
   static String slotMime(String slot) {
     return slot.equals("audio") ? "audio/*" :
@@ -140,21 +186,28 @@ final class MediaStudioSection {
     LinearLayout form = a.card(a.content);
     a.eyebrow(form, UiKit.task(task));
     boolean studio = task.equals("video.studio");
-    if (studio) studioOptions(form,d);
+    if (task.equals("tts")) ui.chips(form,new String[]{"default","clone"},new String[]{"默认音色","参考音色克隆"},
+        d.cloneVoice?"clone":"default",v->{d.cloneVoice=v.equals("clone");d.consent=false;a.renderPreservingScroll();});
+    if (task.equals("tts") && d.cloneVoice) {
+      a.hint(form,"VoxCPM2 Clone",MUTED);voiceLibrary(form,d);
+    } else if (studio) studioOptions(form,d);
     else {
       Map<String,String> profiles = profiles(task);
-      if (!profiles.containsKey(d.profile)) d.profile = profiles.keySet().stream().findFirst().orElse("");
+      if (!profiles.containsKey(d.profile) && (!d.restoredModel || d.profile.isBlank())) d.profile = profiles.keySet().stream().findFirst().orElse("");
+      if (!profiles.containsKey(d.profile) && !d.profile.isBlank()) a.hint(form, "原模型：" + UiKit.safe(d.profile), CORAL);
       if (profiles.isEmpty()) a.hint(form,"此任务暂无可用模型",CORAL);
       else ui.chips(form, profiles.keySet().toArray(new String[0]), profiles.values().toArray(new String[0]),
           d.profile, v -> { d.profile=v; a.renderPreservingScroll(); });
     }
     a.gap(form,12);
-    List<String> slots = allowed(task,d);
+    List<String> slots=allowed(task,d), refs=referenceSlots(task,d);
+    List<String> named=slots.stream().filter(slot -> !refs.contains(slot) && slotMime(slot).startsWith("image")).toList();
     for (String slot : slots) {
-      // Optional references appear progressively, preserving ordered contiguous keys.
-      if (slot.startsWith("ref") && !required(task,d).contains(slot) &&
-          !d.slots.containsKey(slot) && !d.slots.containsKey("ref"+(Integer.parseInt(slot.substring(3))-1))) continue;
-      input(form,task,d,slot);
+      if (refs.contains(slot)) {
+        if (slot.equals(refs.get(0))) referenceSection(form,task,d,refs);
+      } else if (named.size()>1 && named.contains(slot)) {
+        if (slot.equals(named.get(0))) pairedImages(form,task,d,named);
+      } else { if(task.equals("tts")) a.eyebrow(form,"本次参考音频 / 临时参考音频"); input(form,task,d,slot); }
     }
     if (GENERATION.contains(task) || task.equals("tts") || task.equals("segment") || studio && d.mode.equals("wan_refine")) {
       a.eyebrow(form,"PROMPT / 提示词");
@@ -175,7 +228,13 @@ final class MediaStudioSection {
       a.hint(form,"短片（≤73 帧）使用所选模型；长视频自动切换为 2× SPAN 流式增强，保留音轨。",MUTED);
     }
     if (task.equals("tts")) {
-      ui.edit(form,d.voice,"音色 / 语气描述（可选）",true,v -> d.voice=v);
+      if (d.cloneVoice) {
+        if (d.slots.get("audio")!=null && d.voiceId.isBlank())
+          ui.button(form,"存入音色素材库",()->editVoice(d,null,d.slots.get("audio"),d.audioName));
+        ui.edit(form,d.promptText,"参考音频原文（可选，填了克隆更稳）",true,v -> d.promptText=v);
+        ui.check(form,"我确认已获得该参考音色的使用授权",d.consent,v -> d.consent=v);
+        if (!a.app.hasToken("studio")) a.hint(form,"请在连接设置配置高级视频工坊密钥。",CORAL);
+      } else ui.edit(form,d.voice,"音色 / 语气描述（可选）",true,v -> d.voice=v);
       ui.edit(form,d.seed,"随机种子（可选）",false,v -> d.seed=v).setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
       a.hint(form,"朗读文本最多 500 字。",MUTED);
     }
@@ -190,6 +249,75 @@ final class MediaStudioSection {
   }
   static boolean hasDimensions(String task,String profile) {
     return GENERATION.contains(task) && !(task.equals("image_to_image") && (profile.equals("qwen") || profile.equals("zimage")));
+  }
+  private void selectVoice(Draft d, VoiceLibrary.Voice voice) {
+    if (d.voiceId.equals(voice.id())) {
+      d.slots.remove("audio");d.voiceId="";d.promptText="";
+    } else {
+      File file=a.app.voiceLibrary.audio(voice);
+      if (!file.isFile()) { a.toast("参考音频已不存在"); return; }
+      d.slots.put("audio",new MediaPayload.Slot(file,voice.mime()));
+      d.voiceId=voice.id();d.audioName=voice.name();d.promptText=voice.transcript();
+    }
+    d.consent=false;a.renderPreservingScroll();
+  }
+  private void voiceLibrary(LinearLayout form,Draft d) {
+    a.eyebrow(form,"音色素材库");
+    VoiceLibrary lib=a.app.voiceLibrary;
+    if (lib==null) { a.hint(form,a.app.voiceLibraryLoading?"正在加载音色…":"无法读取音色素材库",CORAL);return; }
+    actions(form,action("批量导入","批量导入参考音频",false,()->a.inputsUi.pickVoices()),
+        action("录制新音色","录制新音色",false,()->a.inputsUi.record(file->editVoice(d,null,new MediaPayload.Slot(file,"audio/wav"),"新音色"))));
+    for (VoiceLibrary.Voice v:lib.list()) {
+      LinearLayout card=mediaCard();
+      boolean selected=d.voiceId.equals(v.id());
+      card.addView(a.text(v.name()+(selected?" · 已选择":""),15,selected?MINT:INK,true));
+      a.hint(card,UiKit.bytes(v.size())+" · "+v.mime(),MUTED);
+      if (!v.transcript().isBlank()) a.hint(card,v.transcript().substring(0,Math.min(120,v.transcript().length())),MUTED);
+      File file=lib.audio(v);
+      if (file.isFile()) a.players.compactAudio(card,file);
+      actions(card,action(selected?"取消选择":"选择","选择参考音色 "+v.name(),false,()->selectVoice(d,v)),
+          action("编辑 / 改名","编辑音色 "+v.name(),false,()->editVoice(d,v,null,v.name())),
+          action("删除","删除音色 "+v.name(),true,()->UiKit.showModal(new android.app.AlertDialog.Builder(a)
+              .setTitle("删除音色？").setMessage(v.name()).setNegativeButton("取消",null).setPositiveButton("删除",(dialog,w)->{
+                a.app.io.execute(()->{
+                  try { lib.delete(v.id());a.runOnUiThread(()->{
+                    if(d.voiceId.equals(v.id())){d.slots.remove("audio");d.voiceId="";d.promptText="";d.consent=false;}
+                    a.renderPreservingScroll();
+                  }); } catch(Exception e) { a.runOnUiThread(()->a.toast("删除失败")); }
+                });
+              }))));
+      form.addView(card);a.gap(form,8);
+    }
+  }
+  private void editVoice(Draft d,VoiceLibrary.Voice old,MediaPayload.Slot audio,String defaultName) {
+    VoiceLibrary lib=a.app.voiceLibrary;
+    if(lib==null){a.toast("音色素材库不可用");return;}
+    LinearLayout content=a.vertical();a.pad(content,20);
+    a.eyebrow(content,"说话人名称");
+    EditText name=ui.edit(content,defaultName,"说话人名称",false,v->{});
+    a.eyebrow(content,"参考音频原文（可选）");
+    EditText transcript=ui.edit(content,old==null?(audio==d.slots.get("audio")?d.promptText:""):old.transcript(),"参考音频原文（可选）",true,v->{});
+    transcript.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(1000)});
+    android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(a).setTitle(old==null?"存入音色素材库":"编辑音色")
+        .setView(content).setNegativeButton("取消",null).setPositiveButton("保存",null).create();
+    dialog.setOnShowListener(v->dialog.getButton(-1).setOnClickListener(b->{
+      String n=name.getText().toString().trim(),t=transcript.getText().toString();
+      if(n.isEmpty()){name.setError("请输入音色名称");return;}
+      b.setEnabled(false);
+      a.app.io.execute(()->{
+        try {
+          VoiceLibrary.Voice saved=old==null?lib.add(n,t,audio.mime(),audio.file()):lib.edit(old.id(),n,t);
+          a.runOnUiThread(()->{
+            if(old==null||d.voiceId.equals(saved.id())){
+              d.slots.put("audio",new MediaPayload.Slot(lib.audio(saved),saved.mime()));
+              d.voiceId=saved.id();d.audioName=saved.name();d.promptText=saved.transcript();d.consent=false;
+            }
+            dialog.dismiss();a.renderPreservingScroll();
+          });
+        } catch(Exception e){a.runOnUiThread(()->{b.setEnabled(true);a.toast("保存音色失败，请检查音频格式和大小");});}
+      });
+    }));
+    UiKit.showModal(dialog);
   }
   void studioOptions(LinearLayout form,Draft d) {
     ui.chips(form,new String[]{"swap","refine","wan_refine","upscale"},
@@ -233,49 +361,197 @@ final class MediaStudioSection {
     ui.edit(form,d.frames,"自定义帧数",false,v -> d.frames=v).setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
     a.gap(form,12);
   }
-  void input(LinearLayout parent,String task,Draft d,String slot) {
-    String mime = slotMime(slot);
-    a.eyebrow(parent,slotLabel(slot));
-    MediaPayload.Slot value=d.slots.get(slot);
-    if (value!=null) {
-      if (mime.startsWith("image")) parent.addView(a.imageView(value.file(),600),new LinearLayout.LayoutParams(-1,a.dp(140)));
-      else if (mime.startsWith("video")) {
-        ImageView thumbnail=new ImageView(a);
-        thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        parent.addView(thumbnail,new LinearLayout.LayoutParams(-1,a.dp(136)));
-        TextView meta=a.text("读取视频信息…",12,MUTED,false); parent.addView(meta);
-        a.app.io.execute(() -> {
-          try {
-            MediaProcessor.VideoMeta m=MediaProcessor.probeVideo(a,value.file());
-            Bitmap bitmap=MediaProcessor.videoThumbnail(value.file(),480);
-            a.runOnUiThread(() -> { thumbnail.setImageBitmap(bitmap); meta.setText(VideoTrimDialog.description(m)); });
-          } catch(Exception e) { a.runOnUiThread(() -> meta.setText("无法读取视频信息")); }
-        });
-        ui.button(parent,"裁剪 / 压缩视频",() -> VideoTrimDialog.open(a, value.file(),task.equals("video.studio"),
-            f -> { d.slots.put(slot,new MediaPayload.Slot(f,"video/mp4")); a.renderPreservingScroll(); }));
-      } else a.players.audio(parent,value.file());
-      a.hint(parent,UiKit.bytes(value.file().length()),MUTED);
-      ui.button(parent,"移除素材",() -> {
-        if (slot.startsWith("ref")) {
-          int n=Integer.parseInt(slot.substring(3));
-          for (int i=n;i<6;i++) {
-            MediaPayload.Slot next=d.slots.remove("ref"+(i+1));
-            if(next==null) d.slots.remove("ref"+i); else d.slots.put("ref"+i,next);
-          }
-        } else d.slots.remove(slot);
-        d.consent=false;
-        a.renderPreservingScroll();
-      });
+  // Keep the compose pane's existing palette and use real 48dp controls even in dense rows.
+  LinearLayout mediaCard() {
+    LinearLayout card=a.vertical(); a.pad(card,8);
+    card.setBackground(a.shape(BG,12,true));
+    return card;
+  }
+  int formWidthDp() {
+    var dm=a.getResources().getDisplayMetrics();
+    return Math.min(680,(int)(dm.widthPixels/dm.density))-88;
+  }
+  TextView action(String title,String description,boolean danger,Runnable run) {
+    TextView button=a.text(title,13,danger?CORAL:INK,true);
+    button.setGravity(Gravity.CENTER);
+    button.setPadding(a.dp(5),0,a.dp(5),0);
+    button.setMinWidth(a.dp(48));
+    a.touch(button,0xff213643,8,run);
+    button.setContentDescription(description);
+    return button;
+  }
+  void actions(LinearLayout parent,TextView... buttons) {
+    LinearLayout row=a.horizontal();
+    for (int i=0;i<buttons.length;i++) {
+      LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,a.dp(48));
+      if (i>0) p.leftMargin=a.dp(4);
+      row.addView(buttons[i],p);
     }
-    ui.button(parent,value==null ? "选择 / 导入素材" : "替换素材",() -> a.inputsUi.sources(task,slot));
-    a.gap(parent,12);
+    parent.addView(row,new LinearLayout.LayoutParams(-1,-2));
+  }
+  void remove(Draft d,String slot) {
+    d.slots.remove(slot); d.consent=false; if(slot.equals("audio")){d.voiceId="";d.promptText="";} a.renderPreservingScroll();
+  }
+  void referenceSection(LinearLayout parent,String task,Draft d,List<String> keys) {
+    LinearLayout card=mediaCard(), header=a.horizontal();
+    List<String> filled=keys.stream().filter(d.slots::containsKey).toList();
+    TextView count=a.text("参考图 · "+filled.size()+" / "+keys.size(),13,INK,true);
+    header.addView(count,new LinearLayout.LayoutParams(0,-2,1));
+    TextView add=action("添加图片","批量添加参考图",false,() -> a.inputsUi.pickReferences(task));
+    TextView photo=action("拍照","拍摄参考图",false,() -> a.inputsUi.cameraReference(task));
+    add.setEnabled(filled.size()<keys.size()); photo.setEnabled(add.isEnabled());
+    if (!add.isEnabled()) {add.setAlpha(.45f); photo.setAlpha(.45f);}
+    header.addView(add,new LinearLayout.LayoutParams(-2,a.dp(48)));
+    LinearLayout.LayoutParams photoParams=new LinearLayout.LayoutParams(-2,a.dp(48));
+    photoParams.leftMargin=a.dp(4);header.addView(photo,photoParams);
+    card.addView(header);
+    card.addView(a.text("多选批量导入 · 也可从外部 App 分享",11,MUTED,false));
+    List<File> files=filled.stream().map(k -> d.slots.get(k).file()).toList();
+    int tileHeight=Math.max(56,Math.min(120,(formWidthDp()-16-12)/3));
+    for (int base=0;base<filled.size();base+=3) {
+      a.gap(card,8);
+      LinearLayout row=a.horizontal(); row.setGravity(Gravity.TOP);
+      for (int col=0;col<3;col++) {
+        int index=base+col;
+        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(0,-2,1);
+        if (col>0) params.leftMargin=a.dp(6);
+        if (index>=filled.size()) {row.addView(new View(a),params);continue;}
+        String slot=filled.get(index); MediaPayload.Slot value=d.slots.get(slot);
+        LinearLayout tile=a.vertical();
+        tile.setBackground(a.shape(SURFACE,10,true));
+        LinearLayout tileHeader=a.horizontal();
+        ImageView image=a.imageView(value.file(),480);
+        image.setContentDescription("全屏查看参考图 "+(index+1));
+        image.setOnClickListener(v -> a.showImages(files,index));
+        TextView number=a.text("#"+(index+1),11,INK,true);
+        number.setPadding(a.dp(4),0,0,0);
+        tileHeader.addView(number,new LinearLayout.LayoutParams(0,-2,1));
+        TextView clear=action("×","移除参考图 "+(index+1),true,() -> {
+          removeReference(task,d,slot);a.renderPreservingScroll();
+        });
+        tileHeader.addView(clear,new LinearLayout.LayoutParams(a.dp(48),a.dp(48)));
+        tile.addView(tileHeader);
+        tile.addView(image,new LinearLayout.LayoutParams(-1,a.dp(tileHeight)));
+        TextView size=a.text(UiKit.bytes(value.file().length()),11,MUTED,false);
+        size.setGravity(Gravity.CENTER);size.setSingleLine(true);size.setEllipsize(TextUtils.TruncateAt.END);
+        tile.addView(size);
+        tile.addView(action("替换","替换参考图 "+(index+1),false,() -> a.inputsUi.sources(task,slot)),
+            new LinearLayout.LayoutParams(-1,a.dp(48)));
+        row.addView(tile,params);
+      }
+      card.addView(row,new LinearLayout.LayoutParams(-1,-2));
+    }
+    parent.addView(card,new LinearLayout.LayoutParams(-1,-2));a.gap(parent,10);
+  }
+  void pairedImages(LinearLayout parent,String task,Draft d,List<String> slots) {
+    for (int base=0;base<slots.size();base+=2) {
+      LinearLayout row=a.horizontal(); row.setGravity(Gravity.TOP);
+      for (int i=base;i<Math.min(base+2,slots.size());i++) {
+        String slot=slots.get(i);
+        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-2,1);
+        if(i>base)p.leftMargin=a.dp(8);
+        row.addView(imageCard(task,d,slot,true),p);
+      }
+      parent.addView(row,new LinearLayout.LayoutParams(-1,-2));a.gap(parent,10);
+    }
+  }
+  LinearLayout imageCard(String task,Draft d,String slot,boolean paired) {
+    LinearLayout card=mediaCard();
+    if (paired) a.pad(card,6);
+    MediaPayload.Slot value=d.slots.get(slot);
+    String name=slotLabel(slot);
+    TextView title=a.text(name,13,INK,true);
+    if (value==null) {
+      card.addView(title);
+      actions(card,action("添加","添加"+name,false,() -> a.inputsUi.sources(task,slot)));
+      return card;
+    }
+    ImageView image=a.imageView(value.file(),480);
+    TextView size=a.text(UiKit.bytes(value.file().length()),12,MUTED,false);
+    if (paired) {
+      card.addView(title); a.gap(card,4);
+      LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(a.dp(76),a.dp(76));
+      p.gravity=Gravity.CENTER_HORIZONTAL;
+      card.addView(image,p); card.addView(size);
+      actions(card,action("替换","替换"+name,false,() -> a.inputsUi.sources(task,slot)),
+          action("移除","移除"+name,true,() -> remove(d,slot)));
+    } else {
+      LinearLayout row=a.horizontal(), info=a.vertical();
+      row.addView(image,new LinearLayout.LayoutParams(a.dp(76),a.dp(76)));
+      LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-2,1);p.leftMargin=a.dp(8);
+      info.addView(title);info.addView(size);
+      actions(info,action("替换","替换"+name,false,() -> a.inputsUi.sources(task,slot)),
+          action("移除","移除"+name,true,() -> remove(d,slot)));
+      row.addView(info,p);card.addView(row);
+    }
+    return card;
+  }
+  void input(LinearLayout parent,String task,Draft d,String slot) {
+    String mime=slotMime(slot),name=slotLabel(slot);
+    if (mime.startsWith("image")) {
+      parent.addView(imageCard(task,d,slot,false),new LinearLayout.LayoutParams(-1,-2));a.gap(parent,10);return;
+    }
+    MediaPayload.Slot value=d.slots.get(slot);
+    LinearLayout card=mediaCard();
+    TextView title=a.text(name,13,INK,true);
+    if (value==null) {
+      LinearLayout row=a.horizontal();
+      row.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+      row.addView(action("选择 / 导入","选择 / 导入"+name,false,() -> a.inputsUi.sources(task,slot)));
+      card.addView(row);
+    } else if (mime.startsWith("video")) {
+      LinearLayout row=a.horizontal(), info=a.vertical();
+      ImageView thumbnail=new ImageView(a);
+      thumbnail.setBackground(a.shape(0xff0b171f,10,false));thumbnail.setClipToOutline(true);
+      thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
+      thumbnail.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+      row.addView(thumbnail,new LinearLayout.LayoutParams(a.dp(92),a.dp(92)));
+      info.addView(title);
+      TextView meta=a.text("读取视频信息… · "+UiKit.bytes(value.file().length()),12,MUTED,false); info.addView(meta);
+      var limits=MediaProtocol.videoLimits(a.app.mediaCatalog,task.equals("video.studio")?d.mode:null);
+      a.app.io.execute(() -> {
+        try {
+          MediaProcessor.VideoMeta m=MediaProcessor.probeVideo(a,value.file());
+          Bitmap bitmap=MediaProcessor.videoThumbnail(value.file(),480);
+          a.runOnUiThread(() -> {
+            thumbnail.setImageBitmap(bitmap);
+            meta.setText(String.format(Locale.ROOT,"%d×%d · %.1fs · %s",m.width(),m.height(),m.durationMs()/1000d,UiKit.bytes(m.sizeBytes())));
+            if (m.durationMs()>limits.durationMs() || m.estimatedFrames()>limits.frames() ||
+                (long)m.width()*m.height()>limits.pixels() || Math.max(m.width(),m.height())>limits.edge() ||
+                m.sizeBytes()>MediaPayload.MAX_VIDEO) {
+              meta.setTextColor(CORAL);
+              meta.append(" · 建议裁剪 / 压缩");
+            }
+          });
+        } catch(Exception e) { a.runOnUiThread(() -> meta.setText(String.format(Locale.ROOT,"无法读取视频信息 · %s",UiKit.bytes(value.file().length())))); }
+      });
+      TextView trim=action("裁剪","裁剪 / 压缩视频",false,() -> VideoTrimDialog.open(a,value.file(),
+          MediaProtocol.videoLimits(a.app.mediaCatalog,task.equals("video.studio")?d.mode:null),
+          f -> { d.slots.put(slot,new MediaPayload.Slot(f,"video/mp4"));d.consent=false;a.renderPreservingScroll(); }));
+      TextView replace=action("替换","替换"+name,false,() -> a.inputsUi.sources(task,slot));
+      TextView clear=action("移除","移除"+name,true,() -> remove(d,slot));
+      // Very narrow phones keep all three touch targets in one row below the preview.
+      boolean inline=formWidthDp()>=16+92+8+3*48+2*4;
+      if (inline) actions(info,trim,replace,clear);
+      LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-2,1);p.leftMargin=a.dp(8);
+      row.addView(info,p);card.addView(row);
+      if (!inline) {a.gap(card,4);actions(card,trim,replace,clear);}
+    } else {
+      card.addView(title);a.players.audio(card,value.file());
+      card.addView(a.text(UiKit.bytes(value.file().length()),12,MUTED,false));
+      actions(card,action("替换","替换"+name,false,() -> a.inputsUi.sources(task,slot)),
+          action("移除","移除"+name,true,() -> remove(d,slot)));
+    }
+    parent.addView(card,new LinearLayout.LayoutParams(-1,-2));a.gap(parent,10);
   }
   void submit(String task,Draft d) {
-    boolean studio=task.equals("video.studio");
+    boolean clone=task.equals("tts") && d.cloneVoice;
+    boolean studio=task.equals("video.studio") || clone;
     if (a.app.preview) { a.toast("请退出界面预览后提交真实任务"); return; }
     if (studio && (!d.consent || !a.app.hasToken("studio"))) { a.toast("请确认素材授权并配置高级视频工坊密钥"); return; }
     if (!studio && !a.app.hasToken("media")) { a.toast("请先配置媒体工坊密钥"); return; }
     if (!studio && d.profile.isBlank()) { a.toast("请选择模型"); return; }
+    if(clone && d.promptText.length()>1000){a.toast("参考音频原文最多 1000 字");return;}
     if (task.equals("tts") && d.prompt.length()>500) { a.toast("朗读文本最多 500 字"); return; }
     for (String slot:required(task,d)) if(!d.slots.containsKey(slot)) { a.toast("请添加"+slotLabel(slot)); return; }
     if ((GENERATION.contains(task) || task.equals("tts") || task.equals("segment") || studio && d.mode.equals("wan_refine")) && d.prompt.isBlank()) {
@@ -283,7 +559,10 @@ final class MediaStudioSection {
     }
     JSONObject job=new JSONObject();
     try {
-      if (studio) {
+      if (clone) {
+        job.put("task","audio.clone").put("consent",true);
+        if(!d.promptText.isBlank()) job.put("prompt_text",d.promptText);
+      } else if (studio) {
         job.put("task","video.studio").put("mode",d.mode).put("algorithm",d.algorithm).put("variant",d.variant)
            .put("consent",true).put("upscale",d.upscale || d.mode.equals("upscale"));
       } else job.put("capability",task).put("profile",d.profile);
@@ -304,69 +583,15 @@ final class MediaStudioSection {
           job.put("active_frames",n);
         }
       }
-      if(task.equals("tts") && !d.voice.isBlank()) job.put("voice",d.voice);
+      if(task.equals("tts") && !clone && !d.voice.isBlank()) job.put("voice",d.voice);
     } catch(Exception e) { a.toast("请检查尺寸、帧数和随机种子"); return; }
     Map<String,MediaPayload.Slot> snapshot=new LinkedHashMap<>();
     for(String slot:allowed(task,d)) if(d.slots.containsKey(slot)) snapshot.put(slot,d.slots.get(slot));
     boolean upscale=GENERATION.contains(task)&&d.upscale;
     String upscaleMode=d.upscaleMode;
-    String endpoint=a.app.mediaBase;
-    a.mediaPreparing=true; a.renderPreservingScroll();
-    a.app.io.execute(() -> {
-      Map<String,MediaPayload.Slot> prepared=new LinkedHashMap<>();
-      List<File> temp=new ArrayList<>();
-      try {
-        int imageCount=(int)snapshot.values().stream().filter(x->x.mime().startsWith("image/")).count();
-        int videoCount=(int)snapshot.values().stream().filter(x->x.mime().startsWith("video/")).count();
-        for(var entry:snapshot.entrySet()) {
-          MediaPayload.Slot value=entry.getValue();
-          if(value.mime().startsWith("image/")) {
-            File dst=File.createTempFile("prepared-",".jpg",a.getCacheDir()); temp.add(dst);
-            MediaProcessor.prepareImageForMedia(a,value.file(),studio?MediaProcessor.STUDIO_PIXELS:MediaProcessor.MEDIA_PIXELS,
-                MediaProcessor.MEDIA_EDGE,dst);
-            prepared.put(entry.getKey(),new MediaPayload.Slot(dst,"image/jpeg"));
-          } else if(value.mime().startsWith("video/")) {
-            MediaProcessor.VideoMeta meta=MediaProcessor.probeVideo(a,value.file());
-            if(studio && meta.durationMs()>20000) throw new IOException("请先裁剪视频至 20 秒以内");
-            File dst=File.createTempFile("prepared-",".mp4",a.getCacheDir()); temp.add(dst);
-            long budget=Math.max(8, (40L-Math.min(24,imageCount*4))/Math.max(1,videoCount))*1048576;
-            MediaProcessor.prepareVideo(a,value.file(),0,0,studio?2_073_600:1_250_000,studio?600:250,budget,dst);
-            prepared.put(entry.getKey(),new MediaPayload.Slot(dst,"video/mp4"));
-          } else prepared.put(entry.getKey(),value);
-        }
-        long total=prepared.values().stream().mapToLong(x->x.file().length()).sum();
-        if(total>46L*1048576) throw new IOException("素材合计过大，请缩短视频或减少图片");
-        a.runOnUiThread(() -> {
-          a.mediaPreparing=false;
-          if(a.isDestroyed() || !endpoint.equals(a.app.mediaBase) || a.app.active!=null || a.app.submitting) {
-            temp.forEach(File::delete);
-            a.toast("连接或任务状态已变化，请重新提交");
-            a.renderPreservingScroll();
-            return;
-          }
-          PrismApp.Listener cleanup = new PrismApp.Listener() {
-            @Override public void changed(String event) {
-              if ("job".equals(event) && !a.app.submitting) {
-                a.app.listeners.remove(this);
-                a.app.io.execute(() -> temp.forEach(File::delete));
-              }
-            }
-          };
-          a.app.listeners.add(cleanup);
-          a.launchGateway(() -> {
-            if(studio) a.app.submitStudioJob(job,prepared); else a.app.submitMediaJob(job,prepared,upscale,upscaleMode);
-          });
-          if (!a.app.submitting) {
-            a.app.listeners.remove(cleanup);
-            a.app.io.execute(() -> temp.forEach(File::delete));
-          }
-          if(studio) d.consent=false;
-          a.renderPreservingScroll();
-        });
-      } catch(Exception e) {
-        temp.forEach(File::delete);
-        a.runOnUiThread(() -> { a.mediaPreparing=false; a.toast("素材处理失败，请缩短视频或减少素材后重试"); a.renderPreservingScroll(); });
-      }
-    });
+    var limits=MediaProtocol.videoLimits(a.app.mediaCatalog,studio?d.mode:null);
+    long binaryBudget=Math.min(MediaPayload.MAX_BINARY,MediaProtocol.maxBodyBytes(a.app.mediaCatalog)*3/4-1024);
+    a.launchGateway(() -> a.app.submitPreparedMediaJob(job,snapshot,studio,upscale,upscaleMode,limits,binaryBudget));
+    if(studio && a.app.submitting) d.consent=false;
   }
 }

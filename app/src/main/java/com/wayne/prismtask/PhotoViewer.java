@@ -40,7 +40,7 @@ final class PhotoViewer extends Dialog {
     super.onCreate(state);
     frame = new FrameLayout(host);
     frame.setBackgroundColor(BG);
-    image = new ZoomImage(host, this::toggleChrome, this::move);
+    image = new ZoomImage(host, this::toggleChrome, this::move, this::dismiss);
     image.setContentDescription("全屏图片；双指缩放、拖动，双击放大或复位，放大后单击复位");
     frame.addView(image, new FrameLayout.LayoutParams(-1, -1));
 
@@ -66,7 +66,7 @@ final class PhotoViewer extends Dialog {
     previous = action("上一张", () -> move(-1));
     next = action("下一张", () -> move(1));
     gallery.addView(previous, new LinearLayout.LayoutParams(0, host.dp(48), 1));
-    TextView help = host.text("双指缩放 · 拖动\n双击放大/复位 · 单击放大图复位", 10, MUTED, false);
+    TextView help = host.text("点击空白处关闭 · 双指缩放\n双击放大/复位 · 单击放大图复位", 10, MUTED, false);
     help.setGravity(Gravity.CENTER);
     gallery.addView(help, new LinearLayout.LayoutParams(0, -2, 3));
     gallery.addView(next, new LinearLayout.LayoutParams(0, host.dp(48), 1));
@@ -202,7 +202,7 @@ final class PhotoViewer extends Dialog {
     int rotation;
     boolean multiTouch;
 
-    ZoomImage(Context context, Runnable toggleChrome, Consumer<Integer> swipe) {
+    ZoomImage(Context context, Runnable toggleChrome, Consumer<Integer> swipe, Runnable onDismiss) {
       super(context);
       setClickable(true);
       setFocusable(true);
@@ -237,7 +237,15 @@ final class PhotoViewer extends Dialog {
 
                 @Override
                 public boolean onSingleTapConfirmed(MotionEvent event) {
-                  performClick();
+                  float left = (float) transform.x, top = (float) transform.y;
+                  float dispW = (float) (transform.imageWidth * transform.scale);
+                  float dispH = (float) (transform.imageHeight * transform.scale);
+                  if (!transform.zoomed() && bitmap != null && !UiRules.isInsideRect(
+                      event.getX(), event.getY(), left, top, left + dispW, top + dispH)) {
+                    onDismiss.run();
+                  } else {
+                    performClick(); // Reset zoom or toggle chrome, including accessibility clicks.
+                  }
                   return true;
                 }
 

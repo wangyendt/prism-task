@@ -13,6 +13,46 @@ public class WorkflowProtocolTest {
   private final DirectorCharacter rainbow = new DirectorCharacter("dash", "Rainbow Dash", new File("dash.jpg"), "lib-dash");
   private final List<DirectorCharacter> characters = List.of(chase, rainbow);
 
+  @Test public void ipRosterParsesEmbeddedJsonDeduplicatesAndCaps() throws Exception {
+    String raw = "{\"ip\":\"Pony\",\"style\":\"3D\",\"characters\":["
+        + "{\"name\":\"Rainbow Dash\",\"role\":\"pilot\",\"appearance\":\"blue {coat}\"},"
+        + "{\"name\":\" Ｒａｉｎｂｏｗ dash \",\"appearance\":\"duplicate\"},{\"name\":\"Twilight\",\"appearance\":\"purple\"},{}]}";
+    for (String input : List.of(raw, "prose {bad}\n```json\n" + raw + "\n```")) {
+      IpRoster roster = parseIpRoster(input);
+      assertTrue(roster.structured()); assertEquals("Pony", roster.ip()); assertEquals("3D", roster.style());
+      assertEquals(2, roster.characters().size());
+      IpCandidate first = roster.characters().get(0);
+      assertEquals("Rainbow Dash", first.name); assertEquals("pilot", first.role); assertEquals("blue {coat}", first.appearance);
+      assertTrue(first.selected); assertNotEquals(first.id, roster.characters().get(1).id);
+    }
+    IpRoster fallback = parseIpRoster("1. 阿奇：蓝色制服\n2、毛毛: 红色帽子\n3. 阿奇: 重复");
+    assertFalse(fallback.structured()); assertEquals(2, fallback.characters().size());
+    assertEquals("毛毛", fallback.characters().get(1).name);
+    assertEquals("红色帽子", fallback.characters().get(1).appearance);
+    JSONArray many = new JSONArray();
+    for (int i = 0; i < 20; i++) many.put(new JSONObject().put("name", "Hero " + i));
+    assertEquals(12, parseIpRoster(new JSONObject().put("characters", many).toString()).characters().size());
+    assertTrue(parseIpRoster("").characters().isEmpty());
+  }
+
+  @Test public void ipDiscoveryAndSheetPromptsSpecifyIdentityLayoutAndCount() {
+    String roster = ipRosterPrompt("汪汪队", "3D 动画", 6);
+    for (String term : List.of("汪汪队", "3D 动画", "6 位", "\"characters\"", "\"role\"", "\"appearance\"", "JSON"))
+      assertTrue(term, roster.contains(term));
+    assertTrue(ipRosterPrompt("IP", "", 0).contains("4–8"));
+    for (String style : List.of("single", "turnaround", "expressions")) {
+      String prompt = buildIpCharacterPrompt("Pony", "Rainbow", "blue", style, false);
+      assertTrue(prompt.contains("Rainbow")); assertTrue(prompt.contains("无文字")); assertFalse(prompt.contains("唯一身份依据"));
+      switch (style) {
+        case "single" -> assertTrue(prompt.contains("单角色全身"));
+        case "turnaround" -> { assertTrue(prompt.contains("侧面")); assertTrue(prompt.contains("背面")); }
+        case "expressions" -> { assertTrue(prompt.contains("2×3")); assertTrue(prompt.contains("大笑")); }
+      }
+      String ref = buildIpCharacterPrompt("Pony", "Rainbow", "blue", style, true);
+      assertTrue(ref.startsWith(prompt)); assertTrue(ref.contains("唯一身份依据")); assertTrue(ref.contains("面部特征"));
+    }
+  }
+
   @Test public void snapsAndPlansClosestValidTotals() {
     assertEquals(39, snapH3Frames(Integer.MIN_VALUE));
     assertEquals(243, snapH3Frames(Integer.MAX_VALUE));
@@ -22,16 +62,31 @@ public class WorkflowProtocolTest {
     for (int sec : new int[]{5, 10, 15, 20}) {
       for (int count = 0; count <= 6; count++) {
         List<Integer> plan = planShotFrames(sec, count);
-        assertTrue(plan.size() >= 1 && plan.size() <= 6);
+        assertTrue(plan.size() >= 1 && plan.size() <= 120);
         if (count > 0) assertEquals(count, plan.size());
         assertTrue(MediaProtocol.validDirectorFrames(plan.stream().mapToInt(Integer::intValue).toArray()));
         int total = plan.stream().mapToInt(Integer::intValue).sum();
         int best = Integer.MAX_VALUE;
-        for (int k = count == 0 ? 1 : count; k <= (count == 0 ? 6 : count); k++)
-          for (int n = 0; n <= 12*k && 39*k+17*n <= 500; n++) best = Math.min(best, Math.abs(sec*24-39*k-17*n));
+        for (int k = count == 0 ? 1 : count; k <= (count == 0 ? 120 : count); k++)
+          for (int n = 0; n <= 12*k && 39*k+17*n <= 14400; n++) best = Math.min(best, Math.abs(sec*24-39*k-17*n));
         assertEquals(best, Math.abs(sec*24-total));
       }
     }
+  }
+
+  @Test public void tenMinuteDirectorUsesLongShotsAndFullBudget() throws Exception {
+    List<Integer> auto = planShotFrames(600,0);
+    int total=auto.stream().mapToInt(Integer::intValue).sum();
+    assertTrue(auto.size()>=59 && auto.size()<=70);
+    assertTrue(total>=14380 && total<=14400);
+    assertTrue(auto.stream().allMatch(MediaProtocol::validH3Frames));
+    List<Integer> full=planShotFrames(600,120);
+    assertEquals(120,full.size());
+    assertTrue(MediaProtocol.validDirectorFrames(full.stream().mapToInt(Integer::intValue).toArray()));
+    List<DirectorShot> scenes=full.stream().map(f->new DirectorShot("scene",f,List.of())).toList();
+    assertEquals(120,buildDirectorJob(List.of(),scenes,832,480,null).getJSONArray("shots").length());
+    assertEquals(14400,planShotFrames(600,75).stream().mapToInt(Integer::intValue).sum());
+    assertFalse(MediaProtocol.validDirectorFrames(java.util.stream.IntStream.generate(()->39).limit(121).toArray()));
   }
 
   @Test public void promptBuildersIncludeVisualGuidanceAndBudget() {
@@ -39,7 +94,7 @@ public class WorkflowProtocolTest {
     String director = buildDirectorScriptPrompt("Island " + forbidden, characters, 20, 4, "animation");
     String kids = buildKidsExpansionPrompt("汪汪队和小马宝莉一起探险", characters, 10, "明快");
     for (String prompt : List.of(director, kids)) {
-      for (String value : List.of("Chase", "Rainbow Dash", "<Picture 1>", "<Picture 2>", "5+17n", "500", "\"shots\"", "\"characters\""))
+      for (String value : List.of("Chase", "Rainbow Dash", "<Picture 1>", "<Picture 2>", "5+17n", "14400", "\"shots\"", "\"characters\""))
         assertTrue(value, prompt.contains(value));
       assertFalse(prompt.contains(forbidden));
     }
@@ -65,12 +120,12 @@ public class WorkflowProtocolTest {
 
   @Test public void capsExcessiveFramesAndShotCount() throws Exception {
     JSONArray shots = new JSONArray();
-    for (int i = 0; i < 9; i++) shots.put(new JSONObject().put("prompt", "scene " + i).put("frames", 250));
+    for (int i = 0; i < 125; i++) shots.put(new JSONObject().put("prompt", "scene " + i).put("frames", 250));
     ParsedScript result = parseGeneratedScript(new JSONObject().put("shots", shots).toString(), characters, 20);
     assertTrue(result.structured());
-    assertEquals(6, result.shots().size());
+    assertEquals(120, result.shots().size());
     assertTrue(MediaProtocol.validDirectorFrames(result.shots().stream().mapToInt(DirectorShot::frames).toArray()));
-    assertTrue(totalFrames(result.shots()) > 483);
+    assertTrue(totalFrames(result.shots()) > 14383);
   }
 
   @Test public void plainTextFallbackAndEmptyResult() {
@@ -109,7 +164,7 @@ public class WorkflowProtocolTest {
     assertThrows(IllegalArgumentException.class, () -> buildDirectorJob(characters,valid,1536,1536,null));
     assertThrows(IllegalArgumentException.class, () -> buildDirectorJob(List.of(),valid,832,480,null));
     assertThrows(IllegalArgumentException.class, () -> buildDirectorJob(characters,List.of(new DirectorShot("scene",40,List.of())),832,480,null));
-    assertThrows(IllegalArgumentException.class, () -> buildDirectorJob(characters,Collections.nCopies(3,new DirectorShot("scene",243,List.of())),832,480,null));
+    assertThrows(IllegalArgumentException.class, () -> buildDirectorJob(characters,Collections.nCopies(60,new DirectorShot("scene",243,List.of())),832,480,null));
     assertThrows(IllegalArgumentException.class, () -> buildDirectorJob(characters,List.of(),832,480,null));
     assertThrows(IllegalArgumentException.class, () -> buildDirectorJob(Collections.nCopies(9,chase),valid,832,480,null));
     assertThrows(IllegalArgumentException.class, () -> buildDirectorJob(List.of(chase,chase),valid,832,480,null));

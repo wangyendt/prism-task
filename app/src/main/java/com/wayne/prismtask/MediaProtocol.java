@@ -6,6 +6,60 @@ import org.json.*;
 /** Wire contract for the media gateway. Raw catalog metadata is not presentation text. */
 public final class MediaProtocol {
   private MediaProtocol() {}
+  /** Deep copy only replay data, never bearer fields or previous Studio consent. */
+  static JSONObject replaySnapshot(JSONObject source, Collection<String> secrets) throws JSONException {
+    return (JSONObject) replayValue(source, secrets);
+  }
+
+  private static Object replayValue(Object value, Collection<String> secrets) throws JSONException {
+    if (value instanceof JSONObject object) {
+      JSONObject copy = new JSONObject();
+      for (Iterator<String> it = object.keys(); it.hasNext();) {
+        String key = it.next();
+        String normalized = key.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
+        if (Set.of("token", "authorization", "credential", "credentials", "password", "apikey",
+            "secret", "secretkey", "clientsecret", "accesskey", "accesstoken", "refreshtoken", "bearertoken", "codextoken", "mediatoken",
+            "studiotoken", "llmtoken", "consent").contains(normalized)) continue;
+        copy.put(key, replayValue(object.get(key), secrets));
+      }
+      return copy;
+    }
+    if (value instanceof JSONArray array) {
+      JSONArray copy = new JSONArray();
+      for (int i = 0; i < array.length(); i++) copy.put(replayValue(array.get(i), secrets));
+      return copy;
+    }
+    if (value instanceof String text) {
+      for (String secret : secrets)
+        if (!secret.isEmpty() && (secret.length() >= 8 || text.equals(secret))) text = text.replace(secret, "••••");
+      return text;
+    }
+    return value;
+  }
+
+  public static final long DEFAULT_STUDIO_SECONDS = 300;
+  public static final int STUDIO_MAX_FRAMES = 9000;
+  public record VideoLimits(long durationMs, int frames, int pixels, int edge) {}
+
+  private static long catalogLimit(MediaCatalog catalog, String name, long fallback) {
+    JSONObject limits = catalog == null ? null : catalog.raw().optJSONObject("limits");
+    long value = limits == null ? fallback : limits.optLong(name, fallback);
+    return value > 0 ? value : fallback;
+  }
+
+  public static long maxBodyBytes(MediaCatalog catalog) {
+    return Math.min(MediaPayload.MAX_BODY, catalogLimit(catalog, "max_body_bytes", MediaPayload.MAX_BODY));
+  }
+
+  /** A null mode denotes ordinary diffusion video; Wan retains its short input budget. */
+  public static VideoLimits videoLimits(MediaCatalog catalog, String studioMode) {
+    if ("wan_refine".equals(studioMode)) return new VideoLimits(20_000, 480, 2_073_600, 2048);
+    if ("swap".equals(studioMode) || "refine".equals(studioMode) || "upscale".equals(studioMode)) {
+      long seconds = Math.min(DEFAULT_STUDIO_SECONDS, catalogLimit(catalog, "studio_max_seconds", DEFAULT_STUDIO_SECONDS));
+      return new VideoLimits(seconds * 1000, STUDIO_MAX_FRAMES, 2_073_600, 2048);
+    }
+    return new VideoLimits((250_000 + 23) / 24, 250, 1_250_000, 2048);
+  }
   public record MediaCatalog(String version, Map<String, JSONObject> tasks,
       Map<String, Map<String, String>> routes, JSONObject aliases, JSONObject quality,
       JSONObject studio, JSONObject llm, List<String> upscaleModes, boolean extractorReady,
@@ -65,12 +119,41 @@ public final class MediaProtocol {
     return new LlmCatalog(List.copyOf(models), raw.optString("updatedAt"), raw);
   }
 
+  public static boolean available(LlmModel model) {
+    return model.ready() && model.runnable();
+  }
+
+  public static String gpuLabel(LlmModel model) {
+    return model.gpusRequired() <= 1 ? "单卡起步 · 多卡自动加速" :
+        "至少 " + model.gpusRequired() + " 卡 · 自动多卡并行";
+  }
+
+  public static String llmStatusLabel(LlmModel model) {
+    return !model.ready() ? "下载中 / 未下载" :
+        model.runnable() ? "已就绪" : "可用卡数不足";
+  }
+
+  public static String selectLlmModel(LlmCatalog catalog, String selected) {
+    if (catalog == null) return "";
+    if (catalog.models().stream().anyMatch(m -> m.id().equals(selected) && available(m))) return selected;
+    return catalog.models().stream().filter(MediaProtocol::available).map(LlmModel::id).findFirst().orElse("");
+  }
+
+  public static String parallelGpuLabel(JSONObject result, JSONObject meta) {
+    JSONArray gpus = result == null ? null : result.optJSONArray("gpus");
+    if (gpus == null || gpus.length() == 0) gpus = meta == null ? null : meta.optJSONArray("gpus");
+    return gpus == null || gpus.length() == 0 ? "" : "并行 " + gpus.length() + " 卡";
+  }
+
   public static boolean terminal(String status) {
     return "completed".equals(status) || "failed".equals(status) || "cancelled".equals(status);
   }
 
   public static String stageLabel(String stage) {
     return switch (stage == null ? "" : stage) {
+      case "准备素材", "上传中", "正在下载结果", "上传失败", "下载失败", "上传中断" -> stage;
+      case "uploading" -> "上传中";
+      case "downloading" -> "正在下载结果";
       case "queued" -> "等待处理";
       case "running", "generating", "inference", "media", "studio", "llm" -> "正在处理";
       case "extract", "extracting" -> "正在提取视频";
@@ -98,6 +181,14 @@ public final class MediaProtocol {
   }
 
   public static JSONObject studioJob(JSONObject job) throws JSONException {
+    if ("audio.clone".equals(job.optString("task"))) {
+      Object prompt = job.opt("prompt"), transcript = job.opt("prompt_text");
+      if (!Boolean.TRUE.equals(job.opt("consent")) || !(prompt instanceof String text) || text.isBlank() || text.length() > 500
+          || job.has("prompt_text") && (!(transcript instanceof String t) || t.length() > 1000)
+          || job.has("seed") && !(job.opt("seed") instanceof Integer || job.opt("seed") instanceof Long))
+        throw new IllegalArgumentException("请检查参考音频、原文、朗读文本及素材授权");
+      return envelope("studio", job);
+    }
     if (!"video.studio".equals(job.optString("task")) || !Boolean.TRUE.equals(job.opt("consent"))
         || !Set.of("swap", "refine", "wan_refine", "upscale").contains(job.optString("mode")))
       throw new IllegalArgumentException("请选择高级视频工坊模式，并确认素材授权");
@@ -111,6 +202,7 @@ public final class MediaProtocol {
 
   public static JSONObject llmJob(String profile, String prompt, int maxTokens,
       String systemPrompt, boolean thinking) throws JSONException {
+    if (!Set.of(512,1024,2048,4096,8192,16384).contains(maxTokens)) throw new IllegalArgumentException("生成长度无效");
     JSONObject job = new JSONObject().put("profile", profile).put("prompt", prompt)
         .put("max_tokens", maxTokens).put("enable_thinking", thinking);
     if (systemPrompt != null) job.put("system_prompt", systemPrompt);
@@ -129,21 +221,32 @@ public final class MediaProtocol {
     return frames >= 41 && frames <= (replacement ? 81 : 177) && (frames - 1) % 4 == 0;
   }
   public static boolean validDirectorFrames(int... frames) {
-    if (frames.length == 0 || frames.length > 6) return false;
+    if (frames.length == 0 || frames.length > WorkflowProtocol.MAX_DIRECTOR_SHOTS) return false;
     int total = 0;
     for (int n : frames) {
       if (!validH3Frames(n)) return false;
       total += n;
     }
-    return total <= 500;
+    return total <= WorkflowProtocol.MAX_DIRECTOR_FRAMES;
   }
   public static boolean validDimensions(int width, int height) {
     return width >= 320 && height >= 320 && width <= 1536 && height <= 1536
         && width % 32 == 0 && height % 32 == 0 && (long) width * height <= 1_250_000;
   }
 
+  static boolean isStudioError(String code) {
+    return code != null && Set.of("REF_NO_FACE", "REF_MULTIPLE_FACES", "REF_OVERSIZE",
+        "VIDEO_NO_FACE", "VIDEO_LIMIT", "OUTPUT_LIMIT").contains(code);
+  }
+
   public static String describeError(String code) {
     return switch (code == null ? "" : code.toUpperCase(Locale.ROOT)) {
+      case "REF_NO_FACE" -> "参考图未检测到清晰人脸，请更换正面清晰单人照";
+      case "REF_MULTIPLE_FACES" -> "参考图检测到多张人脸，请使用单人参考照";
+      case "REF_OVERSIZE" -> "参考图分辨率超过 800 万像素上限，请压缩后重试";
+      case "VIDEO_NO_FACE" -> "视频中未检测到可用人脸，请检查源视频画面";
+      case "VIDEO_LIMIT" -> "视频超过允许的分辨率、帧数或时长限制，请先裁剪压缩";
+      case "OUTPUT_LIMIT" -> "成片体积超过网关上限，请缩短时长或关闭超清后重试";
       case "UNAUTHORIZED" -> "凭证无效，请更新连接设置";
       case "WRONG_CREDENTIAL" -> "凭证权限不匹配，请检查媒体或高级视频工坊凭证";
       case "JOB_NOT_FOUND", "ARTIFACT_NOT_FOUND", "NOT_FOUND" -> "任务或产物不存在或已过期";

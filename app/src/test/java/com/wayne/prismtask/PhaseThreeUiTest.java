@@ -16,12 +16,19 @@ public class PhaseThreeUiTest {
     assertFalse(UiRules.hasDouyinUrl("https://example.org/douyin.com/"));
     assertFalse(UiRules.hasDouyinUrl(null));
   }
-  @Test public void trimBoundsAreClampedAndStudioIsAtMostTwentySeconds() {
-    assertEquals(new UiRules.Trim(0, 5000), UiRules.trim(5000, -5, 99999, false));
-    assertEquals(new UiRules.Trim(4900, 5000), UiRules.trim(5000, 5000, 0, false));
-    assertEquals(new UiRules.Trim(10000, 30000), UiRules.trim(80000, 10000, 78000, true));
-    assertEquals(new UiRules.Trim(0, 50), UiRules.trim(50, 100, -1, true));
-    assertThrows(IllegalArgumentException.class, () -> UiRules.trim(0, 0, 0, false));
+  @Test public void trimBoundsAreClampedByMode() {
+    long normal=MediaProtocol.videoLimits(null,null).durationMs();
+    long wan=MediaProtocol.videoLimits(null,"wan_refine").durationMs();
+    assertEquals(new UiRules.Trim(0, 5000), UiRules.trim(5000, -5, 99999, normal));
+    assertEquals(new UiRules.Trim(4900, 5000), UiRules.trim(5000, 5000, 0, normal));
+    assertEquals(new UiRules.Trim(10000, 30000), UiRules.trim(80000, 10000, 78000, wan));
+    assertEquals(new UiRules.Trim(0, 50), UiRules.trim(50, 100, -1, wan));
+    assertThrows(IllegalArgumentException.class, () -> UiRules.trim(0, 0, 0, normal));
+    for(String mode:List.of("swap","refine","upscale")) {
+      long streaming=MediaProtocol.videoLimits(null,mode).durationMs();
+      assertEquals(new UiRules.Trim(0, 39600), UiRules.trim(39600, 0, 39600, streaming));
+      assertEquals(new UiRules.Trim(10000, 310000), UiRules.trim(400000, 10000, 400000, streaming));
+    }
   }
   @Test public void taskSlotRequirementsMatchMediaContract() {
     var draft = new MediaStudioSection.Draft();
@@ -38,6 +45,34 @@ public class PhaseThreeUiTest {
     assertTrue(MediaStudioSection.allowed("video.studio",draft).contains("audio_source"));
     draft.mode="upscale";
     assertEquals(List.of("video"),MediaStudioSection.allowed("video.studio",draft));
+  }
+  @Test public void referenceBatchUsesOnlyReferenceKeysAndRemovalCompactsOrder() {
+    var draft = new MediaStudioSection.Draft();
+    draft.mode="wan_refine";
+    assertEquals(List.of("ref0","ref1","ref2","ref3","ref4"),
+        MediaStudioSection.emptyReferenceSlots("video.studio",draft));
+    var first=new MediaPayload.Slot(new java.io.File("first.jpg"),"image/jpeg");
+    var second=new MediaPayload.Slot(new java.io.File("second.jpg"),"image/jpeg");
+    var third=new MediaPayload.Slot(new java.io.File("third.jpg"),"image/jpeg");
+    draft.slots.put("ref0",first);draft.slots.put("ref1",second);draft.slots.put("ref2",third);
+    draft.slots.put("actor",second);draft.consent=true;
+    assertEquals(List.of("ref3","ref4"),MediaStudioSection.emptyReferenceSlots("video.studio",draft));
+    MediaStudioSection.removeReference("video.studio",draft,"ref1");
+    assertSame(first,draft.slots.get("ref0"));assertSame(third,draft.slots.get("ref1"));
+    assertSame(second,draft.slots.get("actor"));assertFalse(draft.slots.containsKey("ref2"));
+    assertFalse(draft.consent);
+    assertEquals(List.of("ref2","ref3","ref4"),MediaStudioSection.emptyReferenceSlots("video.studio",draft));
+    assertEquals(List.of("ref2","ref3","ref4","ref5"),MediaStudioSection.emptyReferenceSlots("reference_video",draft));
+    // Late batch completion fills newly vacated keys without exceeding the Studio limit.
+    draft.consent=true;
+    assertEquals(3,MediaStudioSection.appendReferences("video.studio",draft,List.of(first,second,third,first)));
+    assertSame(first,draft.slots.get("ref2"));assertSame(second,draft.slots.get("ref3"));assertSame(third,draft.slots.get("ref4"));
+    assertFalse(draft.consent);assertFalse(draft.slots.containsKey("ref5"));
+    assertTrue(MediaStudioSection.emptyReferenceSlots("video.studio",draft).isEmpty());
+    draft.profile="depth";
+    assertTrue(MediaStudioSection.referenceSlots("reference_video",draft).isEmpty());
+    draft.mode="upscale";
+    assertTrue(MediaStudioSection.referenceSlots("video.studio",draft).isEmpty());
   }
   @Test public void fallbackProfilesUseRegisteredCapabilityProfiles() {
     assertEquals(Set.of("flux","qwen","portrait"),MediaStudioSection.fallback("text_to_image").keySet());

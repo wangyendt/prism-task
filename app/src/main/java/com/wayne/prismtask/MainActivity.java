@@ -47,6 +47,14 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
   final EngineSettingsSection engineSettings = new EngineSettingsSection(this);
   final WorkflowSection workflow = new WorkflowSection(this);
   boolean mediaPreparing, stopped;
+  final android.os.Handler progressHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+  final List<Runnable> liveProgress = new ArrayList<>();
+  final Runnable progressTick = new Runnable() {
+    @Override public void run() {
+      for (Runnable update : liveProgress) update.run();
+      if (!stopped && !liveProgress.isEmpty()) progressHandler.postDelayed(this, 1000);
+    }
+  };
   String historyFilter = "all";
   final android.util.LruCache<String, Bitmap> bitmaps =
       new android.util.LruCache<>(24 * 1024 * 1024) {
@@ -146,6 +154,8 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     inputsUi.stop();
     voice.release();
     stopped = true;
+    progressHandler.removeCallbacks(progressTick);
+    liveProgress.clear();
     super.onStop();
   }
 
@@ -180,6 +190,14 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
 
   @Override
   public void changed(String event) {
+    if (event.equals("progress")) {
+      for (Runnable update : liveProgress) update.run();
+      return;
+    }
+    if (event.equals("voices")) {
+      if (page.equals("studio") && app.engine.equals("media")) renderPreservingScroll();
+      return;
+    }
     if (event.equals("workflow")) {
       if (page.equals("workflows")) renderPreservingScroll();
       return;
@@ -348,9 +366,47 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     render();
   }
 
+  private ScrollView resultScroll() {
+    return new ScrollView(this) {
+      private final int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+      private final int[] location = new int[2];
+      private float downX, downY;
+      private boolean tracking;
+
+      @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        float x = event.getRawX(), y = event.getRawY();
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+          downX = x;
+          downY = y;
+          content.getLocationOnScreen(location);
+          tracking = !UiRules.isInsideRect(x, y, location[0], location[1],
+              location[0] + content.getWidth(), location[1] + content.getHeight());
+        } else if (event.getPointerCount() > 1 || action == MotionEvent.ACTION_CANCEL
+            || Math.hypot(x - downX, y - downY) > slop) {
+          tracking = false;
+        }
+        // Always dispatch the complete gesture to scrolling and selectable children first.
+        boolean handled = super.dispatchTouchEvent(event);
+        if (tracking && action == MotionEvent.ACTION_UP && scroll == this) {
+          tracking = false;
+          content.getLocationOnScreen(location);
+          if (UiRules.isBackdropTap(downX, downY, x, y, location[0], location[1],
+              location[0] + content.getWidth(), location[1] + content.getHeight(), slop)) {
+            navigate("history");
+            return true;
+          }
+        }
+        return handled;
+      }
+    };
+  }
+
   void render() {
     if (isFinishing() || isDestroyed()) return;
     players.close();
+    progressHandler.removeCallbacks(progressTick);
+    liveProgress.clear();
     catalogStatus = null;
     renderedSubmitting = app.submitting;
     renderedActiveId = app.active == null ? "" : app.active.id;
@@ -371,7 +427,8 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
           view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, keyboard.bottom));
           return insets;
         });
-    scroll = new ScrollView(this);
+    boolean showingResult = page.equals("result");
+    scroll = showingResult ? resultScroll() : new ScrollView(this);
     scroll.setFillViewport(true);
     scroll.setClipToPadding(false);
     scroll.setVerticalScrollBarEnabled(false);
@@ -382,8 +439,24 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     scroll.addView(center, new ScrollView.LayoutParams(-1, -2));
     content = vertical();
     int width = Math.min(getResources().getDisplayMetrics().widthPixels, dp(680));
+    if (showingResult) {
+      scroll.setBackgroundColor(0xff08131c);
+      center.setBackgroundColor(0xff08131c);
+      center.setPadding(dp(16), dp(16), dp(16), dp(16));
+      content.setBackground(shape(SURFACE, 24, true));
+      width = Math.min(getResources().getDisplayMetrics().widthPixels - dp(32), dp(680));
+      // Account for display cutouts and system bars in landscape.
+      center.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+        int available = Math.min(r - l - v.getPaddingLeft() - v.getPaddingRight(), dp(680));
+        if (available > 0 && content.getLayoutParams().width != available) {
+          content.getLayoutParams().width = available;
+          content.requestLayout();
+        }
+      });
+    }
     center.addView(content, new LinearLayout.LayoutParams(width, -2));
-    content.setPadding(dp(24), dp(20), dp(24), dp(28));
+    int inset = dp(showingResult ? 12 : 24);
+    content.setPadding(inset, dp(20), inset, dp(28));
     header();
     gap(content, 28);
     switch (page) {
@@ -406,7 +479,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     row.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
     String state =
         !app.engine.equals("codex") ? (app.preview ? "界面预览" : !app.hasToken(
-            app.engine.equals("media") && app.mediaDraft.task.equals("video.studio") ? "studio" : app.engine) ? "尚未连接" :
+            app.engine.equals("media") && (app.mediaDraft.task.equals("video.studio") || app.mediaDraft.task.equals("tts") && app.mediaDraft.draft().cloneVoice) ? "studio" : app.engine) ? "尚未连接" :
             (app.engine.equals("media") ? app.mediaCatalog != null : app.llmCatalog != null) ? "目录已连接" : "设备已配置") :
         app.preview
             ? "界面预览"
@@ -764,7 +837,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
               app.select(id, false);
             });
     }
-    dialog.show();
+    UiKit.showModal(dialog);
   }
 
   EditText field(String value, String hint, boolean password) {
@@ -815,7 +888,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
                       app.select(id, true);
                       d.dismiss();
                     }));
-    d.show();
+    UiKit.showModal(d);
   }
 
   void effortDialog() {
@@ -844,7 +917,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
                       app.chooseEffort(value.isEmpty() ? null : value);
                       d.dismiss();
                     }));
-    d.show();
+    UiKit.showModal(d);
   }
 
   void attachments(LinearLayout parent) {
@@ -933,15 +1006,22 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
   }
 
   void options(String title, String[] choices, Choice callback) {
-    new AlertDialog.Builder(this)
+    UiKit.showModal(new AlertDialog.Builder(this)
         .setTitle(title)
         .setItems(choices, (d, i) -> callback.pick(choices[i]))
-        .setNegativeButton("取消", null)
-        .show();
+        .setNegativeButton("取消", null));
   }
 
   void title(String eyebrow, String name, String description) {
-    eyebrow(content, eyebrow);
+    if (page.equals("result")) {
+      LinearLayout row = horizontal();
+      row.addView(mono(eyebrow, 11, MUTED), new LinearLayout.LayoutParams(0, -2, 1));
+      row.addView(pill("关闭", false, () -> navigate("history")));
+      content.addView(row);
+      gap(content, 12);
+    } else {
+      eyebrow(content, eyebrow);
+    }
     content.addView(text(name, 30, INK, true));
     gap(content, 12);
     hint(content, description, MUTED);
@@ -1010,7 +1090,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
             "close",
             false,
             () ->
-                new AlertDialog.Builder(this)
+                UiKit.showModal(new AlertDialog.Builder(this)
                     .setTitle("移除本机 Token？")
                     .setMessage("服务端凭证不会被吊销。重新填写后可继续使用。")
                     .setNegativeButton("保留", null)
@@ -1022,8 +1102,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
                             return;
                           }
                           app.configure(app.base, "");
-                        })
-                    .show()));
+                        }))));
     gap(box, 20);
     box.addView(
         button(
@@ -1054,6 +1133,84 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     gap(parent, 12);
   }
 
+  TextView statusPill(PrismApp.Job job) {
+    int color = UiRules.statusColor(job.status);
+    TextView pill = text(statusLabel(job.status), 11, color, true);
+    GradientDrawable bg = shape((color & 0x00ffffff) | 0x20000000, 20, false);
+    bg.setStroke(dp(1), color);
+    pill.setBackground(bg);
+    pill.setPadding(dp(10), dp(5), dp(10), dp(5));
+    return pill;
+  }
+
+  LinearLayout statusCard(PrismApp.Job job) {
+    FrameLayout frame = new FrameLayout(this);
+    frame.setBackground(shape(SURFACE, 24, true));
+    frame.setClipToOutline(true);
+    content.addView(frame, new LinearLayout.LayoutParams(-1, -2));
+    LinearLayout body = vertical();
+    pad(body, 20);
+    frame.addView(body, new FrameLayout.LayoutParams(-1, -2));
+    View stripe = new View(this);
+    stripe.setBackgroundColor(UiRules.statusColor(job.status));
+    frame.addView(stripe, new FrameLayout.LayoutParams(dp(3), -1, Gravity.START));
+    return body;
+  }
+
+  void jobProgress(LinearLayout parent, PrismApp.Job job) {
+    boolean live = !Protocol.terminal(job.status);
+    TextView meta = text("", 12, UiRules.statusColor(job.status), true);
+    parent.addView(meta);
+    gap(parent, 6);
+    JobProgress bar = new JobProgress(this);
+    parent.addView(bar, new LinearLayout.LayoutParams(-1, dp(6)));
+    Runnable update = () -> {
+      long now = System.currentTimeMillis();
+      long stageStart = job.statusSince > 0 ? job.statusSince : job.created;
+      long end = live ? now : job.finished;
+      long seconds = Math.max(0, end - job.created) / 1000;
+      String duration = seconds < 60 ? seconds + " 秒" : seconds / 60 + " 分 " + seconds % 60 + " 秒";
+      String stage = job.usesCodex() || job.stage.isBlank() ? "" : MediaProtocol.stageLabel(job.stage);
+      String label = statusLabel(job.status);
+      if (UiRules.isTransfer(job.status)) {
+        meta.setText(job.transferTotal == 0 && job.stage.equals("准备素材") ? "正在准备素材…" :
+            UiRules.transferText(job.status, job.transferBytes, job.transferTotal));
+      } else meta.setText(UiKit.safe(label + (stage.isBlank() || label.equals(stage) ? "" : " · " + stage)
+          + (job.created > 0 && end > 0 ? (live ? " · 已用时 " : " · 用时 ") + duration : "")));
+      bar.update(job.status, now - stageStart, job.transferBytes, job.transferTotal);
+    };
+    update.run();
+    if (live) {
+      boolean first = liveProgress.isEmpty();
+      liveProgress.add(update);
+      if (first && !stopped) progressHandler.postDelayed(progressTick, 1000);
+    }
+  }
+
+  boolean retryable(PrismApp.Job job) {
+    return "failed".equals(job.status) || "cancelled".equals(job.status);
+  }
+
+  void retryJob(PrismApp.Job job) {
+    if (app.submitting || app.active != null && !Protocol.terminal(app.active.status)) {
+      toast("请等待当前任务结束"); return;
+    }
+    if (!app.canRetry(job)) {
+      continueJob(job);
+      return;
+    }
+    if ("studio".equals(job.kind) || "studio".equals(job.credentialSlot)) {
+      UiKit.showModal(new AlertDialog.Builder(this).setTitle("确认重试")
+          .setMessage("audio.clone".equals(job.task) ? "确认重新提交，并已获得该参考音色的使用授权？" : "确认重新提交此高级视频工坊任务，并已获得所有人物及素材的使用授权？")
+          .setNegativeButton("取消", null)
+          .setPositiveButton("确认重试", (d,w) -> launchGateway(() -> app.retryJob(job, true))));
+    } else launchGateway(() -> app.retryJob(job, false));
+  }
+
+  View retryButton(PrismApp.Job job) {
+    return button(app.canRetry(job) ? "重试" : "重新编辑重试", "refresh", true, () -> retryJob(job));
+  }
+
   void history() {
     title("RUNS / 任务记录", "每一次尝试", "查看真实任务状态、模型选择与本机保存的结果。");
     ui.chips(content,new String[]{"all","codex","media","llm","workflows"},
@@ -1077,19 +1234,21 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       return;
     }
     for (PrismApp.Job job : visible) {
-      LinearLayout card = card(content);
+      LinearLayout card = statusCard(job);
       LinearLayout top = horizontal();
       String icon = job.mode.equals("image") ? "image" : job.mode.equals("vision") ? "eye" : "pen";
       top.addView(new Icon(this, icon, MINT), new LinearLayout.LayoutParams(dp(22), dp(22)));
       TextView type = text("  " + jobLabel(job) + (job.upscaled ? " · 已超清" : ""), 12, MUTED, false);
       top.addView(type, new LinearLayout.LayoutParams(0, -2, 1));
-      top.addView(
-          text(
-              statusLabel(job.status),
-              11,
-              Protocol.terminal(job.status) && !job.status.equals("completed") ? CORAL : MINT,
-              true));
+      top.addView(statusPill(job));
       card.addView(top);
+      gap(card, 12);
+      jobProgress(card, job);
+      String parallel = "completed".equals(job.status) ? MediaProtocol.parallelGpuLabel(job.result, job.mediaMeta) : "";
+      if (!parallel.isEmpty()) {
+        gap(card, 8);
+        card.addView(text(parallel, 12, MINT, true));
+      }
       gap(card, 16);
       card.addView(text(job.title().isBlank() ? jobLabel(job) : job.title(), 17, INK, true));
       gap(card, 12);
@@ -1101,9 +1260,15 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       gap(card, 14);
       card.addView(text(format(job.created), 11, MUTED, false));
       gap(card,8);
-      card.addView(button("删除记录", "close", false, () -> new AlertDialog.Builder(this)
+      if (retryable(job)) {
+        String message = job.message.isBlank() ? job.result.optString("errorMessage") : job.message;
+        if (!message.isBlank()) { hint(card, message, CORAL); gap(card, 8); }
+        card.addView(retryButton(job)); gap(card, 8);
+      }
+      card.addView(button("续写", "pen", false, () -> continueJob(job))); gap(card, 8);
+      card.addView(button("删除记录", "close", false, () -> UiKit.showModal(new AlertDialog.Builder(this)
           .setTitle("删除此任务及本机产物？").setNegativeButton("保留",null)
-          .setPositiveButton("删除",(d,w)->app.deleteJob(job)).show()));
+          .setPositiveButton("删除",(d,w)->app.deleteJob(job)))));
       card.setFocusable(true);
       card.setContentDescription(
           jobLabel(job) + "任务，" + statusLabel(job.status) + "，" + job.title());
@@ -1137,6 +1302,13 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     PrismApp.Job current = job;
     title("RESULT / " + jobLabel(job), statusLabel(job.status), format(job.created));
     LinearLayout meta = card(content);
+    LinearLayout statusRow = horizontal();
+    statusRow.addView(statusPill(job));
+    meta.addView(statusRow);
+    gap(meta, 12);
+    jobProgress(meta, job);
+    if (retryable(job)) { gap(meta, 12); meta.addView(retryButton(job)); }
+    gap(meta, 18);
     eyebrow(meta, "REQUEST / 提交信息");
     TextView request = text(job.prompt, 15, INK, false);
     request.setTextIsSelectable(true);
@@ -1146,13 +1318,21 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     if (job.usesCodex()) info(meta, "思考等级", job.effort == null ? "服务默认（未传入）" : job.effort);
     else if(job.upscaled) info(meta,"超清增强",job.upscaleModel);
     info(meta, "任务 ID", job.id);
+    String parallel = "completed".equals(job.status) ? MediaProtocol.parallelGpuLabel(job.result, job.mediaMeta) : "";
+    if (!parallel.isEmpty()) {
+      gap(meta, 8);
+      meta.addView(text(parallel, 12, MINT, true));
+    }
     if (!job.references.isEmpty()) {
       gap(meta, 8);
-      eyebrow(meta, "INPUT / 参考图片");
+      eyebrow(meta, "INPUT / 输入素材");
       HorizontalScrollView references = new HorizontalScrollView(this);
       references.setHorizontalScrollBarEnabled(false);
       LinearLayout strip = horizontal();
-      List<File> referenceFiles = List.copyOf(job.references);
+      List<File> referenceFiles = job.references.stream()
+          .filter(f -> MediaProcessor.normalizeMime(null, f.getName()).startsWith("image/")).toList();
+      for (File file : job.references) if (!referenceFiles.contains(file))
+        hint(meta, "已保存输入素材 · " + MediaProcessor.normalizeMime(null, file.getName()), MUTED);
       for (File file : referenceFiles) {
         ImageView thumbnail = imageView(file, 140);
         thumbnail.setOnClickListener(v -> showImages(referenceFiles, referenceFiles.indexOf(file)));
@@ -1187,11 +1367,14 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       ProgressBar spinner = new ProgressBar(this);
       spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(MINT));
       row.addView(spinner, new LinearLayout.LayoutParams(dp(26), dp(26)));
-      TextView t = text("   " + (job.usesCodex() ? (job.status.equals("queued") ? "任务已排队" : "模型正在工作") : MediaProtocol.stageLabel(job.stage)), 16, INK, true);
+      TextView t = text("   " + (UiRules.isTransfer(job.status) ? job.stage : job.usesCodex() ? (job.status.equals("queued") ? "任务已排队" : "模型正在工作") : MediaProtocol.stageLabel(job.stage)), 16, INK, true);
       row.addView(t);
-      progress.addView(row);
-      gap(progress, 14);
-      hint(progress, "自动轮询，不重复提交。切换页面仍可继续跟踪。", MUTED);
+      if (!UiRules.isTransfer(job.status)) {
+        progress.addView(row);
+        gap(progress, 14);
+      }
+      hint(progress, UiRules.isTransfer(job.status) ? "切换页面仍可继续传输，请保持 App 打开。" :
+          "自动轮询，不重复提交。切换页面仍可继续跟踪。", MUTED);
       if (!job.message.isBlank()) {
         gap(progress, 12);
         hint(progress, job.message, CORAL);
@@ -1207,16 +1390,15 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
               "close",
               false,
               () ->
-                  new AlertDialog.Builder(this)
+                  UiKit.showModal(new AlertDialog.Builder(this)
                       .setTitle("取消此任务？")
                       .setMessage("会向服务发送取消请求，最终状态由服务返回。")
                       .setNegativeButton("继续等待", null)
-                      .setPositiveButton("取消任务", (d, w) -> app.cancel(current))
-                      .show());
+                      .setPositiveButton("取消任务", (d, w) -> app.cancel(current))));
       LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, -2, 1);
       cp.leftMargin = dp(8);
       controls.addView(cancel, cp);
-      progress.addView(controls);
+      if (!UiRules.isTransfer(job.status)) progress.addView(controls);
       if (!job.message.isBlank()) {
         gap(progress, 10);
         progress.addView(
@@ -1225,25 +1407,25 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
                 "close",
                 false,
                 () ->
-                    new AlertDialog.Builder(this)
+                    UiKit.showModal(new AlertDialog.Builder(this)
                         .setTitle("停止本机跟踪？")
                         .setMessage("这不会取消服务端任务；可在任务记录中重新查询。")
                         .setNegativeButton("继续跟踪", null)
-                        .setPositiveButton("停止跟踪", (d, w) -> app.stopTracking(current))
-                        .show()));
+                        .setPositiveButton("停止跟踪", (d, w) -> app.stopTracking(current)))));
       }
       gap(content, 16);
+      content.addView(button("继续续写", "pen", false, () -> continueJob(current)));
     } else {
       if (job.status.equals("failed") || job.status.equals("cancelled")) {
         LinearLayout fail = card(content);
         hint(
             fail,
-            job.usesCodex() ? TaskFailure.describe(job.result.optString("errorCode", job.status), job.model, job.effort) : job.result.optString("errorMessage","任务未完成"),
+            !job.message.isBlank() ? job.message : job.usesCodex() ? TaskFailure.describe(job.result.optString("errorCode", job.status), job.model, job.effort) : job.result.optString("errorMessage","任务未完成"),
             CORAL);
         gap(fail, 12);
         if(job.usesCodex()) fail.addView(mono(job.result.optString("errorCode", job.status), 10, MUTED));
         gap(fail, 16);
-        fail.addView(button("调整组合再试", "pen", false, () -> {
+        fail.addView(button("继续续写", "pen", false, () -> {
           continueJob(current);
         }));
         gap(content, 16);
@@ -1352,7 +1534,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       }
       content.addView(
           button(
-              "使用这个提示词继续创作",
+              "继续续写",
               "pen",
               true,
               () -> {
@@ -1369,18 +1551,69 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
   }
 
   void continueJob(PrismApp.Job j) {
-    if ("workflow".equals(j.engine)) { navigate("workflows"); return; }
-    switch (j.engine) {
-      case "llm" -> { app.llmDraft.prompt=j.prompt; app.llmDraft.model=j.model; }
-      case "media" -> {
-        if (Arrays.stream(MediaStudioSection.GROUPS).flatMap(Arrays::stream).anyMatch(t -> t.equals(j.task)))
-          app.mediaDraft.task=j.task;
-        app.mediaDraft.draft().prompt=j.prompt;
-        app.mediaDraft.draft().profile=j.model;
-      }
-      default -> { app.prompt=j.prompt;app.mode=j.mode; }
+    if (app.submitting || app.importing) { toast("请等待素材处理结束"); return; }
+    JSONObject retry = j.retrySpec == null ? new JSONObject() : j.retrySpec;
+    JSONObject body = retry.optJSONObject("body");
+    JSONObject spec = body == null ? null : body.optJSONObject("job");
+    if (spec == null) spec = new JSONObject();
+    if (WorkflowHistory.restore(app.workflows, j, app.artifactDir(), app.catalog)) {
+      navigate("workflows"); return;
     }
-    app.setEngine(Set.of("codex","media","llm").contains(j.engine)?j.engine:"codex");
+    if ("extract".equals(j.kind)) {
+      app.setEngine("media"); app.mediaDraft.task = "extend_video"; navigate("studio");
+      inputsUi.douyin(retry.optString("text", j.prompt), "extend_video", "video");
+      return;
+    }
+    if (j.usesCodex()) {
+      app.setEngine("codex");
+      app.mode = retry.optString("mode", j.mode); app.prompt = retry.optString("prompt", j.prompt);
+      app.model = retry.optString("model", j.model); app.manual = WorkflowHistory.manual(app.catalog, app.model); app.effort = retry.optString("effort", j.effort);
+      app.size = retry.optString("size", app.size); app.quality = retry.optString("quality", app.quality);
+      app.restoreCodexInputs(j, restored -> {
+        if (isDestroyed()) return;
+        if (restored > 0) toast("已自动回填原素材与参数，确认后即可重新提交");
+        else if (retryable(j) && !app.canRetry(j)) toast("该历史记录未保存可用的原素材，已定位到对应创作页");
+      });
+    } else if (j.usesLlm()) {
+      app.setEngine("llm");
+      app.llmDraft.prompt = spec.optString("prompt", j.prompt); app.llmDraft.model = spec.optString("profile", j.model);
+      app.llmDraft.restoredModel = true; app.llmDraft.showSystem = !spec.optString("system_prompt").isBlank();
+      app.llmDraft.system = spec.optString("system_prompt"); app.llmDraft.maxTokens = spec.optInt("max_tokens", 1024);
+      app.llmDraft.thinking = spec.optBoolean("enable_thinking");
+    } else {
+      String task = "audio.clone".equals(spec.optString("task")) ? "tts" : "studio".equals(j.kind) ? "video.studio" : spec.optString("capability", j.task);
+      if (Arrays.stream(MediaStudioSection.GROUPS).flatMap(Arrays::stream).anyMatch(task::equals))
+        app.mediaDraft.task = task;
+      else app.mediaDraft.task = "text_to_image";
+      app.setEngine("media");
+      MediaStudioSection.Draft draft = app.mediaDraft.draft();
+      draft.slots.clear();
+      draft.prompt = spec.optString("prompt", j.prompt); draft.profile = spec.optString("profile", j.model);
+      draft.restoredModel = true;
+      draft.mode = spec.optString("mode", "swap"); draft.algorithm = spec.optString("algorithm", "v4");
+      draft.variant = spec.optString("variant", "1a"); draft.consent = false;
+      draft.width = spec.optString("width", ""); draft.height = spec.optString("height", "");
+      draft.frames = spec.optString("frames", "73"); draft.seed = spec.optString("seed", "");
+      draft.activeFrames = spec.optString("active_frames", "");
+      JSONObject upscale = body == null ? null : body.optJSONObject("upscale");
+      draft.upscale = spec.optBoolean("upscale") || upscale != null && upscale.optBoolean("enabled");
+      draft.upscaleMode = upscale == null ? "restore" : upscale.optString("mode", "restore");
+      draft.voice = spec.optString("voice", "");
+      draft.cloneVoice = "audio.clone".equals(spec.optString("task"));
+      draft.promptText = spec.optString("prompt_text", ""); draft.voiceId = ""; draft.audioName = "历史参考音频";
+      JSONObject slots = retry.optJSONObject("fileSlots");
+      if (slots != null) for (String slot : MediaStudioSection.allowed(app.mediaDraft.task, draft)) {
+        JSONObject ref = slots.optJSONObject(slot);
+        if (ref == null) continue;
+        File file = new File(app.artifactDir(), ref.optString("filename"));
+        if (j.references.contains(file) && file.isFile() && !java.nio.file.Files.isSymbolicLink(file.toPath()))
+          draft.slots.put(slot, new MediaPayload.Slot(file, ref.optString("mime")));
+      }
+      if (retryable(j) && !app.canRetry(j)) {
+        if (draft.slots.isEmpty()) toast("该历史记录未保存可用的原素材槽位，已定位到对应创作页");
+        else toast("已回填仍可用的原素材，请确认必需素材与参数");
+      }
+    }
     navigate("studio");
   }
 
@@ -1504,14 +1737,16 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
 
   static String statusLabel(String status) {
     return switch (status) {
-      case "submitting" -> "正在提交";
-      case "queued" -> "已排队";
-      case "running" -> "进行中";
+      case "submitting" -> "提交中";
+      case "uploading" -> "上传中";
+      case "downloading" -> "下载中";
+      case "queued" -> "排队中";
+      case "running" -> "处理中";
       case "completed" -> "已完成";
-      case "failed" -> "执行失败";
+      case "failed" -> "处理失败";
       case "cancelled" -> "已取消";
       case "needs_input" -> "需要补充输入";
-      case "upscaling" -> "超清处理中";
+      case "upscaling" -> "超清增强中";
       default -> UiKit.safe(status);
     };
   }

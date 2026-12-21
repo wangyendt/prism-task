@@ -1,6 +1,7 @@
 package com.wayne.prismtask;
 
 import static com.wayne.prismtask.Visuals.*;
+import android.app.AlertDialog;
 import android.content.res.ColorStateList;
 import android.text.*;
 import android.view.*;
@@ -13,6 +14,17 @@ final class UiKit {
   final MainActivity a;
   UiKit(MainActivity a) { this.a = a; }
 
+  static AlertDialog showModal(AlertDialog.Builder builder) {
+    return showModal(builder.create());
+  }
+
+  static AlertDialog showModal(AlertDialog dialog) {
+    dialog.setCancelable(true);
+    dialog.setCanceledOnTouchOutside(true);
+    dialog.show();
+    return dialog;
+  }
+
   static String safe(String value) {
     return value == null ? "" : value.replaceAll("(?i)L" + "20", "媒体");
   }
@@ -24,7 +36,7 @@ final class UiKit {
   }
   static String task(String id) {
     return switch (id) {
-      case "asr" -> "语音识别 (ASR)"; case "tts" -> "语音合成 (TTS)";
+      case "asr" -> "语音识别 (ASR)"; case "tts" -> "语音合成 (TTS)"; case "audio.clone" -> "语音合成 (TTS · 参考音色)";
       case "text_to_image" -> "文生图"; case "image_to_image" -> "图生图";
       case "multi_image" -> "双图分镜"; case "text_to_video" -> "文生视频";
       case "image_to_video" -> "单图生视频"; case "first_last" -> "首尾帧";

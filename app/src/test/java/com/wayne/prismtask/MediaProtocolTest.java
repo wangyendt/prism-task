@@ -9,6 +9,46 @@ import org.json.*;
 import org.junit.Test;
 
 public class MediaProtocolTest {
+  @Test public void retrySpecRoundTripStripsCredentialsAndStudioConsent() throws Exception {
+    JSONObject studio = new JSONObject().put("task","video.studio").put("mode","swap")
+        .put("consent",true).put("authorization","fixture-private-value").put("prompt","hello fixture-private-value");
+    JSONObject body = MediaProtocol.studioJob(studio);
+    JSONObject spec = new JSONObject().put("type","media").put("kind","studio").put("body",body)
+        .put("fileSlots",new JSONObject().put("video",new JSONObject().put("filename","reference-example.mp4").put("mime","video/mp4")));
+    JSONObject snapshot = MediaProtocol.replaySnapshot(spec,List.of("fixture-private-value"));
+    assertTrue(studio.getBoolean("consent"));
+    assertFalse(snapshot.toString().contains("fixture-private-value"));
+    assertFalse(snapshot.getJSONObject("body").getJSONObject("job").has("consent"));
+    assertFalse(snapshot.getJSONObject("body").getJSONObject("job").has("authorization"));
+    PrismApp.Job job = new PrismApp.Job();
+    job.id="job_1"; job.base="https://example.test"; job.url="https://example.test/v1/jobs/job_1";
+    job.mode="text"; job.prompt="hello"; job.model="studio"; job.status="failed"; job.retrySpec=snapshot;
+    JSONObject serialized=job.json();
+    PrismApp.Job restored=PrismApp.Job.parse(new JSONObject(serialized.toString()),new File("."));
+    assertEquals(snapshot.toString(),restored.retrySpec.toString());
+    serialized.remove("retrySpec");
+    assertNull(PrismApp.Job.parse(serialized,new File(".")).retrySpec);
+  }
+
+  @Test public void videoAndBodyLimitsFollowModeAndCatalog() throws Exception {
+    for (String mode : List.of("swap","refine","upscale")) {
+      var limit=MediaProtocol.videoLimits(null,mode);
+      assertEquals(300000,limit.durationMs());
+      assertEquals(9000,limit.frames());
+      assertEquals(2073600,limit.pixels());
+      assertEquals(2048,limit.edge());
+    }
+    assertEquals(20000,MediaProtocol.videoLimits(null,"wan_refine").durationMs());
+    assertEquals(480,MediaProtocol.videoLimits(null,"wan_refine").frames());
+    assertEquals(250,MediaProtocol.videoLimits(null,null).frames());
+    assertEquals(128L*1048576,MediaProtocol.maxBodyBytes(null));
+    var catalog=MediaProtocol.parseMediaCatalog(new JSONObject()
+        .put("tasks",new JSONObject()).put("routes",new JSONObject())
+        .put("limits",new JSONObject().put("studio_max_seconds",180).put("max_body_bytes",100L*1048576)));
+    assertEquals(180000,MediaProtocol.videoLimits(catalog,"swap").durationMs());
+    assertEquals(20000,MediaProtocol.videoLimits(catalog,"wan_refine").durationMs());
+    assertEquals(100L*1048576,MediaProtocol.maxBodyBytes(catalog));
+  }
   @Test public void parsesCatalogAndModels() throws Exception {
     JSONObject task = new JSONObject().put("capability", "reference_video").put("profile", "h3")
         .put("default", true).put("preferred", "H3").put("slots", new JSONArray(List.of("ref0")))
@@ -54,6 +94,7 @@ public class MediaProtocolTest {
         .put("upscale", false).put("algorithm", "v4").put("variant", "1a");
     assertEquals("studio", MediaProtocol.studioJob(studio).getString("kind"));
     assertThrows(IllegalArgumentException.class, () -> MediaProtocol.studioJob(studio.put("consent", false)));
+    assertEquals(16384,MediaProtocol.llmJob("27b","long script",16384,null,false).getJSONObject("job").getInt("max_tokens"));
     JSONObject llm = MediaProtocol.llmJob("27b", "prompt", 1024, "system", false);
     assertEquals("llm", llm.getString("kind"));
     assertEquals(1024, llm.getJSONObject("job").getInt("max_tokens"));
@@ -74,7 +115,8 @@ public class MediaProtocolTest {
     assertFalse(MediaProtocol.validWanFrames(176, false));
     assertFalse(MediaProtocol.validWanFrames(37, false));
     assertTrue(MediaProtocol.validDirectorFrames(243, 243));
-    assertFalse(MediaProtocol.validDirectorFrames(243, 243, 39));
+    assertTrue(MediaProtocol.validDirectorFrames(243, 243, 39));
+    assertFalse(MediaProtocol.validDirectorFrames(java.util.stream.IntStream.generate(() -> 243).limit(60).toArray()));
     assertFalse(MediaProtocol.validDirectorFrames());
     assertTrue(MediaProtocol.validDimensions(1536, 800));
     assertFalse(MediaProtocol.validDimensions(1536, 832));
@@ -125,5 +167,54 @@ public class MediaProtocolTest {
     assertEquals("studio", reloaded.kind);
     assertTrue(reloaded.upscaled);
     assertEquals(512, reloaded.mediaMeta.getInt("width"));
+  }
+  @Test public void multiGpuStatusSelectionAndCompletedBadge() throws Exception {
+    var missing = new MediaProtocol.LlmModel("missing", "", 7, false, false);
+    var blocked = new MediaProtocol.LlmModel("blocked", "", 3, true, false);
+    var ready = new MediaProtocol.LlmModel("ready", "", 1, true, true);
+    var second = new MediaProtocol.LlmModel("second", "", 2, true, true);
+    var catalog = new MediaProtocol.LlmCatalog(List.of(missing, blocked, ready, second), "", new JSONObject());
+    assertEquals("单卡起步 · 多卡自动加速", MediaProtocol.gpuLabel(ready));
+    assertEquals("至少 3 卡 · 自动多卡并行", MediaProtocol.gpuLabel(blocked));
+    assertEquals("下载中 / 未下载", MediaProtocol.llmStatusLabel(missing));
+    assertEquals("可用卡数不足", MediaProtocol.llmStatusLabel(blocked));
+    assertEquals("已就绪", MediaProtocol.llmStatusLabel(ready));
+    assertEquals("ready", MediaProtocol.selectLlmModel(catalog, ""));
+    assertEquals("ready", MediaProtocol.selectLlmModel(catalog, "missing"));
+    assertEquals("second", MediaProtocol.selectLlmModel(catalog, "second"));
+    assertEquals("", MediaProtocol.selectLlmModel(null, "ready"));
+    JSONObject meta = new JSONObject().put("gpus", new JSONArray(List.of(0,1,2,3,4,5,6,7)));
+    JSONObject result = new JSONObject().put("gpus", new JSONArray(List.of(2,5)));
+    assertEquals("并行 2 卡", MediaProtocol.parallelGpuLabel(result, meta));
+    assertEquals("并行 8 卡", MediaProtocol.parallelGpuLabel(new JSONObject(), meta));
+    assertEquals("", MediaProtocol.parallelGpuLabel(new JSONObject(), null));
+    for (var model : catalog.models()) {
+      assertFalse(MediaProtocol.gpuLabel(model).contains("L20"));
+      assertFalse(MediaProtocol.llmStatusLabel(model).contains("L20"));
+    }
+    assertFalse(MediaProtocol.parallelGpuLabel(result, meta).contains("L20"));
+  }
+  @Test public void studioErrorsAreExplicitAndSafe() {
+    String[] codes = {"REF_NO_FACE","REF_MULTIPLE_FACES","REF_OVERSIZE","VIDEO_NO_FACE","VIDEO_LIMIT","OUTPUT_LIMIT"};
+    String[] hints = {"参考图未检测到清晰人脸","多张人脸","800 万像素","视频中未检测到可用人脸","分辨率、帧数或时长","成片体积"};
+    for (int i = 0; i < codes.length; i++) {
+      assertTrue(MediaProtocol.isStudioError(codes[i]));
+      assertTrue(MediaProtocol.describeError(codes[i]).contains(hints[i]));
+    }
+    assertFalse(MediaProtocol.isStudioError("raw private error"));
+  }
+
+  @Test public void boundedTransferReportsByteCounts() throws Exception {
+    byte[] data = new byte[150000];
+    java.util.List<Long> updates = new java.util.ArrayList<>();
+    java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+    long copied = MediaApi.copyBounded(new java.io.ByteArrayInputStream(data), out, data.length, data.length,
+        (done,total) -> { assertEquals(data.length,total); updates.add(done); });
+    assertEquals(data.length,copied);
+    assertEquals(java.util.List.of(0L,65536L,131072L,150000L),updates);
+    updates.clear();
+    assertArrayEquals(data, Api.readLimited(new java.io.ByteArrayInputStream(data),data.length,data.length,
+        (done,total) -> { assertEquals(data.length,total); updates.add(done); }));
+    assertEquals(java.util.List.of(0L,65536L,131072L,150000L),updates);
   }
 }

@@ -18,15 +18,33 @@ public final class Api {
     }
   }
 
+  @FunctionalInterface
+  public interface ProgressListener {
+    void onProgress(long done, long total);
+  }
+
   public interface Transport {
     Reply send(URI url, String method, String token, byte[] body, int maxBytes) throws IOException;
 
     default Reply sendFile(URI url, String token, File body, int maxBytes) throws IOException {
       return send(url, "POST", token, java.nio.file.Files.readAllBytes(body.toPath()), maxBytes);
     }
+    default Reply sendFile(URI url, String token, File body, int maxBytes, ProgressListener progress) throws IOException {
+      if (progress != null) progress.onProgress(0, body.length());
+      Reply reply = sendFile(url, token, body, maxBytes);
+      if (progress != null) progress.onProgress(body.length(), body.length());
+      return reply;
+    }
+    default Reply download(URI url, String token, int maxBytes, ProgressListener progress) throws IOException {
+      Reply reply = send(url, "GET", token, null, maxBytes);
+      if (progress != null && reply.status == 200) progress.onProgress(reply.data.length, reply.data.length);
+      return reply;
+    }
   }
 
-  public record Reply(int status, byte[] data) {}
+  public record Reply(int status, byte[] data, String errorCode) {
+    public Reply(int status, byte[] data) { this(status, data, ""); }
+  }
 
   private final String base, token;
   private final Transport transport;
@@ -57,9 +75,12 @@ public final class Api {
   }
 
   public JSONObject submit(File body, boolean image) throws IOException, JSONException {
+    return submit(body, image, null);
+  }
+  public JSONObject submit(File body, boolean image, ProgressListener progress) throws IOException, JSONException {
     Reply reply =
         transport.sendFile(
-            Protocol.endpoint(base, image ? "v1/image" : "v1/text"), token, body, 8 * 1024 * 1024);
+            Protocol.endpoint(base, image ? "v1/image" : "v1/text"), token, body, 8 * 1024 * 1024, progress);
     if (reply.status != 202) throw failure(reply.status);
     return submission(new JSONObject(new String(reply.data, StandardCharsets.UTF_8)));
   }
@@ -80,7 +101,11 @@ public final class Api {
   }
 
   public byte[] artifact(String url) throws IOException {
-    Reply reply = transport.send(Protocol.serviceLink(base, url), "GET", token, null, MAX_IMAGES);
+    return artifact(url, null);
+  }
+
+  public byte[] artifact(String url, ProgressListener progress) throws IOException {
+    Reply reply = transport.download(Protocol.serviceLink(base, url), token, MAX_IMAGES, progress);
     if (reply.status != 200) throw failure(reply.status);
     return reply.data;
   }
@@ -114,13 +139,20 @@ public final class Api {
   }
 
   public static byte[] readLimited(InputStream input, int limit) throws IOException {
+    return readLimited(input, limit, -1, null);
+  }
+
+  static byte[] readLimited(InputStream input, int limit, long total, ProgressListener progress) throws IOException {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
-    byte[] buffer = new byte[8192];
+    if (progress != null) progress.onProgress(0, Math.max(0,total));
+    byte[] buffer = new byte[64 * 1024];
     int n;
     while ((n = input.read(buffer)) != -1) {
       if (out.size() + n > limit) throw new IOException("内容超过大小限制");
       out.write(buffer, 0, n);
+      if (progress != null) progress.onProgress(out.size(), Math.max(0,total));
     }
+    if (total >= 0 && out.size() != total) throw new IOException("产物下载不完整");
     return out.toByteArray();
   }
 
@@ -128,24 +160,36 @@ public final class Api {
     @Override
     public Reply send(URI url, String method, String token, byte[] body, int maxBytes)
         throws IOException {
-      return exchange(url, method, token, body, null, maxBytes);
+      return exchange(url, method, token, body, null, maxBytes, null, null);
     }
 
     @Override
     public Reply sendFile(URI url, String token, File body, int maxBytes) throws IOException {
-      return exchange(url, "POST", token, null, body, maxBytes);
+      return sendFile(url, token, body, maxBytes, null);
+    }
+
+    @Override
+    public Reply sendFile(URI url, String token, File body, int maxBytes, ProgressListener progress) throws IOException {
+      return exchange(url, "POST", token, null, body, maxBytes, progress, null);
+    }
+
+    @Override
+    public Reply download(URI url, String token, int maxBytes, ProgressListener progress) throws IOException {
+      return exchange(url, "GET", token, null, null, maxBytes, null, progress);
     }
 
     private Reply exchange(
-        URI url, String method, String token, byte[] body, File file, int maxBytes)
+        URI url, String method, String token, byte[] body, File file, int maxBytes,
+        ProgressListener upload, ProgressListener download)
         throws IOException {
       HttpURLConnection connection = (HttpURLConnection) url.toURL().openConnection();
       connection.setInstanceFollowRedirects(false);
       connection.setConnectTimeout(15000);
-      connection.setReadTimeout(45000);
+      connection.setReadTimeout(file == null && download == null ? 45000 : 180000);
       connection.setRequestMethod(method);
       connection.setRequestProperty("Authorization", "Bearer " + token);
-      connection.setRequestProperty("Accept", "application/json");
+      connection.setRequestProperty("Accept", download == null ? "application/json" : "*/*");
+      connection.setRequestProperty("Accept-Encoding", "identity");
       try {
         if (body != null || file != null) {
           connection.setDoOutput(true);
@@ -155,17 +199,28 @@ public final class Api {
             if (file == null) out.write(body);
             else
               try (InputStream in = new FileInputStream(file)) {
-                byte[] buffer = new byte[8192];
-                int n;
-                while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                MediaApi.copyBounded(in, out, file.length(), file.length(), upload);
               }
           }
         }
         int status = connection.getResponseCode();
-        // Never parse or reflect a server error body, which may echo credentials or private data.
-        if (status < 200 || status >= 300) return new Reply(status, new byte[0]);
+        // Only allowlisted Studio codes may leave an error response; never reflect its text.
+        if (status < 200 || status >= 300) {
+          String code = "";
+          if (status == 400 || status == 413 || status == 422) {
+            try (InputStream in = connection.getErrorStream()) {
+              if (in != null) {
+                JSONObject raw = new JSONObject(new String(readLimited(in, 8192), StandardCharsets.UTF_8));
+                JSONObject error = raw.optJSONObject("error");
+                String candidate = error == null ? raw.optString("code") : error.optString("code");
+                if (MediaProtocol.isStudioError(candidate)) code = candidate;
+              }
+            } catch (IOException | JSONException ignored) {}
+          }
+          return new Reply(status, new byte[0], code);
+        }
         try (InputStream in = connection.getInputStream()) {
-          return new Reply(status, readLimited(in, maxBytes));
+          return new Reply(status, readLimited(in, maxBytes, connection.getContentLengthLong(), download));
         }
       } finally {
         connection.disconnect();
