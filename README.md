@@ -2,9 +2,9 @@
 
 # Prism Task
 
-**一个想法。三种可能。**
+**一个想法。多种可能。**
 
-A native Android studio for testing CodexTask — text, image generation, and image understanding.
+A native Android studio for CodexTask, self-hosted Media Studio, local LLM, and multi-character video workflows.
 
 [![Android checks](https://github.com/wangyendt/prism-task/actions/workflows/android.yml/badge.svg)](https://github.com/wangyendt/prism-task/actions/workflows/android.yml)
 ![Android 8+](https://img.shields.io/badge/Android-8.0%2B-8DE2D5?logo=android&logoColor=white)
@@ -115,6 +115,10 @@ app/src/test/         协议及假传输测试，不访问真实服务或产生�
 - [协议与安全边界](docs/API.md)
 - [设计说明](docs/DESIGN.md)
 - [验证记录](docs/VALIDATION.md)
+- [部署与联调指南（方案 A）](docs/DEPLOYMENT.md)
+- [多引擎底层契约](docs/phase-2-core.md)
+- [三引擎原生界面说明](docs/phase-3-ui.md)
+- [三大场景工作流说明](docs/phase-4-workflows.md)
 
 CI 自动执行单元测试、Lint、调试 APK 构建与轻量公开源码凭证检查。真实服务冒烟测试需要显式提供环境变量，不在 CI 中运行。
 

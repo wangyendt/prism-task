@@ -38,6 +38,16 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
   TextView catalogStatus;
   File exportFile;
   PhotoViewer viewer;
+  final UiKit ui = new UiKit(this);
+  final MediaStudioSection media = new MediaStudioSection(this);
+  final LocalLlmSection llm = new LocalLlmSection(this);
+  final MediaPlayerViews players = new MediaPlayerViews(this);
+  final InputController inputsUi = new InputController(this);
+  final VoiceInputDialog voice = new VoiceInputDialog(this);
+  final EngineSettingsSection engineSettings = new EngineSettingsSection(this);
+  final WorkflowSection workflow = new WorkflowSection(this);
+  boolean mediaPreparing, stopped;
+  String historyFilter = "all";
   final android.util.LruCache<String, Bitmap> bitmaps =
       new android.util.LruCache<>(24 * 1024 * 1024) {
         @Override
@@ -94,8 +104,12 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
                 else navigate(page.equals("result") ? "history" : "studio");
               }
             });
+    inputsUi.restore(saved);
+    voice.restore(saved);
+    if (saved != null) historyFilter = saved.getString("historyFilter", "all");
     // Preview is an explicit UI option and never fabricates a successful model request.
     render();
+    inputsUi.consume(getIntent());
     if (saved != null) {
       ArrayList<String> paths = saved.getStringArrayList("viewerFiles");
       if (paths != null) {
@@ -110,27 +124,46 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
   }
 
   @Override
+  protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    setIntent(intent);
+    inputsUi.consume(intent);
+  }
+
+  @Override
   protected void onStart() {
     super.onStart();
     app.listeners.add(this);
+    if (stopped) { stopped = false; renderPreservingScroll(); }
     if (!app.preview && !app.refreshing) app.refresh(false);
+    refreshEngine();
   }
 
   @Override
   protected void onStop() {
     app.listeners.remove(this);
+    players.close();
+    inputsUi.stop();
+    voice.release();
+    stopped = true;
     super.onStop();
   }
 
   @Override
   protected void onDestroy() {
     if (viewer != null) viewer.dismiss();
+    voice.close();
+    inputsUi.stop();
+    players.close();
     bitmaps.evictAll();
     super.onDestroy();
   }
 
   @Override
   protected void onSaveInstanceState(Bundle out) {
+    inputsUi.state(out);
+    voice.state(out);
+    out.putString("historyFilter", historyFilter);
     out.putString("page", page);
     out.putString("prompt", app.prompt);
     out.putString("mode", app.mode);
@@ -147,7 +180,16 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
 
   @Override
   public void changed(String event) {
+    if (event.equals("workflow")) {
+      if (page.equals("workflows")) renderPreservingScroll();
+      return;
+    }
+    if (event.equals("asr") || event.equals("storage")) {
+      if (page.equals("settings")) engineSettings.update();
+      return;
+    }
     if (event.equals("error")) {
+      if (!app.submitting && app.active == null) launching = false;
       toast(app.notice);
       return;
     }
@@ -159,12 +201,23 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
         hideKeyboard();
       }
       if (page.equals("history") || page.equals("result")) renderPreservingScroll();
+      else if (page.equals("workflows") && (renderedSubmitting != app.submitting
+          || !Objects.equals(renderedActiveId, app.active == null ? "" : app.active.id))) renderPreservingScroll();
       else if (page.equals("studio")
           && (renderedSubmitting != app.submitting
               || !Objects.equals(renderedActiveId, app.active == null ? "" : app.active.id)))
         renderPreservingScroll();
-    } else if (!page.equals("settings") || event.equals("settings")) renderPreservingScroll();
-    else if (catalogStatus != null) catalogStatus.setText(catalogLine());
+    } else if (!page.equals("settings") || event.equals("settings")) {
+      if (!page.equals("studio") || event.equals("settings") || event.equals("attachment") || event.equals("draft")
+          || event.equals("mediaCatalog") && app.engine.equals("media")
+          || event.equals("llmCatalog") && app.engine.equals("llm")
+          || app.engine.equals("codex") && !event.equals("mediaCatalog") && !event.equals("llmCatalog"))
+        renderPreservingScroll();
+    } else {
+      if (catalogStatus != null) catalogStatus.setText(UiKit.safe(catalogLine()));
+      engineSettings.update();
+    }
+    if (page.equals("settings") && event.equals("job")) engineSettings.update();
   }
 
   int dp(float n) {
@@ -201,7 +254,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
 
   TextView text(String value, int size, int color, boolean bold) {
     TextView t = new TextView(this);
-    t.setText(value);
+    t.setText(UiKit.safe(value));
     t.setTextSize(size);
     t.setTextColor(color);
     t.setIncludeFontPadding(false);
@@ -296,7 +349,9 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
   }
 
   void render() {
-    if (isFinishing()) return;
+    if (isFinishing() || isDestroyed()) return;
+    players.close();
+    catalogStatus = null;
     renderedSubmitting = app.submitting;
     renderedActiveId = app.active == null ? "" : app.active.id;
     root = vertical();
@@ -334,6 +389,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     switch (page) {
       case "settings" -> settings();
       case "history" -> history();
+      case "workflows" -> workflows();
       case "result" -> result();
       default -> studio();
     }
@@ -349,6 +405,9 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     brand.setLetterSpacing(-.04f);
     row.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
     String state =
+        !app.engine.equals("codex") ? (app.preview ? "界面预览" : !app.hasToken(
+            app.engine.equals("media") && app.mediaDraft.task.equals("video.studio") ? "studio" : app.engine) ? "尚未连接" :
+            (app.engine.equals("media") ? app.mediaCatalog != null : app.llmCatalog != null) ? "目录已连接" : "设备已配置") :
         app.preview
             ? "界面预览"
             : app.catalog != null && !app.localCatalog && !app.catalog.stale()
@@ -367,10 +426,10 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     root.addView(rule, new LinearLayout.LayoutParams(-1, dp(1)));
     nav = horizontal();
     nav.setPadding(dp(12), dp(9), dp(12), dp(9));
-    String[] pages = {"studio", "history", "settings"},
-        names = {"创作", "任务", "连接"},
-        icons = {"spark", "history", "settings"};
-    for (int i = 0; i < 3; i++) {
+    String[] pages = {"studio", "workflows", "history", "settings"},
+        names = {"创作", "工作流", "任务", "连接"},
+        icons = {"spark", "pen", "history", "settings"};
+    for (int i = 0; i < pages.length; i++) {
       String route = pages[i];
       boolean active = page.equals(route) || page.equals("result") && route.equals("history");
       LinearLayout item = vertical();
@@ -391,7 +450,30 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     root.addView(nav, new LinearLayout.LayoutParams(-1, -2));
   }
 
+  void refreshEngine() {
+    if (app.preview) return;
+    if (app.engine.equals("media") && app.hasToken("media") && app.mediaCatalog == null)
+      app.refreshMediaCatalog(false);
+    if (app.engine.equals("llm") && app.hasToken("llm") && app.llmCatalog == null)
+      app.refreshLlmModels(false);
+  }
+
+  void workflows() {
+    workflow.render();
+  }
+
   void studio() {
+    ui.segmented(content, new String[]{"codex","media","llm"},
+        new String[]{"CodexTask","媒体工坊","本地模型"},app.engine, engine -> {
+          app.setEngine(engine); refreshEngine();
+        });
+    gap(content,20);
+    if (app.engine.equals("media")) { media.render(); return; }
+    if (app.engine.equals("llm")) { llm.render(); return; }
+    codexStudio();
+  }
+
+  void codexStudio() {
     LinearLayout hero = horizontal();
     LinearLayout words = vertical();
     words.addView(mono("CODEX TASK / MOBILE STUDIO", 10, MINT));
@@ -472,6 +554,8 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
         });
     composer.addView(input, new LinearLayout.LayoutParams(-1, -2));
     gap(composer, 8);
+    ui.voice(composer,input);
+    gap(composer,8);
     attachments(composer);
     if (app.mode.equals("image")) {
       gap(composer, 18);
@@ -619,6 +703,12 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     hint(box, "这里选择的是调用工具的主模型；底层绘图模型由上游选择，具体版本未知。", MUTED);
   }
 
+  void launchGateway(Runnable submit) {
+    launching = true;
+    submit.run();
+    if (!app.submitting) launching = false;
+  }
+
   void launchSubmit() {
     launching = true;
     app.submit();
@@ -679,6 +769,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
 
   EditText field(String value, String hint, boolean password) {
     EditText t = new EditText(this);
+    t.setMinimumHeight(dp(48));
     t.setTextColor(INK);
     t.setHintTextColor(MUTED);
     t.setTextSize(14);
@@ -772,6 +863,10 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     count.setGravity(Gravity.END);
     line.addView(count, new LinearLayout.LayoutParams(0, -2, 1));
     parent.addView(line);
+    gap(parent, 8);
+    parent.addView(button("实时拍照", null, false, () -> inputsUi.camera("codex","image","image/*")));
+    gap(parent,8);
+    hint(parent,"也可从外部 App 分享图片到 Prism Task",MUTED);
     if (!app.inputs.isEmpty()) {
       gap(parent, 12);
       HorizontalScrollView hs = new HorizontalScrollView(this);
@@ -856,7 +951,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
   void settings() {
     title("CONNECTION / 设备连接", "连接你的工作台", "配置一次，在手机上测试服务里的模型与思考等级。");
     LinearLayout box = card(content);
-    eyebrow(box, "SERVICE / 服务地址");
+    eyebrow(box, "CodexTask / 服务地址");
     EditText endpoint = field(app.base, "https://HOST/services/codex-task", false);
     endpoint.setContentDescription("服务地址");
     box.addView(endpoint, new LinearLayout.LayoutParams(-1, -2));
@@ -884,8 +979,8 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
               }
             }),
         new LinearLayout.LayoutParams(-1, dp(52)));
-    gap(content, 16);
-    LinearLayout catalog = card(content);
+    gap(box, 16);
+    LinearLayout catalog = box;
     eyebrow(catalog, "CATALOG / 模型目录");
     catalogStatus = text(catalogLine(), 13, INK, false);
     catalog.addView(catalogStatus);
@@ -906,25 +1001,9 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
         new LinearLayout.LayoutParams(-1, dp(48)));
     gap(catalog, 10);
     hint(catalog, "普通查询缓存 5 分钟，手动刷新间隔至少 15 秒。失败时保留已有选择，不会静默更换等级。", MUTED);
-    gap(content, 16);
-    LinearLayout privacy = card(content);
-    eyebrow(privacy, "ON DEVICE / 本机数据");
-    hint(
-        privacy, "最近 30 条任务保存在本机，图片产物下载后可离线查看。仅在 App 进程存活时轮询；重新打开会恢复未完成任务。服务端记录通常保留 24 小时。", MUTED);
-    gap(privacy, 16);
-    privacy.addView(
-        button(
-            "清除本机任务记录",
-            "history",
-            false,
-            () ->
-                new AlertDialog.Builder(this)
-                    .setTitle("清除本机记录？")
-                    .setMessage("同时删除已下载的图片，不会删除服务端任务。")
-                    .setNegativeButton("保留", null)
-                    .setPositiveButton("清除", (d, w) -> app.clearHistory())
-                    .show()));
-    gap(privacy, 10);
+    gap(box, 16);
+    LinearLayout privacy = box;
+    eyebrow(privacy, "CODEX / 设备凭证");
     privacy.addView(
         button(
             "移除设备 Token",
@@ -945,19 +1024,20 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
                           app.configure(app.base, "");
                         })
                     .show()));
-    gap(content, 20);
-    content.addView(
+    gap(box, 20);
+    box.addView(
         button(
             app.preview ? "退出界面预览" : "查看界面预览",
             "eye",
             false,
             () -> {
               app.enterPreview(!app.preview);
-              if (app.preview) navigate("studio");
+              if (app.preview) { app.setEngine("codex"); navigate("studio"); }
             }),
         new LinearLayout.LayoutParams(-1, dp(48)));
+    engineSettings.render();
     gap(content, 22);
-    TextView footer = mono("PRISM TASK  0.3.0  /  DIRECT ONLY", 10, MUTED);
+    TextView footer = mono("PRISM TASK  0.3.0  /  三引擎", 10, MUTED);
     footer.setGravity(Gravity.CENTER);
     content.addView(footer);
   }
@@ -976,7 +1056,15 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
 
   void history() {
     title("RUNS / 任务记录", "每一次尝试", "查看真实任务状态、模型选择与本机保存的结果。");
-    if (app.jobs.isEmpty()) {
+    ui.chips(content,new String[]{"all","codex","media","llm","workflows"},
+        new String[]{"全部","CodexTask","媒体工坊","本地模型","工作流"},historyFilter,v->{
+          historyFilter=v;renderPreservingScroll();
+        });
+    gap(content,16);
+    List<PrismApp.Job> visible = app.jobs.stream().filter(j -> historyFilter.equals("all") ||
+        historyFilter.equals(j.engine) || historyFilter.equals("workflows") &&
+            (j.engine.equals("workflow") || j.task.equals("director"))).toList();
+    if (visible.isEmpty()) {
       LinearLayout empty = card(content);
       empty.setGravity(Gravity.CENTER);
       empty.addView(new Prism(this), new LinearLayout.LayoutParams(dp(150), dp(150)));
@@ -988,12 +1076,12 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       empty.addView(button("去创作", "arrow", true, () -> navigate("studio")));
       return;
     }
-    for (PrismApp.Job job : app.jobs) {
+    for (PrismApp.Job job : visible) {
       LinearLayout card = card(content);
       LinearLayout top = horizontal();
       String icon = job.mode.equals("image") ? "image" : job.mode.equals("vision") ? "eye" : "pen";
       top.addView(new Icon(this, icon, MINT), new LinearLayout.LayoutParams(dp(22), dp(22)));
-      TextView type = text("  " + modeLabel(job.mode), 12, MUTED, false);
+      TextView type = text("  " + jobLabel(job) + (job.upscaled ? " · 已超清" : ""), 12, MUTED, false);
       top.addView(type, new LinearLayout.LayoutParams(0, -2, 1));
       top.addView(
           text(
@@ -1003,18 +1091,22 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
               true));
       card.addView(top);
       gap(card, 16);
-      card.addView(text(job.title(), 17, INK, true));
+      card.addView(text(job.title().isBlank() ? jobLabel(job) : job.title(), 17, INK, true));
       gap(card, 12);
       TextView meta =
           mono(
-              job.model + " / " + (job.effort == null ? "service default" : job.effort), 10, MUTED);
+              job.usesCodex() ? job.model + " / " + (job.effort == null ? "service default" : job.effort) : job.model, 10, MUTED);
       meta.setMaxLines(2);
       card.addView(meta);
       gap(card, 14);
       card.addView(text(format(job.created), 11, MUTED, false));
+      gap(card,8);
+      card.addView(button("删除记录", "close", false, () -> new AlertDialog.Builder(this)
+          .setTitle("删除此任务及本机产物？").setNegativeButton("保留",null)
+          .setPositiveButton("删除",(d,w)->app.deleteJob(job)).show()));
       card.setFocusable(true);
       card.setContentDescription(
-          modeLabel(job.mode) + "任务，" + statusLabel(job.status) + "，" + job.title());
+          jobLabel(job) + "任务，" + statusLabel(job.status) + "，" + job.title());
       card.setOnClickListener(
           v -> {
             selectedJob = job;
@@ -1043,7 +1135,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     }
     selectedJob = job;
     PrismApp.Job current = job;
-    title("RESULT / " + modeLabel(job.mode), statusLabel(job.status), format(job.created));
+    title("RESULT / " + jobLabel(job), statusLabel(job.status), format(job.created));
     LinearLayout meta = card(content);
     eyebrow(meta, "REQUEST / 提交信息");
     TextView request = text(job.prompt, 15, INK, false);
@@ -1051,7 +1143,8 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     meta.addView(request);
     gap(meta, 18);
     info(meta, job.mode.equals("image") ? "选择的主模型" : "选择模型", job.model);
-    info(meta, "思考等级", job.effort == null ? "服务默认（未传入）" : job.effort);
+    if (job.usesCodex()) info(meta, "思考等级", job.effort == null ? "服务默认（未传入）" : job.effort);
+    else if(job.upscaled) info(meta,"超清增强",job.upscaleModel);
     info(meta, "任务 ID", job.id);
     if (!job.references.isEmpty()) {
       gap(meta, 8);
@@ -1094,7 +1187,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       ProgressBar spinner = new ProgressBar(this);
       spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(MINT));
       row.addView(spinner, new LinearLayout.LayoutParams(dp(26), dp(26)));
-      TextView t = text("   " + (job.status.equals("queued") ? "任务已排队" : "模型正在工作"), 16, INK, true);
+      TextView t = text("   " + (job.usesCodex() ? (job.status.equals("queued") ? "任务已排队" : "模型正在工作") : MediaProtocol.stageLabel(job.stage)), 16, INK, true);
       row.addView(t);
       progress.addView(row);
       gap(progress, 14);
@@ -1145,15 +1238,13 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
         LinearLayout fail = card(content);
         hint(
             fail,
-            TaskFailure.describe(job.result.optString("errorCode", job.status), job.model, job.effort),
+            job.usesCodex() ? TaskFailure.describe(job.result.optString("errorCode", job.status), job.model, job.effort) : job.result.optString("errorMessage","任务未完成"),
             CORAL);
         gap(fail, 12);
-        fail.addView(mono(job.result.optString("errorCode", job.status), 10, MUTED));
+        if(job.usesCodex()) fail.addView(mono(job.result.optString("errorCode", job.status), 10, MUTED));
         gap(fail, 16);
         fail.addView(button("调整组合再试", "pen", false, () -> {
-          app.prompt = current.prompt;
-          app.mode = current.mode;
-          navigate("studio");
+          continueJob(current);
         }));
         gap(content, 16);
       }
@@ -1210,10 +1301,11 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
         gap(content, 16);
       }
       for (File file : job.files) {
+        if(!job.artifactKind(file).equals("image")) { players.result(content,job,file); continue; }
         LinearLayout imageCard = card(content);
         eyebrow(imageCard, "OUTPUT / 图片产物");
         ImageView image = imageView(file, 900);
-        List<File> gallery = List.copyOf(job.files);
+        List<File> gallery = job.files.stream().filter(f -> current.artifactKind(f).equals("image")).toList();
         image.setOnClickListener(v -> showImages(gallery, gallery.indexOf(file)));
         image.setAdjustViewBounds(true);
         image.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -1234,6 +1326,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
         sp.leftMargin = dp(8);
         actions.addView(button("分享", "share", false, () -> shareFile(file)), sp);
         imageCard.addView(actions);
+        players.relay(imageCard,file,false);
         gap(content, 16);
       }
       if (!job.message.isBlank()) {
@@ -1244,7 +1337,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       if (artifacts != null
           && artifacts.length() > job.files.size()
           && job.status.equals("completed")) {
-        content.addView(button("重新下载图片产物", "download", false, () -> app.download(current)));
+        content.addView(button("重新下载产物", "download", false, () -> app.download(current)));
         gap(content, 16);
       }
       JSONObject usage = job.result.optJSONObject("usage");
@@ -1263,12 +1356,32 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
               "pen",
               true,
               () -> {
-                app.prompt = current.prompt;
-                app.mode = current.mode;
-                navigate("studio");
+                continueJob(current);
               }),
           new LinearLayout.LayoutParams(-1, dp(54)));
     }
+  }
+
+  static String jobLabel(PrismApp.Job job) {
+    if ("workflow".equals(job.engine)) return "工作流 · " + UiKit.safe(job.task);
+    return UiKit.engine(job.engine) + " · " + ("codex".equals(job.engine) ? modeLabel(job.mode) :
+        UiKit.task(job.task.isEmpty() ? job.kind : job.task));
+  }
+
+  void continueJob(PrismApp.Job j) {
+    if ("workflow".equals(j.engine)) { navigate("workflows"); return; }
+    switch (j.engine) {
+      case "llm" -> { app.llmDraft.prompt=j.prompt; app.llmDraft.model=j.model; }
+      case "media" -> {
+        if (Arrays.stream(MediaStudioSection.GROUPS).flatMap(Arrays::stream).anyMatch(t -> t.equals(j.task)))
+          app.mediaDraft.task=j.task;
+        app.mediaDraft.draft().prompt=j.prompt;
+        app.mediaDraft.draft().profile=j.model;
+      }
+      default -> { app.prompt=j.prompt;app.mode=j.mode; }
+    }
+    app.setEngine(Set.of("codex","media","llm").contains(j.engine)?j.engine:"codex");
+    navigate("studio");
   }
 
   ImageView imageView(File file, int target) {
@@ -1303,6 +1416,10 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
   }
 
   void shareFile(File file) {
+    shareFile(file, MediaProcessor.normalizeMime(null,file.getName()));
+  }
+
+  void shareFile(File file,String type) {
     if (!file.isFile()) {
       toast("图片文件已移除");
       return;
@@ -1318,7 +1435,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
                   file.toPath(), copy.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
               runOnUiThread(
                   () -> {
-                    if (!isDestroyed()) shareFile(copy);
+                    if (!isDestroyed()) shareFile(copy,type);
                   });
             } catch (Exception ignored) {
               runOnUiThread(() -> toast("图片分享准备失败"));
@@ -1327,14 +1444,14 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       return;
     }
     Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".files", file);
-    String mime = getContentResolver().getType(uri);
+    String mime = type.equals("application/octet-stream") ? getContentResolver().getType(uri) : type;
     Intent intent =
         new Intent(Intent.ACTION_SEND)
             .setType(mime == null ? "image/png" : mime)
             .putExtra(Intent.EXTRA_STREAM, uri)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
     intent.setClipData(ClipData.newUri(getContentResolver(), "Prism image", uri));
-    startActivity(Intent.createChooser(intent, "分享图片"));
+    startActivity(Intent.createChooser(intent, "分享文件"));
   }
 
   File privateImage(String path) {
@@ -1345,7 +1462,9 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       if (file.isFile()
           && (parent.equals(app.artifactDir().getCanonicalFile())
               || parent.equals(new File(getCacheDir(), "inputs").getCanonicalFile())
-              || parent.equals(new File(getCacheDir(), "shared").getCanonicalFile()))) return file;
+              || parent.equals(new File(getCacheDir(), "shared").getCanonicalFile())
+                || parent.equals(new File(getFilesDir(), "characters").getCanonicalFile())
+              || parent.equals(new File(getCacheDir(), "camera").getCanonicalFile()))) return file;
     } catch (IOException ignored) {
     }
     return null;
@@ -1392,7 +1511,8 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       case "failed" -> "执行失败";
       case "cancelled" -> "已取消";
       case "needs_input" -> "需要补充输入";
-      default -> status;
+      case "upscaling" -> "超清处理中";
+      default -> UiKit.safe(status);
     };
   }
 
@@ -1416,6 +1536,6 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
   }
 
   void toast(String message) {
-    Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    if (!isDestroyed()) Toast.makeText(this, UiKit.safe(message), Toast.LENGTH_LONG).show();
   }
 }

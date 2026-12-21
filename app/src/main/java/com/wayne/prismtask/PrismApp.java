@@ -14,6 +14,20 @@ import org.json.*;
 
 public final class PrismApp extends Application {
   public static final String DEFAULT_BASE = "https://wangye.xin/services/codex-task";
+  public static final String DEFAULT_MEDIA_BASE = "https://wangye.xin/services/media";
+  public String engine = "codex", mediaBase = DEFAULT_MEDIA_BASE, llmBase = "";
+  public boolean keepAllJobs, refreshingMedia, refreshingLlm;
+  public MediaProtocol.MediaCatalog mediaCatalog;
+  public MediaProtocol.LlmCatalog llmCatalog;
+  public CharacterLibrary characterLibrary;
+  boolean characterLibraryLoading = true;
+  public LocalAsrEngine localAsr;
+  final MediaStudioSection.State mediaDraft = new MediaStudioSection.State();
+  final LocalLlmSection.Draft llmDraft = new LocalLlmSection.Draft();
+  final WorkflowDrafts workflows = new WorkflowDrafts();
+  boolean asrWorking;
+  int asrProgress;
+  private long lastMediaRefresh, lastLlmRefresh;
 
   public interface Listener {
     void changed(String event);
@@ -40,11 +54,19 @@ public final class PrismApp extends Application {
   volatile Job active;
   private ScheduledFuture<?> polling;
   private int failures;
+  private boolean loadingHistory = true;
 
   public record InputImage(File file, String name, String mime, int bytes) {}
 
   public static final class Job {
     public String id, base, url, mode, prompt, model, effort, status, message = "";
+    public String engine = "codex", kind = "", stage = "", upscaleModel = "", credentialSlot = "";
+    public String task = "";
+    public boolean upscaled;
+    /** The workflow tag is for history; transport still determines wire and credential handling. */
+    public boolean usesCodex() { return "codex".equals(engine) || "workflow".equals(engine) && "codex".equals(kind); }
+    public boolean usesLlm() { return "llm".equals(engine) || "workflow".equals(engine) && "llm".equals(kind); }
+    public JSONObject mediaMeta = new JSONObject();
     public long created;
     public boolean tracking = true;
     public JSONObject result = new JSONObject();
@@ -53,6 +75,25 @@ public final class PrismApp extends Application {
 
     public String title() {
       return prompt.length() > 70 ? prompt.substring(0, 70) + "…" : prompt;
+    }
+
+    /** MIME of a persisted artifact, independent of current engine selection. */
+    public String artifactMime(File file) {
+      JSONArray artifacts = result.optJSONArray("artifacts");
+      if (artifacts != null) for (int i = 0; i < artifacts.length(); i++) {
+        JSONObject item = artifacts.optJSONObject(i);
+        if (item == null) continue;
+        int index = usesCodex() ? i : item.optInt("index", -1);
+        String mime = item.optString("mime", item.optString("mimeType", ""));
+        if (index >= 0 && mime.matches("(image|audio|video)/[a-zA-Z0-9.+-]+")
+            && file.getName().matches(".*-" + index + "\\.[a-zA-Z0-9]+")) return mime;
+      }
+      return MediaProcessor.normalizeMime(null, file.getName());
+    }
+
+    public String artifactKind(File file) {
+      String mime = artifactMime(file);
+      return mime.substring(0, mime.indexOf('/'));
     }
 
     JSONObject json() throws JSONException {
@@ -69,6 +110,14 @@ public final class PrismApp extends Application {
           .put("model", model)
           .put("effort", effort == null ? JSONObject.NULL : effort)
           .put("status", status)
+          .put("engine", engine)
+          .put("kind", kind)
+          .put("task", task)
+          .put("stage", stage)
+          .put("credentialSlot", credentialSlot)
+          .put("upscaled", upscaled)
+          .put("upscaleModel", upscaleModel)
+          .put("mediaMeta", mediaMeta)
           .put("tracking", tracking)
           .put("created", created)
           .put("result", result)
@@ -88,6 +137,14 @@ public final class PrismApp extends Application {
       x.model = j.getString("model");
       x.effort = Protocol.nullable(j, "effort");
       x.status = j.getString("status");
+      x.engine = j.optString("engine", "codex");
+      x.kind = j.optString("kind", "");
+      x.task = j.optString("task", "");
+      x.stage = j.optString("stage", "");
+      x.credentialSlot = j.optString("credentialSlot", "");
+      x.upscaled = j.optBoolean("upscaled");
+      x.upscaleModel = j.optString("upscaleModel", "");
+      if (j.optJSONObject("mediaMeta") != null) x.mediaMeta = j.optJSONObject("mediaMeta");
       x.created = j.getLong("created");
       x.tracking = j.optBoolean("tracking", true);
       x.result = j.optJSONObject("result");
@@ -116,9 +173,32 @@ public final class PrismApp extends Application {
   @Override
   public void onCreate() {
     super.onCreate();
+    final long startedAt = System.currentTimeMillis();
     prefs = getSharedPreferences("prism", MODE_PRIVATE);
     vault = new Vault(this);
     base = prefs.getString("base", DEFAULT_BASE);
+    engine = prefs.getString("engine", "codex");
+    mediaBase = prefs.getString("mediaBase", DEFAULT_MEDIA_BASE);
+    llmBase = prefs.getString("llmBase", "");
+    keepAllJobs = prefs.getBoolean("keepAllJobs", false);
+    localAsr = new LocalAsrEngine(this, () -> {
+      MediaApi client = mediaClient(mediaBase, "media");
+      return new LocalAsrEngine.Remote(client, getCacheDir());
+    });
+    localAsr.setRemoteAllowed(prefs.getBoolean("remoteAsr", false));
+    asrProgress = localAsr.isModelDownloaded() ? 100 : 0;
+    io.execute(() -> {
+      CharacterLibrary library = null;
+      try { library = new CharacterLibrary(getFilesDir()); }
+      catch (IOException | JSONException ignored) { /* Keep the existing data untouched. */ }
+      CharacterLibrary loaded = library;
+      main.post(() -> {
+        characterLibrary = loaded;
+        characterLibraryLoading = false;
+        emit("workflow");
+      });
+    });
+    loadMediaCatalogs();
     loadSelection();
     loadCatalog();
     io.execute(
@@ -138,9 +218,10 @@ public final class PrismApp extends Application {
           main.post(
               () -> {
                 jobs.addAll(restored);
+                loadingHistory = false;
                 emit("job");
-                for (Job j : jobs)
-                  if (j.tracking && j.base.equals(base) && !Protocol.terminal(j.status)) {
+                if (active == null && !submitting) for (Job j : jobs)
+                  if (j.tracking && connected(j) && !terminal(j)) {
                     active = j;
                     resume(j);
                     break;
@@ -154,10 +235,17 @@ public final class PrismApp extends Application {
           File[] abandoned =
               getCacheDir()
                   .listFiles((dir, name) -> name.startsWith("request-") && name.endsWith(".json"));
-          if (abandoned != null) for (File f : abandoned) f.delete();
+          if (abandoned != null) for (File f : abandoned) if (f.lastModified() < startedAt) f.delete();
+          File[] parts = getCacheDir().listFiles((dir, name) -> name.startsWith("media-payload-") && name.endsWith(".part"));
+          if (parts != null) for (File f : parts) if (f.lastModified() < startedAt) f.delete();
+          File[] workflowTemps = getCacheDir().listFiles((dir, name) -> name.startsWith("director-") ||
+              name.startsWith("workflow-upscale-"));
+          if (workflowTemps != null) for (File f : workflowTemps) if (f.lastModified() < startedAt) f.delete();
+          File[] artifactParts = artifactDir().listFiles((dir, name) -> name.startsWith("artifact-") && name.endsWith(".part"));
+          if (artifactParts != null) for (File f : artifactParts) if (f.lastModified() < startedAt) f.delete();
           File dir = new File(getCacheDir(), "inputs");
           File[] old = dir.listFiles();
-          if (old != null) for (File f : old) f.delete();
+          if (old != null) for (File f : old) if (f.lastModified() < startedAt) f.delete();
         });
   }
 
@@ -250,7 +338,7 @@ public final class PrismApp extends Application {
   }
 
   public synchronized boolean configure(String endpoint, String token) {
-    if (submitting || refreshing) {
+    if (submitting || workflowCompleting() || refreshing) {
       error("请先等待当前提交或目录查询结束");
       return false;
     }
@@ -344,7 +432,7 @@ public final class PrismApp extends Application {
   }
 
   public void submit() {
-    if (submitting || active != null && !Protocol.terminal(active.status)) {
+    if (submitting || workflowCompleting() || active != null && !terminal(active)) {
       error("已有任务在运行，请先等待完成或取消");
       return;
     }
@@ -388,6 +476,11 @@ public final class PrismApp extends Application {
     job.status = "submitting";
     List<InputImage> images = List.copyOf(inputs);
     String imageSize = size, imageQuality = quality;
+    submitCodex(job, images, imageSize, imageQuality, null);
+  }
+
+  private void submitCodex(Job job, List<InputImage> images, String imageSize, String imageQuality,
+      ExtractCallback callback) {
     submitting = true;
     notice = "正在上传并提交，请保持 App 打开";
     emit("job");
@@ -426,6 +519,7 @@ public final class PrismApp extends Application {
                   submitting = false;
                   active = job;
                   jobs.add(0, job);
+                  if (callback != null) extracts.put(job, callback);
                   trimJobs();
                   persist();
                   emit("job");
@@ -446,6 +540,7 @@ public final class PrismApp extends Application {
                   submitting = false;
                   error(message);
                   emit("job");
+                  if (callback != null) callback.finished(null, message);
                 });
           } finally {
             payload.delete();
@@ -454,8 +549,11 @@ public final class PrismApp extends Application {
   }
 
   private void trimJobs() {
-    while (jobs.size() > 30) {
-      Job old = jobs.remove(jobs.size() - 1);
+    while (!keepAllJobs && jobs.size() > 30) {
+      int i = jobs.size() - 1;
+      while (i >= 0 && (jobs.get(i) == active || downloading.contains(downloadKey(jobs.get(i))))) i--;
+      if (i < 0) break;
+      Job old = jobs.remove(i);
       for (File f : old.files) f.delete();
       for (File f : old.references) f.delete();
     }
@@ -467,7 +565,8 @@ public final class PrismApp extends Application {
   }
 
   private void poll(Job job) {
-    if (active != job || Protocol.terminal(job.status)) return;
+    if (active != job || terminal(job)) return;
+    if (!job.usesCodex()) { pollMedia(job); return; }
     try {
       JSONObject response = api(job.base).poll(job.url);
       String status = response.getString("status");
@@ -508,6 +607,7 @@ public final class PrismApp extends Application {
               if (status.equals("completed")) download(job);
               else if (status.equals("needs_input"))
                 job.message = "服务需要更多输入；此版本仅提供 Direct 测试，请调整提示词后创建新任务";
+              if (!status.equals("completed")) finishExtract(job, "任务未完成");
               persist();
               emit("job");
             } else schedule(job, status.equals("queued") ? 3 : 2);
@@ -522,20 +622,21 @@ public final class PrismApp extends Application {
             persist();
             emit("job");
             if (!stop) schedule(job, Math.min(30, 3 * ++failures));
+            else finishExtract(job, job.message);
           });
     }
   }
 
   public void resume(Job job) {
-    if (preview || !base.equals(job.base)) {
+    if (preview || !connected(job)) {
       error("请先连接此任务所属的服务");
       return;
     }
-    if (active != null && active != job && !Protocol.terminal(active.status)) {
+    if (active != null && active != job && !terminal(active)) {
       error("请先完成当前任务的跟踪");
       return;
     }
-    if (Protocol.terminal(job.status)) {
+    if (terminal(job)) {
       if (job.status.equals("completed")) download(job);
       return;
     }
@@ -554,22 +655,27 @@ public final class PrismApp extends Application {
       if (polling != null) polling.cancel(false);
     }
     job.message = "已停止本机跟踪，服务端任务状态尚未确认；可随时重新查询。";
+    finishExtract(job, job.message);
     persist();
     emit("job");
   }
 
   public void cancel(Job job) {
-    if (!base.equals(job.base)) {
+    if (!connected(job)) {
       error("请先连接此任务所属的服务");
       return;
     }
     io.execute(
         () -> {
           try {
-            api(job.base).cancel(job.url);
+            if (job.usesCodex()) api(job.base).cancel(job.url);
+            else {
+              MediaApi client = mediaClient(job.base, slot(job));
+              client.cancel(job.url, client.credential());
+            }
             main.post(
                 () -> {
-                  if (!Protocol.terminal(job.status)) {
+                  if (!terminal(job) && (active == null || active == job)) {
                     active = job;
                     schedule(job, 0);
                   }
@@ -590,7 +696,8 @@ public final class PrismApp extends Application {
   private final Set<String> downloading = new HashSet<>();
 
   public void download(Job job) {
-    if (!job.base.equals(base) || preview || !downloading.add(job.id)) return;
+    if (!connected(job) || preview || !downloading.add(downloadKey(job))) return;
+    if (!job.usesCodex()) { downloadMedia(job); return; }
     job.message = "正在下载图片产物";
     emit("job");
     io.execute(
@@ -626,15 +733,593 @@ public final class PrismApp extends Application {
           String error = failure;
           main.post(
               () -> {
-                downloading.remove(job.id);
+                downloading.remove(downloadKey(job));
                 job.files = files;
                 job.message = error;
+                trimJobs();
                 persist();
                 emit("job");
+                finishExtract(job, error);
               });
         });
   }
 
+
+  public void setEngine(String value) {
+    if (!Set.of("codex", "media", "llm").contains(value)) throw new IllegalArgumentException();
+    engine = value;
+    prefs.edit().putString("engine", value).apply();
+    emit("settings");
+  }
+
+  void downloadAsrModel() {
+    if (asrWorking || localAsr.isDownloading() || !localAsr.nativeAvailable()) return;
+    asrWorking = true;
+    asrProgress = 0;
+    emit("asr");
+    io.execute(() -> {
+      try {
+        localAsr.downloadModel((bytes, total) -> {
+          int percent = (int)(100 * bytes / Math.max(1, total));
+          main.post(() -> {
+            if (asrProgress != percent) { asrProgress = percent; emit("asr"); }
+          });
+        });
+      } catch (Exception e) { main.post(() -> error("模型下载未完成，请检查网络或重试")); }
+      finally { main.post(() -> { asrWorking = false; asrProgress = localAsr.isModelDownloaded() ? 100 : 0; emit("asr"); }); }
+    });
+  }
+
+  void deleteAsrModel() {
+    if (asrWorking) return;
+    asrWorking = true;
+    emit("asr");
+    io.execute(() -> {
+      try { localAsr.deleteModel(); }
+      catch (Exception e) { main.post(() -> error("模型删除失败")); }
+      finally { main.post(() -> { asrWorking = false; asrProgress = localAsr.isModelDownloaded() ? 100 : 0; emit("asr"); }); }
+    });
+  }
+
+  public void setKeepAllJobs(boolean keep) {
+    keepAllJobs = keep;
+    prefs.edit().putBoolean("keepAllJobs", keep).apply();
+    trimJobs();
+    persist();
+    emit("job");
+  }
+
+  private static boolean terminal(Job job) {
+    return job.usesCodex() ? Protocol.terminal(job.status) : MediaProtocol.terminal(job.status);
+  }
+
+  private String llmEndpoint() { return llmBase.isEmpty() ? mediaBase : llmBase; }
+  private String llmSlot() { return llmBase.isEmpty() ? "media" : "llm"; }
+  private String slot(Job job) {
+    if ("studio".equals(job.kind)) return "studio";
+    if (job.usesLlm()) return "media".equals(job.credentialSlot) ? "media" : "llm";
+    return "media";
+  }
+
+  private boolean connected(Job job) {
+    if (job.usesCodex()) return base.equals(job.base);
+    if (job.usesLlm()) return slot(job).equals(llmSlot()) && llmEndpoint().equals(job.base);
+    return ("media".equals(job.engine) || "workflow".equals(job.engine) && "media".equals(job.kind))
+        && mediaBase.equals(job.base);
+  }
+
+  private synchronized MediaApi mediaClient(String endpoint, String slot) throws Exception {
+    String current = switch (slot) {
+      case "media", "studio" -> mediaBase;
+      case "llm" -> llmBase;
+      default -> "";
+    };
+    if (!endpoint.equals(current) || current.isBlank())
+      throw new Api.Failure(400, "请先连接此任务所属的服务");
+    String token = vault.readBound(slot, endpoint);
+    if (token.isBlank()) throw new Api.Failure(401, "请先填写对应服务的凭证");
+    return new MediaApi(endpoint, token);
+  }
+
+  public boolean hasToken(String slot) {
+    if ("codex".equals(slot)) return hasToken();
+    try {
+      return !vault.readBound("llm".equals(slot) ? llmSlot() : slot,
+          "llm".equals(slot) ? llmEndpoint() : mediaBase).isBlank();
+    } catch (Exception e) { return false; }
+  }
+
+  private static void checkToken(String token) {
+    if (token != null && (token.length() > 4096 || token.chars().anyMatch(Character::isWhitespace)))
+      throw new IllegalArgumentException("凭证中含空白字符或长度异常");
+  }
+
+  public synchronized boolean configureMedia(String endpoint, String normalToken, String studioToken) {
+    if (submitting || workflowCompleting() || refreshingMedia || refreshingLlm || (active != null && !active.usesCodex())) {
+      error("请先等待当前操作结束");
+      return false;
+    }
+    try {
+      String normalized = Protocol.base(endpoint);
+      if (!normalized.equals(mediaBase) && (normalToken == null || studioToken == null))
+        throw new IllegalArgumentException("切换服务时请重新输入凭证，未使用的凭证可留空");
+      checkToken(normalToken); checkToken(studioToken);
+      Map<String, String> tokens = new HashMap<>();
+      if (normalToken != null) tokens.put("media", normalToken);
+      if (studioToken != null) tokens.put("studio", studioToken);
+      vault.writeBoundSlots(tokens, normalized);
+      mediaBase = normalized;
+      prefs.edit().putString("mediaBase", mediaBase).apply();
+      loadMediaCatalogs();
+      lastMediaRefresh = lastLlmRefresh = 0;
+      emit("settings");
+      refreshMediaCatalog(false);
+      if (llmBase.isEmpty()) refreshLlmModels(false);
+      return true;
+    } catch (IllegalArgumentException e) { error(e.getMessage()); }
+    catch (Exception e) { error("安全存储写入失败，请重试"); }
+    return false;
+  }
+
+  public synchronized boolean configureLlm(String endpoint, String token, boolean reuseMedia) {
+    if (submitting || workflowCompleting() || refreshingLlm || (active != null && active.usesLlm())) {
+      error("请先等待当前操作结束");
+      return false;
+    }
+    try {
+      String normalized = reuseMedia ? "" : Protocol.base(endpoint);
+      if (!reuseMedia && !normalized.equals(llmBase) && token == null)
+        throw new IllegalArgumentException("切换服务时请重新输入凭证");
+      checkToken(token);
+      if (!reuseMedia && token != null) vault.writeBoundSlots(Map.of("llm", token), normalized);
+      llmBase = normalized;
+      prefs.edit().putString("llmBase", llmBase).apply();
+      loadMediaCatalogs();
+      lastLlmRefresh = 0;
+      emit("settings");
+      refreshLlmModels(false);
+      return true;
+    } catch (IllegalArgumentException e) { error(e.getMessage()); }
+    catch (Exception e) { error("安全存储写入失败，请重试"); }
+    return false;
+  }
+
+  private String catalogKey(String kind, String endpoint) {
+    return kind + "_catalog_" + UUID.nameUUIDFromBytes(endpoint.getBytes(StandardCharsets.UTF_8));
+  }
+
+  private void loadMediaCatalogs() {
+    mediaCatalog = null;
+    llmCatalog = null;
+    try { mediaCatalog = MediaProtocol.parseMediaCatalog(new JSONObject(prefs.getString(catalogKey("media", mediaBase), ""))); }
+    catch (JSONException ignored) {}
+    try { llmCatalog = MediaProtocol.parseLlmCatalog(new JSONObject(prefs.getString(catalogKey("llm", llmEndpoint()), ""))); }
+    catch (JSONException ignored) {}
+  }
+
+  public void refreshMediaCatalog(boolean force) {
+    if (preview || refreshingMedia) return;
+    if (force && System.currentTimeMillis() - lastMediaRefresh < 15000) {
+      error("手动刷新间隔至少 15 秒，稍后再试"); return;
+    }
+    String endpoint = mediaBase;
+    refreshingMedia = true;
+    lastMediaRefresh = System.currentTimeMillis();
+    emit("mediaCatalog");
+    io.execute(() -> {
+      try {
+        MediaProtocol.MediaCatalog fetched = mediaClient(endpoint, "media").catalog();
+        main.post(() -> {
+          refreshingMedia = false;
+          if (mediaBase.equals(endpoint)) {
+            mediaCatalog = fetched;
+            prefs.edit().putString(catalogKey("media", endpoint), fetched.raw().toString()).apply();
+          }
+          emit("mediaCatalog");
+        });
+      } catch (Exception e) {
+        String message = friendly(e);
+        main.post(() -> { refreshingMedia = false; error(message); emit("mediaCatalog"); });
+      }
+    });
+  }
+
+  public void refreshLlmModels(boolean force) {
+    if (preview || refreshingLlm) return;
+    if (force && System.currentTimeMillis() - lastLlmRefresh < 15000) {
+      error("手动刷新间隔至少 15 秒，稍后再试"); return;
+    }
+    String endpoint = llmEndpoint(), credential = llmSlot();
+    refreshingLlm = true;
+    lastLlmRefresh = System.currentTimeMillis();
+    emit("llmCatalog");
+    io.execute(() -> {
+      try {
+        MediaProtocol.LlmCatalog fetched = mediaClient(endpoint, credential).llmModels();
+        main.post(() -> {
+          refreshingLlm = false;
+          if (llmEndpoint().equals(endpoint) && llmSlot().equals(credential)) {
+            llmCatalog = fetched;
+            prefs.edit().putString(catalogKey("llm", endpoint), fetched.raw().toString()).apply();
+          }
+          emit("llmCatalog");
+        });
+      } catch (Exception e) {
+        String message = friendly(e);
+        main.post(() -> { refreshingLlm = false; error(message); emit("llmCatalog"); });
+      }
+    });
+  }
+
+  /** These entry points are main-thread state operations; upload and polling run on io. */
+  public void submitMediaJob(JSONObject job, Map<String, MediaPayload.Slot> files,
+      boolean upscale, String upscaleMode) {
+    try { submitGateway("media", MediaProtocol.mediaJob(job, upscale, upscaleMode), files, null, null); }
+    catch (JSONException | IllegalArgumentException e) { error("请检查媒体任务参数"); }
+  }
+
+  public void submitStudioJob(JSONObject job, Map<String, MediaPayload.Slot> files) {
+    try { submitGateway("studio", MediaProtocol.studioJob(job), files, null, null); }
+    catch (JSONException | IllegalArgumentException e) { error("请检查高级视频工坊参数及素材授权"); }
+  }
+
+  public void submitLlmJob(String profile, String prompt, int maxTokens, String systemPrompt, boolean thinking) {
+    try { submitGateway("llm", MediaProtocol.llmJob(profile, prompt, maxTokens, systemPrompt, thinking), Map.of(), null, null); }
+    catch (JSONException | IllegalArgumentException e) { error("请检查语言模型参数"); }
+  }
+
+  public interface ExtractCallback {
+    /** Called on main after artifact download, or on terminal failure; job may be null if submission failed. */
+    void finished(Job job, String error);
+  }
+  private final Map<Job, ExtractCallback> extracts = new IdentityHashMap<>();
+
+  private boolean workflowCompleting() {
+    return extracts.keySet().stream().anyMatch(j -> "workflow".equals(j.engine));
+  }
+
+  /** Completion callbacks run on main after results and local artifacts are available.
+   * On failure they receive null; the original job and error remain in history. */
+  public void submitWorkflowCodexText(String subTaskLabel, String prompt, String modelId, String effort,
+      java.util.function.Consumer<Job> onComplete) {
+    submitWorkflowCodex(subTaskLabel, prompt, modelId, effort, "text", null, null, onComplete);
+  }
+
+  public void submitWorkflowCodexImage(String subTaskLabel, String prompt, String modelId, String effort,
+      String size, String quality, boolean upscaleAfter, String upscaleMode, java.util.function.Consumer<Job> onComplete) {
+    submitWorkflowCodex(subTaskLabel, prompt, modelId, effort, "image", size, quality, job -> {
+      if (job == null || !upscaleAfter || job.files.isEmpty() || !hasToken("media")) {
+        if (job != null && upscaleAfter && !hasToken("media")) error("未配置媒体工坊，已保留原始生成图");
+        if (onComplete != null) onComplete.accept(job);
+        return;
+      }
+      upscaleWorkflowImage(subTaskLabel, job, upscaleMode, onComplete);
+    });
+  }
+
+  private void upscaleWorkflowImage(String label, Job original, String mode, java.util.function.Consumer<Job> complete) {
+    String endpoint = mediaBase;
+    workflows.preparing = true; emit("workflow");
+    io.execute(() -> {
+      File temp = null;
+      try {
+        temp = File.createTempFile("workflow-upscale-", ".jpg", getCacheDir());
+        MediaProcessor.prepareImageForMedia(this, original.files.get(0), MediaProcessor.MEDIA_PIXELS,
+            MediaProcessor.MEDIA_EDGE, temp);
+        JSONObject spec = new JSONObject().put("capability", "image_upscale").put("profile", mode);
+        File prepared = temp;
+        main.post(() -> {
+          workflows.preparing = false;
+          if (!endpoint.equals(mediaBase) || preview || active != null || submitting) {
+            prepared.delete();
+            error("连接或任务状态已变化，已保留原始生成图");
+            if (complete != null) complete.accept(original);
+            emit("workflow");
+            return;
+          }
+          submitWorkflowMedia(label + " · 超清", spec, Map.of("image", new MediaPayload.Slot(prepared, "image/jpeg")),
+              false, null, enhanced -> {
+                prepared.delete();
+                if (enhanced == null || enhanced.files.isEmpty()) {
+                  error("超清未完成，已保留原始生成图");
+                  if (complete != null) complete.accept(original);
+                } else if (complete != null) complete.accept(enhanced);
+              });
+          emit("workflow");
+        });
+      } catch (Exception e) {
+        if (temp != null) temp.delete();
+        main.post(() -> {
+          workflows.preparing = false;
+          error("超清素材准备失败，已保留原始生成图");
+          if (complete != null) complete.accept(original);
+          emit("workflow");
+        });
+      }
+    });
+  }
+
+  private void submitWorkflowCodex(String label, String prompt, String modelId, String effort, String mode,
+      String size, String quality, java.util.function.Consumer<Job> complete) {
+    if (preview || loadingHistory || submitting || workflowCompleting() || active != null ||
+        !hasToken() || modelId == null || modelId.isBlank() || prompt == null || prompt.isBlank() || prompt.length() > 100000) {
+      error("请检查连接、模型和提示词，并等待当前任务结束");
+      if (complete != null) complete.accept(null);
+      return;
+    }
+    Job job = new Job();
+    job.engine = "workflow"; job.kind = "codex"; job.task = label; job.credentialSlot = "codex";
+    job.base = base; job.mode = mode; job.prompt = prompt; job.model = modelId; job.effort = effort;
+    job.created = System.currentTimeMillis(); job.status = "submitting";
+    submitCodex(job, List.of(), size, quality, workflowCallback(complete));
+  }
+
+  private ExtractCallback workflowCallback(java.util.function.Consumer<Job> complete) {
+    return (job, failure) -> {
+      if (complete != null) complete.accept(failure == null || failure.isEmpty() ? job : null);
+    };
+  }
+
+  public void submitWorkflowLocalLlm(String subTaskLabel, String profile, String prompt, int maxTokens,
+      String systemPrompt, boolean thinking, java.util.function.Consumer<Job> onComplete) {
+    try {
+      submitGateway("llm", MediaProtocol.llmJob(profile, prompt, maxTokens, systemPrompt, thinking),
+          Map.of(), null, workflowCallback(onComplete), subTaskLabel);
+    } catch (JSONException | IllegalArgumentException e) {
+      error("请检查语言模型参数");
+      if (onComplete != null) onComplete.accept(null);
+    }
+  }
+
+  public void submitWorkflowMedia(String subTaskLabel, JSONObject jobBody, Map<String, MediaPayload.Slot> slots,
+      boolean upscale, String upscaleMode, java.util.function.Consumer<Job> onComplete) {
+    try {
+      submitGateway("media", MediaProtocol.mediaJob(jobBody, upscale, upscaleMode), slots, null,
+          workflowCallback(onComplete), subTaskLabel);
+    } catch (JSONException | IllegalArgumentException e) {
+      error("请检查工作流媒体参数");
+      if (onComplete != null) onComplete.accept(null);
+    }
+  }
+
+  public void extractDouyinVideo(String shareText, ExtractCallback callback) {
+    try { submitGateway("extract", MediaProtocol.extractRequest(shareText), Map.of(), shareText, callback); }
+    catch (JSONException | IllegalArgumentException e) {
+      String message = "请输入有效的视频分享内容";
+      error(message);
+      if (callback != null) callback.finished(null, message);
+    }
+  }
+
+  private void finishExtract(Job job, String message) {
+    ExtractCallback callback = extracts.remove(job);
+    if (callback != null) callback.finished(job, message);
+  }
+
+  private void submitGateway(String kind, JSONObject body, Map<String, MediaPayload.Slot> slots,
+      String shareText, ExtractCallback callback) {
+    submitGateway(kind, body, slots, shareText, callback, null);
+  }
+
+  private void submitGateway(String kind, JSONObject body, Map<String, MediaPayload.Slot> slots,
+      String shareText, ExtractCallback callback, String workflowLabel) {
+    if (preview || loadingHistory || submitting || workflowCompleting() || (active != null && !terminal(active))) {
+      String message = "请退出预览并等待当前任务结束";
+      error(message);
+      if (callback != null) callback.finished(null, message);
+      return;
+    }
+    Job job = new Job();
+    job.engine = "llm".equals(kind) ? "llm" : "media";
+    job.kind = kind;
+    job.base = "llm".equals(kind) ? llmEndpoint() : mediaBase;
+    job.credentialSlot = "llm".equals(kind) ? llmSlot() : "studio".equals(kind) ? "studio" : "media";
+    JSONObject spec = body.optJSONObject("job");
+    job.prompt = shareText != null ? shareText : spec.optString("prompt", "");
+    job.model = spec == null ? "视频提取" : spec.optString("profile", spec.optString("task", kind));
+    job.task = spec == null ? "extract" : spec.optString("capability", spec.optString("task", kind));
+    if (workflowLabel != null) {
+      job.engine = "workflow";
+      job.task = workflowLabel;
+      JSONArray shots = spec == null ? null : spec.optJSONArray("shots");
+      if (shots != null && shots.length() > 0) {
+        StringJoiner summary = new StringJoiner("\n");
+        for (int i = 0; i < shots.length(); i++) {
+          JSONObject shot = shots.optJSONObject(i);
+          if (shot != null) summary.add((i + 1) + ". " + shot.optString("prompt"));
+        }
+        job.prompt = summary.toString();
+      }
+      if (job.prompt.isBlank()) job.prompt = workflowLabel;
+    }
+    job.mode = "text";
+    job.status = "submitting";
+    job.created = System.currentTimeMillis();
+    Map<String, MediaPayload.Slot> files = new LinkedHashMap<>(slots);
+    submitting = true;
+    notice = "正在上传并提交，请保持 App 打开";
+    emit("job");
+    io.execute(() -> {
+      File payload = new File(getCacheDir(), "request-" + UUID.randomUUID() + ".json");
+      boolean sent = false;
+      try {
+        MediaApi client = mediaClient(job.base, job.credentialSlot);
+        JSONObject response;
+        if (shareText != null) {
+          sent = true;
+          response = client.submitExtract(shareText);
+        } else {
+          MediaPayload.write(payload, body, files);
+          sent = true;
+          response = client.submitJob(payload, client.credential());
+        }
+        job.id = response.getString("jobId");
+        job.url = response.getString("statusUrl");
+        job.stage = job.status = response.getString("status");
+        main.post(() -> {
+          submitting = false;
+          active = job;
+          jobs.add(0, job);
+          if (callback != null) extracts.put(job, callback);
+          trimJobs(); persist(); emit("job");
+          failures = 0; schedule(job, 1);
+        });
+      } catch (Exception e) {
+        String message = sent && !(e instanceof Api.Failure)
+            ? "提交响应未收到，服务可能已创建任务，请勿重复提交"
+            : !sent && e instanceof IOException && !(e instanceof Api.Failure)
+                ? "素材准备失败，请检查文件大小与存储空间" : friendly(e);
+        main.post(() -> {
+          submitting = false; error(message); emit("job");
+          if (callback != null) callback.finished(null, message);
+        });
+      } finally { payload.delete(); }
+    });
+  }
+
+  private void pollMedia(Job job) {
+    try {
+      MediaApi client = mediaClient(job.base, slot(job));
+      JSONObject response = client.poll(job.url, client.credential());
+      if (!job.id.equals(response.getString("jobId")) || !job.kind.equals(response.getString("kind")))
+        throw new JSONException("Invalid job response");
+      String status = response.getString("status");
+      if (!Set.of("queued", "running", "upscaling", "completed", "failed", "cancelled").contains(status))
+        throw new JSONException("Invalid status");
+      String stage = response.optString("stage", status);
+      JSONObject result = new JSONObject(), meta = new JSONObject();
+      JSONObject raw = response.optJSONObject("result");
+      if (raw != null) {
+        for (String field : List.of("text", "task", "profile", "upscaled", "upscaleModel", "title",
+            "duration", "width", "height", "fps", "stats")) {
+          if (raw.has(field)) { result.put(field, raw.get(field)); if (!field.equals("text")) meta.put(field, raw.get(field)); }
+        }
+        if ("failed".equals(status)) result.put("errorMessage", MediaProtocol.describeError(raw.optString("code")));
+        JSONArray artifacts = raw.optJSONArray("artifacts");
+        if (artifacts != null) {
+          JSONArray items = new JSONArray();
+          Set<Integer> indexes = new HashSet<>();
+          for (int i = 0; i < artifacts.length(); i++) {
+            JSONObject item = artifacts.getJSONObject(i);
+            int index = item.getInt("index");
+            String mime = item.getString("mime");
+            long size = item.getLong("size");
+            if (index < 0 || !indexes.add(index) || size <= 0 || size > MediaApi.MAX_ARTIFACT
+                || !mime.matches("(image|audio|video)/[a-zA-Z0-9.+-]+")) throw new JSONException("Invalid artifact");
+            String url = item.getString("url");
+            if (!Protocol.serviceLink(job.base, url).equals(Protocol.endpoint(job.base, "v1/jobs/" + job.id + "/artifacts/" + index)))
+              throw new JSONException("Invalid artifact link");
+            items.put(new JSONObject().put("index", index).put("mime", mime).put("mimeType", mime)
+                .put("kind", mime.substring(0, mime.indexOf('/'))).put("size", size).put("url", url));
+          }
+          result.put("artifacts", items);
+        }
+      }
+      if ("failed".equals(status) && !result.has("errorMessage"))
+        result.put("errorMessage", MediaProtocol.describeError(null));
+      main.post(() -> {
+        if (active != job) return;
+        job.status = status;
+        job.stage = stage;
+        job.result = result;
+        job.mediaMeta = meta;
+        job.upscaled = result.optBoolean("upscaled");
+        job.upscaleModel = result.optString("upscaleModel", "");
+        job.message = result.optString("errorMessage", "");
+        failures = 0;
+        if (terminal(job)) {
+          active = null;
+          if (status.equals("completed")) download(job);
+          else finishExtract(job, status.equals("cancelled") ? "任务已取消" : job.message);
+        } else schedule(job, status.equals("queued") ? 3 : 2);
+        persist(); emit("job");
+      });
+    } catch (Exception e) {
+      String message = friendly(e);
+      boolean stop = e instanceof Api.Failure f && Set.of(400, 401, 403, 404, 410).contains(f.status);
+      main.post(() -> {
+        if (active != job) return;
+        job.message = message + (stop ? "；点击重新查询可恢复跟踪" : "；自动重连中，不会重复提交");
+        persist(); emit("job");
+        if (!stop) schedule(job, Math.min(30, 3 * ++failures));
+        else finishExtract(job, job.message);
+      });
+    }
+  }
+
+  private String downloadKey(Job job) {
+    return job.engine + "|" + job.kind + "|" + job.base + "|" + job.id;
+  }
+
+  private void downloadMedia(Job job) {
+    job.message = "正在保存任务产物";
+    emit("job");
+    io.execute(() -> {
+      List<File> files = new ArrayList<>();
+      String failure = "";
+      try {
+        JSONArray artifacts = job.result.optJSONArray("artifacts");
+        if (artifacts != null && artifacts.length() > 0) {
+          MediaApi client = mediaClient(job.base, slot(job));
+          String prefix = UUID.nameUUIDFromBytes(downloadKey(job).getBytes(StandardCharsets.UTF_8)).toString();
+          for (int i = 0; i < artifacts.length(); i++) {
+            JSONObject item = artifacts.getJSONObject(i);
+            int index = item.getInt("index");
+            String mime = item.getString("mime");
+            long size = item.getLong("size");
+            if (index < 0 || size <= 0 || size > MediaApi.MAX_ARTIFACT) throw new JSONException("Invalid artifact");
+            String url = item.getString("url");
+            if (!Protocol.serviceLink(job.base, url).equals(Protocol.endpoint(job.base, "v1/jobs/" + job.id + "/artifacts/" + index)))
+              throw new JSONException("Invalid artifact link");
+            File out = new File(artifactDir(), prefix + "-" + index + extension(mime));
+            if (!out.isFile() || out.length() != size) client.downloadArtifact(url, client.credential(), out);
+            if (out.length() != size) { out.delete(); throw new IOException("产物下载不完整"); }
+            files.add(out);
+          }
+        }
+      } catch (Exception e) { failure = friendly(e); }
+      String message = failure;
+      main.post(() -> {
+        downloading.remove(downloadKey(job));
+        job.files = files;
+        job.message = message;
+        trimJobs(); persist(); emit("job");
+        finishExtract(job, message);
+      });
+    });
+  }
+
+  private static String extension(String mime) {
+    return switch (mime) {
+      case "image/jpeg" -> ".jpg"; case "image/png" -> ".png"; case "image/webp" -> ".webp";
+      case "image/gif" -> ".gif"; case "audio/wav", "audio/x-wav" -> ".wav";
+      case "audio/mpeg", "audio/mp3" -> ".mp3"; case "audio/flac" -> ".flac";
+      case "audio/mp4", "audio/m4a", "audio/x-m4a" -> ".m4a"; case "audio/aac" -> ".aac"; case "audio/ogg" -> ".ogg";
+      case "audio/amr" -> ".amr"; case "audio/webm", "video/webm" -> ".webm";
+      case "video/mp4" -> ".mp4"; case "video/quicktime" -> ".mov";
+      default -> ".bin";
+    };
+  }
+
+  public void deleteJob(Job job) {
+    if (active == job || downloading.contains(downloadKey(job))) { error("请先结束任务跟踪或下载"); return; }
+    if (jobs.remove(job)) {
+      for (File f : job.files) f.delete();
+      for (File f : job.references) f.delete();
+      finishExtract(job, "任务记录已删除");
+      persist(); emit("job");
+    }
+  }
+
+  /** Private persisted data, including artwork, character images and offline model files. */
+  public long storageUsedBytes() { return sizeOf(getFilesDir()); }
+  private static long sizeOf(File path) {
+    if (path.isFile()) return path.length();
+    long total = 0;
+    File[] files = path.listFiles();
+    if (files != null) for (File f : files) total += sizeOf(f);
+    return total;
+  }
   public void importImages(List<Uri> uris) {
     if (importing) return;
     importing = true;
@@ -726,6 +1411,7 @@ public final class PrismApp extends Application {
             for (File f : job.files) f.delete();
             for (File f : job.references) f.delete();
           }
+          main.post(() -> emit("storage"));
         });
   }
 
@@ -757,7 +1443,7 @@ public final class PrismApp extends Application {
   private final ExecutorService historyWriter = Executors.newSingleThreadExecutor();
 
   public void enterPreview(boolean enabled) {
-    if (active != null || submitting || refreshing) {
+    if (active != null || submitting || workflowCompleting() || refreshing) {
       error("请先等待当前操作结束");
       return;
     }
