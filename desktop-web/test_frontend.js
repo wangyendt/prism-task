@@ -150,6 +150,48 @@ test('failed Codex job shows the exact error code and upstream explanation',()=>
   modal.close();
 });
 
+test('failed tasks of every engine display one safe error code in history and detail',()=>{
+  try {
+    for(const kind of ['codex','llm','media','studio','extract']){
+      const fixture={localId:'failure',kind,status:'failed',created:1,errorMessage:'服务端资源繁忙，请重试',
+        result:{errorCode:'FUTURE_GATEWAY_FAILURE'}};
+      context.failureFixture=fixture;
+      run('state.jobs=[failureFixture];filter="all";showJob(failureFixture)');
+      for(const content of [byId('dialog').text(),run('historyView().text()')]){
+        assert.match(content,/服务端资源繁忙/);
+        assert.equal(content.split('（错误码：FUTURE_GATEWAY_FAILURE）').length,2);
+      }
+      fixture.errorMessage+='（错误码：FUTURE_GATEWAY_FAILURE）';
+      assert.equal(run('jobError(failureFixture)'),fixture.errorMessage);
+      fixture.errorMessage='';fixture.result.errorCode='https://private.test';
+      assert.doesNotMatch(run('jobError(failureFixture)'),/private/);
+    }
+  }finally{run('state.jobs=[];closeDialog()');delete context.failureFixture;}
+});
+
+test('rprmax thinking warning is amber, unique, and responds to checkbox and model selection',()=>{
+  const previous=run('state.llmCatalog');
+  try{
+    run("state.llmCatalog={models:[{id:'RPRMAX-local',ready:true,runnable:true,gpus_required:1},{id:'abliterix',ready:true,runnable:true,gpus_required:1}]}");
+    for(const compact of [false,true]){
+      const controls=run("llmControls({model:'RPRMAX-local',maxTokens:1024,thinking:false},"+compact+")");
+      const checkbox=descendants(controls,'input').find(n=>n.type==='checkbox');
+      const warnings=()=>descendants(controls,'p').filter(n=>n.className.includes('thinking-warning'));
+      assert.equal(warnings().length,0);
+      checkbox.checked=true;checkbox.listeners.change();
+      assert.equal(warnings().length,1);
+      assert.match(warnings()[0].textContent,/rprmax.*EMPTY.*abliterix \/ 397b/);
+      if(compact){
+        const select=descendants(controls,'select')[0];
+        select.value='abliterix';select.listeners.input();assert.equal(warnings().length,0);
+        select.value='RPRMAX-local';select.listeners.input();assert.equal(warnings().length,1);
+      }
+      checkbox.checked=false;checkbox.listeners.change();assert.equal(warnings().length,0);
+      assert.doesNotMatch(run("llmControls({model:'abliterix',maxTokens:1024,thinking:true},"+compact+").text()"),/易耗尽生成长度/);
+    }
+  }finally{context.previousCatalog=previous;run('state.llmCatalog=previousCatalog');delete context.previousCatalog;}
+});
+
 test('model profile, slot and authorization defaults match Android',()=>{
   assert.equal(run('profileName("text_to_image","flux")'),'FLUX.3');
   assert.equal(run('profileName("reference_video","depth")'),'H3 + Depth');
@@ -1726,7 +1768,7 @@ async function withPhaseHarness(callback){
       context.phaseSettings=settings;
       run(`Object.assign(${target},{premise:'寻找钥匙',style:'暖光',target:${target==='script'?"'director'":"undefined"},seconds:10,count:2,
         text:{...textDefaults(),model:'known',manual:true},cast:[{id:'cat',name:'猫',description:'橙色毛发',image:fileAsset(new Blob(['cat'],{type:'image/png'}),'cat.png')}],
-        shots:[],raw:'',title:'',bible:null,assets:[],notes:'',...phaseSettings})`);
+        shots:[],raw:'',title:'',bible:null,assets:[],notes:'',lastOutline:null,...phaseSettings})`);
     };
     await callback({calls,prepared,configure,respond:fn=>{respond=fn;}});
   }finally{
@@ -1734,6 +1776,58 @@ async function withPhaseHarness(callback){
     context.FileReader=old.reader;context.window.scrollTo=old.scroll;
   }
 }
+test('director shot transitions survive script import, submission and history continuation',()=>withPhaseHarness(async({calls,configure,respond})=>{
+  configure('script',{cast:[]});
+  run(`script.shots=parseScript(JSON.stringify({shots:[
+    {prompt:'First',frames:73,transition:'continue'},
+    {prompt:'Second',frames:73,transition:'cut'},
+    {prompt:'Third',frames:73}]}),[],10).shots;toDirector(script.cast,script.shots)`);
+  assert.deepEqual(Array.from(run('director.shots.map(s=>s.transition)')),['continue','cut',undefined]);
+  assert.equal(run('director.shots[0]===script.shots[0]'),false);
+  respond(()=>({status:'queued'}));
+  for(const target of ['director','kids']){
+    if(target==='kids')run('kids.cast=[];kids.shots=cloneShots(script.shots)');
+    await run(`submitDirector(${target},${JSON.stringify(target==='kids'?'小朋友模式':'导演模式')})`);
+    const {job,workflowDraft,taskLabel}=calls.at(-1).body;
+    assert.deepEqual(job.shots.map(s=>s.transition),['continue','cut',undefined]);
+    assert.equal(Object.hasOwn(job.shots[2],'transition'),false);
+    context.transitionHistory={kind:'media',engineTag:'workflow',taskLabel,workflowDraft,retry:{job}};
+    await run('continueJob(transitionHistory)');
+    assert.deepEqual(Array.from(run(`${target}.shots.map(s=>s.transition)`)),['continue','cut',undefined]);
+    assert.equal(run(`Object.hasOwn(${target}.shots[2],'transition')`),false);
+    await run(`submitDirector(${target},"test")`);
+    assert.deepEqual(calls.at(-1).body.job,job);
+  }
+  run("director.shots[2].transition='invalid'");
+  await run('submitDirector(director,"导演模式")');
+  assert.equal(Object.hasOwn(calls.at(-1).body.job.shots[2],'transition'),false);
+  delete context.transitionHistory;
+}));
+
+test('shot editor toggle stays in the header, flips both ways and leaves other shot fields alone',()=>withPhaseHarness(async({configure})=>{
+  configure('script',{cast:[]});
+  run(`script.shots=[{prompt:'First',frames:73,characterIds:[]},
+    {prompt:'Second',frames:124,characterIds:[],transition:'cut'}];toDirector(script.cast,script.shots)`);
+  const headers=()=>cls(byId('workspace'),'shot-header');
+  assert.equal(headers().length,2);
+  const toggle=i=>findClass(headers()[i],'shot-transition');
+  assert.deepEqual(headers()[0].children.map(n=>n.textContent),['镜头 1','连续','↑','↓','删除']);
+  assert.equal(toggle(0).title,'切镜处服务端可多卡分段并行渲染');
+  assert.equal(toggle(0).attributes['aria-pressed'],'false');
+  assert.equal(toggle(1).textContent,'切镜');
+  await toggle(0).listeners.click();
+  assert.equal(run('director.shots[0].transition'),'cut');
+  assert.equal(toggle(0).textContent,'切镜');
+  assert.equal(toggle(0).attributes['aria-pressed'],'true');
+  await toggle(0).listeners.click();
+  assert.equal(toggle(0).textContent,'连续');
+  assert.equal(toggle(0).attributes['aria-pressed'],'false');
+  assert.deepEqual(plain(run('director.shots')),[
+    {prompt:'First',frames:73,characterIds:[],transition:'continue'},
+    {prompt:'Second',frames:124,characterIds:[],transition:'cut'}]);
+  assert.equal(run('script.shots[0].transition'),undefined);
+}));
+
 test('both premise composers render just one cast-name bar, insert at caret or append in preview, and track renames',()=>withPhaseHarness(async({configure})=>{
   try{
     for(const [target,view,placeholder] of [['script','scriptView()','故事创意、场景、情节'],['kids','kidsStory()','想讲一个什么故事？']]){
@@ -1871,6 +1965,118 @@ test('two-stage opt-out, raw outline fallback, cancellation and failure stop cor
   context.phaseCompleted={localId:id,status:'completed',result:{text:'{"acts":[]}'}};
   run('rememberJob(phaseCompleted);var phaseCallback=waiting.get(phaseCompleted.localId);waiting.delete(phaseCompleted.localId);phaseCallback(phaseCompleted)');
   assert.equal(await pending,null);assert.equal(calls.length,before+1);assert.equal(run('scriptRuns.has(script)'),false);
+}));
+
+test('Stage 2 history action is offered only for completed workflow plans with nonblank text',()=>withPhaseHarness(async()=>{
+  const valid={localId:'plan',engineTag:'workflow',kind:'codex',status:'completed',taskLabel:'剧本规划',result:{text:' 大纲 '}};
+  const label='继续生成阶段 2 分镜';
+  for(const [job,eligible] of [[valid,true],...[
+    {status:'running'},{status:'failed'},{status:'cancelled'},{taskLabel:'剧本生成'},{taskLabel:'小朋友扩展剧情'},
+    {engineTag:'codex'},{result:{}},{result:{text:'  \n '}},{result:{text:42}},{result:null}
+  ].map(patch=>[{...valid,...patch},false])]){
+    context.phaseHistory=job;
+    assert.equal(run('canContinueStage2(phaseHistory)'),eligible);
+    const actions=caption(run('jobActions(phaseHistory)'),label);
+    assert.equal(actions.length,Number(eligible));
+    if(eligible)assert.equal(actions[0].className,'primary compact');
+    run('showJob(phaseHistory)');
+    const detail=caption(byId('dialog'),label);
+    assert.equal(detail.length,Number(eligible));
+    if(eligible)assert.equal(detail[0].className,'primary');
+  }
+}));
+
+test('one-click Stage 2 restores either composer and references, skips planning even with two-stage disabled',()=>withPhaseHarness(async({calls,respond})=>{
+  const bible={setting:'窗户朝东'},assets=[{name:'铜钥匙',type:'prop',prompt:'铜钥匙',shots:[1]}];
+  const raw=JSON.stringify({bible,assets,acts:[{goal:'打开门'}]});
+  const label='继续生成阶段 2 分镜';
+  for(const [target,engine] of [['script','codex'],['kids','llm']]){
+    const before=calls.length,model=engine==='codex'?'known':'local';
+    context.phaseHistory={localId:'plan-'+target,engineTag:'workflow',kind:engine,status:'completed',taskLabel:'剧本规划',
+      workflowDraft:{tab:target,kidsTab:'story',target:'director',premise:'寻找钥匙',style:'暖光',seconds:10,count:2,
+        text:{engine,model,manual:true,twoStage:false,system:'定制规则'},cast:[{id:'cat',name:'猫',description:'橙毛',draftSlot:'cast0'}]},
+      draftReferences:[{slot:'cast0',name:'cat.png',filename:'cat.png',blob:new Blob(['cat'],{type:'image/png'}),mime:'image/png'}],
+      result:{text:raw}};
+    respond(()=>({status:'completed',result:{text:'{"shots":[{"prompt":"<Picture 1>打开门","frames":124}]}'}}));
+    await run('continueJob(phaseHistory)');
+    assert.equal(run('workflowTab'),target);
+    assert.equal(run(target+'.premise'),'寻找钥匙');
+    assert.equal(run(target+'.text.model'),model);
+    assert.equal(run(target+'.text.twoStage'),false);
+    assert.equal(run(target+'.cast[0].description'),'橙毛');
+    assert.equal(run(target+'.cast[0].image.blob.size'),3);
+    assert.equal(run('matchingScriptOutline('+target+').raw'),raw);
+    assert.equal(caption(run(target==='script'?'scriptView()':'kidsStory()'),'基于已有规划继续阶段 2').length,1);
+    if(target==='script'){
+      const actions=run('jobActions(phaseHistory)');
+      await caption(actions,label)[0].listeners.click();
+    }else{
+      run('showJob(phaseHistory)');
+      await caption(byId('dialog'),label)[0].listeners.click();
+      assert.equal(byId('dialog').open,false);
+    }
+    assert.equal(calls.length,before+1);
+    const body=calls.at(-1).body;
+    assert.equal(body.taskLabel,target==='script'?'剧本生成':'小朋友扩展剧情');
+    assert.match(body.prompt??body.job.prompt,/阶段 2：.*阶段 1/);
+    assert.match(body.prompt??body.job.prompt,/打开门/);
+    assert.equal(body.instructions??body.job.system_prompt,'定制规则');
+    assert.deepEqual(body.workflowDraft.outline.bible,bible);
+    assert.deepEqual(body.workflowDraft.outline.assets,assets);
+    assert.deepEqual(plain(run(target+'.bible')),bible);
+    assert.deepEqual(plain(run(target+'.assets')),assets);
+    assert.equal(body.workflowDraft.cast[0].id,'cat');
+    if(engine==='codex')assert.equal(body.images[0].name,'<Picture 1> 猫');
+    else assert.equal(body.draftFiles.cast0.data,Buffer.from('cat').toString('base64'));
+    assert.equal(caption(run(target==='script'?'scriptView()':'kidsStory()'),'基于已有规划继续阶段 2').length,0);
+    run(target==='script'?'scriptRuns.set(script,{})':'scriptRuns.set(kids,{})');
+    await assert.rejects(run('continueStage2FromJob(phaseHistory)'),/等待当前/);
+    run('scriptRuns.clear();assetRun={}');
+    await assert.rejects(run('continueStage2FromJob(phaseHistory)'),/等待当前/);
+    run('assetRun=null');
+    assert.equal(calls.length,before+1);
+  }
+}));
+
+test('failed Stage 2 leaves a matching plan across model/engine changes but not core draft edits',()=>withPhaseHarness(async({calls,configure,respond})=>{
+  const raw='{"bible":{"setting":"木屋"},"assets":[{"name":"钥匙","prompt":"铜钥匙"}],"acts":[{"goal":"寻宝"}]}';
+  for(const [target,code] of [['script','BUSY'],['kids','EMPTY']]){
+    configure(target,{seconds:60,count:8,text:{...plain(run('textDefaults()')),engine:'llm',model:'122b-rprmax'}});
+    run("state.llmCatalog.models=[{id:'122b-rprmax',ready:true,runnable:true},{id:'122b-abliterix',ready:true,runnable:true}]");
+    respond((route,body)=>body.taskLabel==='剧本规划'?{status:'completed',result:{text:raw}}:{status:'failed',errorMessage:code});
+    const before=calls.length;
+    await assert.rejects(run('generateScriptWorkflow('+target+')'),new RegExp(code));
+    assert.equal(calls.length,before+2);
+    assert.equal(run(target+'.lastOutline.outline.raw'),raw);
+    const view=target==='script'?'scriptView()':'kidsStory()',label='基于已有规划继续阶段 2';
+    run(target+'.text.model="122b-abliterix";'+target+'.text.thinking=true');
+    assert.equal(caption(run(view),label).length,1);
+    run(target+'.text.engine="codex"');
+    assert.ok(run('matchingScriptOutline('+target+')'));
+    run(target+'.text.engine="llm"');
+    for(const [field,change] of [['premise','"新故事"'],['seconds','180'],['count','20'],['cast','[]'],...(target==='script'?[['style','"冷光"'],['target','"kids"']]:[])]){
+      run('var savedCoreField='+target+'.'+field+';'+target+'.'+field+'='+change);
+      assert.equal(run('matchingScriptOutline('+target+')'),null);
+      assert.equal(caption(run(view),label).length,0);
+      run(target+'.'+field+'=savedCoreField');
+    }
+    run('var savedImage='+target+'.cast[0].image;'+target+'.cast[0].image=fileAsset(new Blob(["replacement"],{type:"image/png"}),"cat.png")');
+    assert.equal(run('matchingScriptOutline('+target+')'),null);
+    run(target+'.cast[0].image=savedImage');
+    const pane=run(view);
+    const premise=descendants(pane,'textarea').find(n=>n.placeholder===(target==='script'?'故事创意、场景、情节':'想讲一个什么故事？'));
+    const original=premise.value;
+    premise.value='';premise.listeners.input();
+    assert.equal(caption(pane,label).length,0);
+    premise.value=original;premise.listeners.input();
+    respond(()=>({status:'completed',result:{text:'{"shots":[{"prompt":"找到钥匙"}]}'}}));
+    await caption(pane,label)[0].listeners.click();
+    assert.equal(calls.length,before+3);
+    assert.equal(calls.at(-1).body.job.profile,'122b-abliterix');
+    assert.match(calls.at(-1).body.job.prompt,/阶段 2：/);
+    assert.equal(run(target+'.bible.setting'),'木屋');
+    assert.equal(run(target+'.assets[0].name'),'钥匙');
+  }
 }));
 
 test('IP discovery sends built-in or overridden system prompt to selected text engine',()=>withPhaseHarness(async({calls,respond})=>{

@@ -649,7 +649,55 @@ class Integration(unittest.TestCase):
         for code, message in server.STUDIO_ERRORS.items():
             job = self.codex("text")
             self.gateway.jobs[job["statusUrl"]] = {"status":"failed","result":{"code":code}}
-            self.assertEqual(message,self.api("jobs/"+job["localId"]+"/poll", {})["errorMessage"])
+            self.assertEqual(server.with_error_code(message, code),self.api("jobs/"+job["localId"]+"/poll", {})["errorMessage"])
+
+    def test_actionable_failed_jobs_and_unknown_codes(self):
+        self.configure()
+        examples = {
+            "EMPTY": "max_tokens", "BUSY": "GPU 算力", "OOM": "显存",
+            "STARTUP_TIMEOUT": "首次冷启动", "WORKER_ERROR": "切换其他模型",
+            "SEGMENT_FAILED": "减少单次镜头数", "FUTURE_GATEWAY_FAILURE": "检查素材",
+        }
+        for code, hint in examples.items():
+            with self.subTest(code=code):
+                job = self.api("media/submit", {"kind":"llm", "job":{
+                    "profile":"local-model", "prompt":"test", "max_tokens":1024}})
+                self.gateway.jobs[job["statusUrl"]] = {"status":"failed", "error":{"code":code},
+                    "result":{"text":"Traceback: /private/log.py", "errorMessage":"private raw response"}}
+                failed = self.api("jobs/"+job["localId"]+"/poll", {})
+                self.assertEqual(code, failed["result"]["errorCode"])
+                self.assertIn(hint, failed["errorMessage"])
+                self.assertIn(f"（错误码：{code}）", failed["errorMessage"])
+                self.assertEqual(failed["errorMessage"], self.api("state")["jobs"][0]["errorMessage"])
+                self.assertNotRegex(json.dumps(failed, ensure_ascii=False), r"Traceback|private raw response")
+        for code in ("https://private.test", "A"*65, "L"+"20_BAD"):
+            job = self.codex()
+            self.gateway.jobs[job["statusUrl"]] = {"status":"failed", "result":{"errorCode":code}}
+            failed = self.api("jobs/"+job["localId"]+"/poll", {})
+            self.assertNotIn("errorCode", failed["result"])
+            self.assertNotIn(code, failed["errorMessage"])
+
+    def test_submit_poll_http_errors_preserve_code_and_retry_state(self):
+        self.configure()
+        job = self.codex()
+        def fail(status, code):
+            def transport(*args, **kwargs):
+                raise server.Error(server.http_error_message(status, code), 502, code, upstream_status=status)
+            return transport
+        self.server.store.transport = fail(504, "FUTURE_TIMEOUT")
+        try:
+            response = self.api("jobs/"+job["localId"]+"/poll", {}, status=502)
+            self.assertIn("FUTURE_TIMEOUT", response["error"])
+            self.assertIn("HTTP 504", response["error"])
+            self.assertEqual("queued", self.server.store.find(job["localId"])["status"])
+            self.server.store.transport = fail(429, "BUSY")
+            failed = self.codex()
+            self.assertEqual("failed", failed["status"])
+            self.assertEqual("BUSY", failed["result"]["errorCode"])
+            self.assertIn("HTTP 429", failed["errorMessage"])
+            self.assertIn("GPU", failed["errorMessage"])
+        finally:
+            self.server.store.transport = self.gateway
 
     def test_codex_poll_exact_error_code_and_safe_upstream_detail(self):
         self.configure()
@@ -665,7 +713,7 @@ class Integration(unittest.TestCase):
             failed = self.api("jobs/"+job["localId"]+"/poll", {})
             self.assertEqual("DIRECT_EMPTY_IMAGE", failed["result"]["errorCode"])
             self.assertTrue(failed["result"]["errorDetail"].startswith(explanation))
-            self.assertIn(server.CODEX_ERRORS["DIRECT_EMPTY_IMAGE"], failed["errorMessage"])
+            self.assertIn(server.ERROR_CATALOG["DIRECT_EMPTY_IMAGE"], failed["errorMessage"])
             self.assertIn(explanation, failed["errorMessage"])
             self.assertEqual(failed["errorMessage"], failed["result"]["errorMessage"])
             self.assertNotRegex(json.dumps(failed, ensure_ascii=False), r"fixture-private|another-private-token|Traceback|private[\\/]|debug\.py")
@@ -1169,6 +1217,24 @@ class Integration(unittest.TestCase):
         studio["job"]["frames"]=85
         self.api("media/submit",studio,status=400)
 
+    def test_director_shot_transitions_are_optional_and_validated(self):
+        self.configure()
+        shots = [dict(prompt="scene 1", frames=73, transition="continue"),
+                 dict(prompt="scene 2", frames=73, transition="cut"),
+                 dict(prompt="scene 3", frames=73)]
+        spec = dict(capability="director", profile="h3md", width=832, height=480, shots=shots)
+        body = dict(kind="media", job=spec)
+        job = self.api("media/submit", body)
+        self.assertEqual(spec, self.gateway.calls[-1][3]["job"])
+        self.assertEqual(shots, job["retry"]["job"]["shots"])
+        calls = len(self.gateway.calls)
+        for invalid in ("", "CUT", "fade", None, False, 1, [], {}):
+            with self.subTest(transition=invalid):
+                error = self.api("media/submit", dict(body, job=dict(spec, shots=[
+                    shots[0], dict(shots[1], transition=invalid)])), status=400)
+                self.assertIn("transition", error["error"])
+        self.assertEqual(calls, len(self.gateway.calls))
+
     def test_voice_pack_stream_routes_and_polish(self):
         store = self.server.store
         status = self.api("local/voice-pack/status")
@@ -1507,7 +1573,43 @@ class Security(unittest.TestCase):
                 opener.return_value.open.side_effect=error
                 with self.assertRaises(server.Error) as ctx:
                     server.exchange("https://example.test","POST","fixture",{})
-            self.assertEqual(message,str(ctx.exception))
+            self.assertEqual(server.http_error_message(422, code),str(ctx.exception))
+
+    def test_http_statuses_and_nested_safe_error_codes(self):
+        import io
+        for status, expected in server.ERRORS.items():
+            for body, code in (
+                ({"error":{"code":"FUTURE_CODE","message":"PRIVATE"}}, "FUTURE_CODE"),
+                ({"errorCode":"PRIVATE_FIXTURE","code":"https://private.test"}, ""),
+                ({"result":{"errorCode":"L"+"20_BAD"}}, ""),
+                ({"error":{"message":"Traceback: /private/path"}}, ""),
+            ):
+                with self.subTest(status=status, body=body):
+                    error = urllib.error.HTTPError("https://example.test",status,"bad",{},
+                        io.BytesIO(json.dumps(body).encode()))
+                    with patch("server.urllib.request.build_opener") as opener:
+                        opener.return_value.open.side_effect=error
+                        with self.assertRaises(server.Error) as ctx:
+                            server.exchange("https://example.test","GET","PRIVATE_FIXTURE")
+                    self.assertEqual(status, ctx.exception.upstream_status)
+                    self.assertEqual(code, ctx.exception.code)
+                    self.assertIn(expected, str(ctx.exception))
+                    self.assertIn(f"HTTP {status}", str(ctx.exception))
+                    if code:
+                        self.assertIn(f"（错误码：{code}）", str(ctx.exception))
+                    self.assertNotRegex(str(ctx.exception), r"PRIVATE|https://|Traceback|/private")
+
+    def test_android_catalog_and_http_mapping_match_desktop(self):
+        import re
+        java = Path(__file__).resolve().parents[1] / "app/src/main/java/com/wayne/prismtask"
+        media = (java/"MediaProtocol.java").read_text()
+        media = media[media.index("static String describeError(String code, String fallback)"):]
+        entries = {code: message for cases, message in re.findall(r'case (.*?) -> "(.*?)";', media)
+                   for code in re.findall(r'"([A-Z0-9_]+)"', cases)}
+        self.assertEqual(server.ERROR_CATALOG, entries)
+        api = (java/"Api.java").read_text()
+        entries = {int(status): message for status, message in re.findall(r'case (\d+) -> "(.*?)";', api)}
+        self.assertEqual(server.ERRORS, entries)
 
     def test_raw_error_never_exposed(self):
         import io

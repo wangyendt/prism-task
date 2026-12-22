@@ -77,11 +77,19 @@ MIME_EXT = {
     "video/quicktime": ".mov",
 }
 ERRORS = {
-    401: "凭证无效，请更新连接设置", 403: "凭证权限不匹配，请检查连接设置",
-    404: "任务或产物不存在或已过期", 410: "任务或产物已过期",
-    413: "上传内容过大，请压缩或减少素材", 429: "服务繁忙，请稍后重试",
-    400: "请求参数有误，请检查模型和素材", 422: "请求参数有误，请检查模型和素材",
-    503: "服务暂不可用，已保留本地目录",
+    400: "请求参数校验未通过，请检查所选模型、帧数、尺寸、提示词与必填素材",
+    401: "凭证无效或已过期，请前往连接设置更新对应服务的 Token",
+    403: "凭证权限不匹配（请检查媒体、高级视频工坊或语言模型各自对应的凭证）",
+    404: "服务端任务或产物不存在（可能已过期被清理），请重新提交任务",
+    408: "服务请求超时，请缩短内容或减小素材，稍后重新查询",
+    410: "服务端任务或产物已过期，请重新提交任务",
+    413: "上传请求体过大，请压缩/裁剪视频或减少参考图片数量后重试",
+    422: "请求参数校验未通过，请检查所选模型、帧数、尺寸、提示词与必填素材",
+    429: "触发上游频率或额度限制，请稍候再试",
+    500: "服务端内部处理异常，请稍后重试或切换其他模型",
+    502: "网关未收到上游有效响应，请检查服务状态，稍后重新查询或重试",
+    503: "服务端或上游模型服务暂不可用，请稍后重试",
+    504: "网关等待上游响应超时，请缩短任务内容或稍后重新查询，避免重复提交",
 }
 STUDIO_ERRORS = {
     "REF_NO_FACE": "参考图未检测到清晰人脸，请更换正面清晰单人照",
@@ -104,25 +112,79 @@ EXTRACT_LIMIT = 48 * MIB
 INLINE_EXTRACT_TTL = 600
 
 
-def extract_error_code(response, default="EXTRACT_FAILED"):
+# Keep the catalog and HTTP messages in sync with MediaProtocol.java / Api.java.
+ERROR_CATALOG = {
+    **STUDIO_ERRORS, **EXTRACT_ERRORS,
+    **dict.fromkeys("EMPTY DIRECT_EMPTY_TEXT".split(), "模型未返回有效正文（常见原因：开启深度思考后思考过程耗尽了生成长度 max_tokens，或触发安全/格式截断；建议换用 abliterix / 397b 模型、调大生成长度，或关闭深度思考后重试）"),
+    **dict.fromkeys("CONTEXT_LENGTH_EXCEEDED PROMPT_TOO_LONG MAX_TOKENS_EXCEEDED".split(), "提示词或上下文超过模型长度上限，请精简内容、减少镜头数或分段生成"),
+    **dict.fromkeys("CONTENT_POLICY SAFETY_BLOCKED MODERATION_BLOCKED".split(), "请求内容触发模型安全或内容策略限制，请调整表述或改用本地模型重试"),
+    **dict.fromkeys("BUSY".split(), "服务端资源繁忙（可能已有其他任务占满 GPU 算力或触发并发/频率限制），请等待当前运行中的任务结束后重试"),
+    **dict.fromkeys("JOB_BUFFER_FULL QUEUE_FULL".split(), "服务端任务队列已满，请等待已有任务完成后再提交"),
+    **dict.fromkeys("RATE_LIMITED DIRECT_RATE_LIMITED".split(), "触发上游频率或额度限制，请稍候再试"),
+    **dict.fromkeys("OUT_OF_MEMORY OOM CUDA_OOM GPU_OOM INSUFFICIENT_GPUS NO_GPU".split(), "服务端显存或可用 GPU 卡数不足，请等待其他任务释放显存、降低分辨率/时长或改用更小模型重试"),
+    **dict.fromkeys("NOT_READY IMAGE_NOT_READY".split(), "所选模型尚未就绪（可能正在下载或加载权重），请刷新模型状态或稍后重试"),
+    **dict.fromkeys("STARTUP_TIMEOUT".split(), "模型启动加载超时（大模型首次冷启动耗时较长），请稍后重试或改选较小模型"),
+    **dict.fromkeys("TIMED_OUT TIMEOUT DIRECT_TIMEOUT".split(), "任务处理超时，请缩短视频时长/镜头数、减小输入素材或关闭深度思考后重试"),
+    **dict.fromkeys("MODEL_UNAVAILABLE UNSUPPORTED_MODEL DIRECT_UNSUPPORTED_MODEL".split(), "所选模型当前不可用或不受上游支持，请刷新模型目录或切换其他模型"),
+    **dict.fromkeys("UNSUPPORTED_REASONING_EFFORT DIRECT_UNSUPPORTED_REASONING".split(), "所选模型不支持当前思考等级，请改回服务默认或更换其他等级"),
+    **dict.fromkeys("DIRECT_UNSUPPORTED_IMAGE_MODEL DIRECT_UNSUPPORTED_IMAGE_COMBINATION".split(), "当前主模型、思考等级或生图参数组合不受上游支持，请调整组合后重试"),
+    **dict.fromkeys("DIRECT_EMPTY_IMAGE".split(), "上游生图请求未返回图片（可能触发版权 IP 或内容限制，建议改用「本地图像模型」或去掉版权 IP 原名后重试）"),
+    **dict.fromkeys("TASK_DISABLED DISABLED".split(), "该任务能力当前在服务端已停用，请选择其他功能"),
+    **dict.fromkeys("SERVICE_UNAVAILABLE UPSTREAM_UNAVAILABLE".split(), "服务端或上游模型服务暂不可用，请稍后重试"),
+    **dict.fromkeys("UNAUTHORIZED AUTH_ERROR".split(), "凭证无效或已过期，请前往连接设置更新对应服务的 Token"),
+    **dict.fromkeys("WRONG_CREDENTIAL FORBIDDEN".split(), "凭证权限不匹配（请检查媒体、高级视频工坊或语言模型各自对应的凭证）"),
+    **dict.fromkeys("JOB_NOT_FOUND ARTIFACT_NOT_FOUND NOT_FOUND".split(), "服务端任务或产物不存在（可能已过期被清理），请重新提交任务"),
+    **dict.fromkeys("BODY_TOO_LARGE".split(), "上传请求体过大，请压缩/裁剪视频或减少参考图片数量后重试"),
+    **dict.fromkeys("INVALID_JOB INVALID_KIND INVALID_BODY INVALID_JSON REJECTED BAD_REQUEST VALIDATION_ERROR".split(), "请求参数校验未通过，请检查所选模型、帧数、尺寸、提示词与必填素材"),
+    **dict.fromkeys("INVALID_TEXT INVALID_URL UNSUPPORTED_URL NO_URL".split(), "分享链接无效或不受支持，请重新复制公开视频分享链接"),
+    **dict.fromkeys("ASSET_ERROR INVALID_MEDIA DECODE_ERROR".split(), "输入素材读取或解码失败，请检查文件是否损坏并转换为标准 JPG/PNG/MP4/WAV 格式"),
+    **dict.fromkeys("SPEECH_UNAVAILABLE".split(), "语音识别或语音合成服务暂不可用，请稍后重试或切换离线语音"),
+    **dict.fromkeys("SEGMENT_FAILED".split(), "多镜头分段视频生成失败，请检查分镜帧数/提示词或减少单次镜头数后重试"),
+    **dict.fromkeys("POST_FAILED UPSCALE_FAILED".split(), "视频/图像后期处理或超清增强失败，可尝试关闭自动超清或切换增强模型后重试"),
+    **dict.fromkeys("WORKER_ERROR INFERENCE_ERROR INTERNAL_ERROR".split(), "服务端模型推理执行异常，请稍后重试或切换其他模型"),
+    **dict.fromkeys("CANCELLED".split(), "任务已取消"),
+    **dict.fromkeys("DIRECT_AUTH_FAILED AUTH_NOT_FOUND AUTH_INVALID AUTH_EXPIRED AUTH_REFRESH_FAILED".split(), "服务器的 Codex 登录已失效或没有访问权限，请更新服务器登录；不代表组合不支持。"),
+    **dict.fromkeys("DIRECT_SERVER_ERROR".split(), "OpenAI 上游暂时异常，请稍后重试，已保留原选择。"),
+    **dict.fromkeys("DIRECT_TRANSPORT_ERROR".split(), "连接上游中断或超时，请稍后手动重试；不会自动换模型。"),
+    **dict.fromkeys("DIRECT_UPSTREAM_BLOCKED".split(), "上游入口拒绝了连接，请检查服务器网络和访问状态；不代表组合不支持。"),
+    **dict.fromkeys("DIRECT_REQUEST_REJECTED DIRECT_HTTP_ERROR USAGE_ERROR".split(), "服务或上游拒绝了请求参数，请检查图片尺寸、质量及输入内容；未确认是模型组合问题。"),
+}
+
+
+def safe_error_code(value, *secrets):
+    return (value if isinstance(value, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", value)
+            and ("L" + "20") not in value
+            and not any(secret and secret in value for secret in secrets) else "")
+
+
+def response_error_code(response, *secrets):
     raw = response.get("result") if isinstance(response.get("result"), dict) else {}
     error = raw.get("error") if isinstance(raw.get("error"), dict) else {}
     outer = response.get("error") if isinstance(response.get("error"), dict) else {}
-    return next((code for code in (raw.get("errorCode"), error.get("code"), raw.get("code"),
+    return next((code for value in (raw.get("errorCode"), error.get("code"), raw.get("code"),
                                    response.get("errorCode"), outer.get("code"), response.get("code"))
-                 if isinstance(code, str) and code in EXTRACT_ERRORS), default)
-CODEX_ERRORS = {
-    "DIRECT_EMPTY_IMAGE": "上游生图请求未返回图片（可能触发版权 IP 或内容限制，建议改用「本地图像模型」或去掉版权 IP 原名后重试）",
-    "MODEL_UNAVAILABLE": "所选模型当前不可用，请刷新目录或切换其他模型",
-    "UNSUPPORTED_MODEL": "所选模型当前不可用，请刷新目录或切换其他模型",
-    "UNSUPPORTED_REASONING_EFFORT": "所选模型不支持当前思考等级，请改回服务默认或其他等级",
-    "DIRECT_TIMEOUT": "任务处理超时，请缩短内容或稍后重试",
-    "TIMED_OUT": "任务处理超时，请缩短内容或稍后重试",
-    "AUTH_ERROR": "凭证无效或已过期，请更新连接设置",
-    "UNAUTHORIZED": "凭证无效或已过期，请更新连接设置",
-    "RATE_LIMITED": "服务繁忙或触发频率限制，请稍后重试",
-    "BUSY": "服务繁忙或触发频率限制，请稍后重试",
-}
+                 if (code := safe_error_code(value, *secrets))), "")
+
+
+def extract_error_code(response, default="EXTRACT_FAILED", *secrets):
+    return response_error_code(response, *secrets) or default
+
+
+def describe_error(code, fallback="任务处理失败，请检查素材或稍后重试"):
+    return ERROR_CATALOG.get(code, fallback)
+
+
+def with_error_code(message, code):
+    if not safe_error_code(code):
+        return message
+    suffix = f"（错误码：{code}）"
+    return message if suffix in message else message + suffix
+
+
+def http_error_message(status, code=""):
+    fallback = ERRORS.get(status, "服务请求失败，请检查连接后重试")
+    return with_error_code(describe_error(code, fallback) + f"（HTTP {status}）", code)
+
 # Only explanatory text is allowed, never diagnostics. Keep the human-readable
 # prefix before a credential, path or stack marker, and discard the rest.
 UNSAFE_DETAIL = re.compile(
@@ -141,6 +203,9 @@ def safe_error_detail(value):
     if not isinstance(value, str):
         return ""
     match = UNSAFE_DETAIL.search(value)
+    host = re.search("L" + "20", value, re.IGNORECASE)
+    if host and (not match or host.start() < match.start()):
+        match = host
     if match:
         value = value[:match.start()]
     return " ".join(value.split())[:300].strip()
@@ -359,26 +424,20 @@ def exchange(url, method, token, body=None, expected=200, limit=8*MIB, destinati
                     "产物下载不完整", 502)
             return total
     except urllib.error.HTTPError as exc:
-        message = ERRORS.get(exc.code, "服务请求失败，请检查连接")
         error_code = ""
         try:
-            if exc.code in {400, 403, 413, 422, 429, 500, 503, 504}:
-                raw = json.loads(exc.read(8192))
-                if isinstance(raw, dict):
-                    error = raw.get("error")
-                    code = error.get("code") if isinstance(error, dict) else raw.get("errorCode", raw.get("code"))
-                    if isinstance(code, str):
-                        if code in EXTRACT_ERRORS:
-                            error_code = code
-                        message = {**STUDIO_ERRORS, **EXTRACT_ERRORS}.get(code, message)
+            data = exc.read(8193)
+            raw = json.loads(data) if len(data) <= 8192 else None
+            if isinstance(raw, dict):
+                error_code = response_error_code(raw, token)
         except (OSError, http.client.HTTPException, ValueError, TypeError):
             pass
         finally:
             exc.close()
-        raise Error(message, 502, error_code, upstream_status=exc.code) from None
+        raise Error(http_error_message(exc.code, error_code), 502, error_code, upstream_status=exc.code) from None
     except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
         if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
-            raise Error("服务连接超时，请稍后重试", 502, "EXTRACT_TIMEOUT") from None
+            raise Error(with_error_code(describe_error("TIMEOUT"), "TIMEOUT"), 502, "TIMEOUT") from None
         raise Error("服务连接或响应异常，请检查连接后重试", 502) from None
 
 
@@ -498,6 +557,10 @@ def validate_media_job(kind, job, files):
             ids.add(c["id"])
         require(job.get("profile") == ("h3md_ref" if characters else "h3md"), "导演模型无效")
         for shot in shots:
+            if "transition" in shot:
+                transition = shot.get("transition")
+                require(isinstance(transition, str) and transition in {"continue", "cut"},
+                        "镜头切换类型（transition）须为 continue 或 cut")
             require(isinstance(shot.get("images", []), list) and
                     all(x in ids for x in shot.get("images", [])), "镜头包含未添加的角色")
     elif capability == "tts":
@@ -821,11 +884,30 @@ class Store:
         result = dict(job.get("result") or {})
         code = result.get("errorCode") or job.get("errorCode")
         if job.get("kind") == "extract" and job.get("status") == "failed":
-            code = extract_error_code(job, code)
+            code = extract_error_code(job, code, *(self.config.get(k) for k in TOKENS))
         mapped = dict(job)
-        if job.get("status") == "failed" and not (job.get("downloadExpired") or self.can_redownload(job)) and isinstance(code, str) and code in EXTRACT_ERRORS:
-            mapped.update(errorMessage=EXTRACT_ERRORS[code],
-                          result=dict(result, errorCode=code, errorMessage=EXTRACT_ERRORS[code]))
+        if job.get("status") == "failed":
+            code = safe_error_code(code, *(self.config.get(k) for k in TOKENS))
+            if code and not (job.get("downloadExpired") or self.can_redownload(job)):
+                # Refresh historical descriptions without echoing raw stored diagnostic text.
+                message = describe_error(code)
+                if code not in EXTRACT_ERRORS:
+                    message = with_error_code(message, code)
+                    detail = safe_error_detail(self.scrub(result.get("errorDetail")))
+                    if detail:
+                        message += " · 上游说明：" + detail
+                # HTTP errors already include the status-specific context.
+                if result.get("httpStatus") in ERRORS:
+                    message = http_error_message(result["httpStatus"], code)
+                mapped.update(errorMessage=message, result=dict(result, errorCode=code, errorMessage=message))
+            elif not code:
+                had_code = result.pop("errorCode", None) or mapped.get("errorCode")
+                mapped.pop("errorCode", None)
+                if had_code and not job.get("downloadExpired"):
+                    message = http_error_message(result["httpStatus"]) if result.get("httpStatus") in ERRORS else describe_error("")
+                    result.pop("errorDetail", None)
+                    result["errorMessage"] = mapped["errorMessage"] = message
+                mapped["result"] = result
         return dict(mapped, canRetry=self.can_retry(job), canRedownload=self.can_redownload(job),
                     references=[dict(r, available=self.reference_available(r)) for r in job.get("references", [])],
                     draftReferences=[dict(r, available=self.reference_available(r)) for r in job.get("draftReferences", [])])
@@ -932,20 +1014,24 @@ class Store:
             require(job in self.jobs and job["status"] == status, "任务已取消", 409)
             job.update(transferBytes=done, transferTotal=total)
 
-    def transfer_failed(self, job, status, stage, exc):
+    def transfer_failed(self, job, status, stage, exc, token=""):
         with self.lock:
             if job in self.jobs and job["status"] == status:
                 job.update(status="failed", stage=stage,
                            errorMessage=self.scrub(str(exc)) if isinstance(exc, Error) else "连接或本地存储异常，请重试",
                            finished=int(time.time()*1000))
-                code = getattr(exc, "code", "")
+                code = safe_error_code(getattr(exc, "code", ""), token, *(self.config.get(k) for k in TOKENS))
+                if code:
+                    http_status = getattr(exc, "upstream_status", None)
+                    message = http_error_message(http_status, code) if http_status else with_error_code(describe_error(code), code)
+                    job["result"] = dict(job.get("result") or {}, errorCode=code, errorMessage=message)
+                    if http_status:
+                        job["result"]["httpStatus"] = http_status
+                    job["errorMessage"] = message
                 if status == "downloading":
                     job["downloadFailed"] = True
                     if download_status(exc) in {404, 410}:
                         self.expire_download(job)
-                elif job["kind"] == "extract" and code in EXTRACT_ERRORS:
-                    job["result"] = dict(job.get("result") or {}, errorCode=code, errorMessage=EXTRACT_ERRORS[code])
-                    job["errorMessage"] = EXTRACT_ERRORS[code]
                 self.save("jobs", self.jobs)
 
     def expire_download(self, job):
@@ -975,7 +1061,7 @@ class Store:
             # Cancellation may race with acceptance after the last byte was sent.
             self.transport(url+"/cancel", "POST", token, {})
         except Exception as exc:
-            self.transfer_failed(job, "uploading", "上传失败", exc)
+            self.transfer_failed(job, "uploading", "上传失败", exc, token)
 
     def codex(self, body):
         mode = body.get("mode")
@@ -1142,8 +1228,8 @@ class Store:
                 cancel.wait(1)
             check()
             if status == "failed":
-                code = extract_error_code(response)
-                raise Error(EXTRACT_ERRORS[code], code=code)
+                code = extract_error_code(response, "EXTRACT_FAILED", token, *(self.config.get(k) for k in TOKENS))
+                raise Error(describe_error(code), code=code)
             if status == "cancelled":
                 with self.lock:
                     session.update(status="cancelled", stage="已取消")
@@ -1189,9 +1275,14 @@ class Store:
         except Exception as exc:
             with self.lock:
                 if not cancel.is_set():
-                    code = getattr(exc, "code", "")
-                    code = code if code in EXTRACT_ERRORS else "EXTRACT_FAILED"
-                    session.update(status="failed", stage="提取失败", errorCode=code, errorMessage=EXTRACT_ERRORS[code])
+                    code = safe_error_code(getattr(exc, "code", ""), token, *(self.config.get(k) for k in TOKENS))
+                    http_status = getattr(exc, "upstream_status", None)
+                    message = http_error_message(http_status, code) if http_status else describe_error(code or "EXTRACT_FAILED")
+                    if not code and not http_status:
+                        code = "EXTRACT_FAILED"
+                    if code == "TIMEOUT" and not http_status:
+                        code, message = "EXTRACT_TIMEOUT", EXTRACT_ERRORS["EXTRACT_TIMEOUT"]
+                    session.update(status="failed", stage="提取失败", errorCode=code, errorMessage=message)
         finally:
             with self.lock:
                 upstream = session.pop("_upstream", None)
@@ -1304,7 +1395,7 @@ class Store:
         require(isinstance(raw, dict), "服务结果格式无效", 502)
         fields = ("text","effectiveModel","reasoningEffort","usage","questions","backend","taskId",
                   "task","profile","upscaled","upscaleModel","title","duration","width","height","fps","stats","gpus")
-        result = self.scrub({k: raw[k] for k in fields if k in raw})
+        result = self.scrub({k: raw[k] for k in fields if k in raw}) if status != "failed" else {}
         # The request's credential may have changed in settings during the network call.
         def redact(value):
             if isinstance(value, str):
@@ -1321,23 +1412,22 @@ class Store:
         error = ""
         if status == "failed":
             upstream = raw.get("error") if isinstance(raw.get("error"), dict) else {}
-            code = next((v for v in (raw.get("errorCode"), upstream.get("code"), raw.get("code"), response.get("errorCode"), response.get("code"))
-                         if isinstance(v, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", v) and redact(self.scrub(v)) == v), None)
-            if job.get("kind") == "extract":
-                code = extract_error_code(response, code or "EXTRACT_FAILED")
+            outer = response.get("error") if isinstance(response.get("error"), dict) else {}
+            code = response_error_code(response, token, *(self.config.get(k) for k in TOKENS))
+            if not code and job.get("kind") == "extract":
+                code = "EXTRACT_FAILED"
             if code:
                 result["errorCode"] = code
-            error = {**STUDIO_ERRORS, "UNAUTHORIZED": ERRORS[401], "WRONG_CREDENTIAL": ERRORS[403],
-                     "BODY_TOO_LARGE": ERRORS[413], "BUSY": ERRORS[429], "NOT_READY": "模型尚未就绪，请稍后重试",
-                     **EXTRACT_ERRORS,
-                     "TIMED_OUT": "任务处理超时，请缩短素材或稍后重试", **CODEX_ERRORS}.get(code, "任务处理失败，请检查素材或稍后重试")
-            for details in (() if code in EXTRACT_ERRORS else (upstream.get("details"), raw.get("details"))):
-                if isinstance(details, dict):
-                    detail = safe_error_detail(redact(self.scrub(details.get("text"))))
-                    if detail:
-                        result["errorDetail"] = detail
-                        error += " · 上游说明：" + detail
-                        break
+            error = describe_error(code)
+            if code not in EXTRACT_ERRORS:
+                error = with_error_code(error, code)
+                for details in (upstream.get("details"), raw.get("details"), outer.get("details"), response.get("details")):
+                    if isinstance(details, dict):
+                        detail = safe_error_detail(redact(self.scrub(details.get("text"))))
+                        if detail:
+                            result["errorDetail"] = detail
+                            error += " · 上游说明：" + detail
+                            break
         self.finish_poll(job, status, STAGES.get(response.get("stage"), STAGES[status]), result, [], error)
         return self.public_job(job)
 
@@ -1434,7 +1524,7 @@ class Store:
                 self.clear_resume_parts(job)
                 self.finish_poll(job, "completed", "已完成", result, artifacts)
         except Exception as exc:
-            self.transfer_failed(job, "downloading", "下载失败", exc)
+            self.transfer_failed(job, "downloading", "下载失败", exc, token)
         finally:
             with self.lock:
                 if job not in self.jobs or job["status"] == "cancelled" or job.get("downloadExpired"):
@@ -1944,7 +2034,7 @@ class Handler(BaseHTTPRequestHandler):
                              ".svg":"image/svg+xml", ".png":"image/png"}
             self.file_reply(STATIC/name, "application/javascript; charset=utf-8" if name == "audio-worklet.js" else content_types[Path(name).suffix])
         except Error as exc:
-            self.json_reply({"error": str(exc)}, exc.status)
+            self.json_reply({"error": self.server.store.scrub(str(exc))}, exc.status)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):

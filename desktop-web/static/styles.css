@@ -37,6 +37,7 @@ p{line-height:1.7}
 .hero .eyebrow{color:var(--mint)}
 .hint{margin:5px 0;overflow-wrap:anywhere}
 .warning{color:var(--dawn)}
+.thinking-warning{color:#f4c168}
 .binding-hint{color:#ffcf80}
 .mint{color:var(--mint)}
 .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;overflow-wrap:anywhere}
@@ -133,6 +134,9 @@ dialog::backdrop{background:#07121bec}
 .resulttext{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.8;padding:12px;background:var(--bg);border-radius:12px}
 .resulttext h3{margin:12px 0 4px}
 .shots .card{padding:14px}
+.row.shot-header{flex-wrap:nowrap;gap:4px;white-space:nowrap}
+.shot-header h3{margin:0 4px 0 0;font-size:15px}
+.shot-header button.compact{min-height:34px;padding:4px 8px}
 details{margin:10px 0}
 summary{cursor:pointer;color:var(--mint);min-height:36px;padding:7px 0}
 #toast{position:fixed;z-index:50;bottom:24px;left:50%;transform:translateX(-50%);padding:13px 22px;background:var(--mint);color:var(--bg);border-radius:14px;box-shadow:0 8px 30px #0005;max-width:min(90vw,680px);display:none}
