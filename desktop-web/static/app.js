@@ -103,7 +103,7 @@ function jobProgress(j){
       const done=current.transferBytes||0,total=current.transferTotal||0;
       const mib=n=>(n/1048576).toFixed(1);
       meta.textContent=(current.status==='uploading'?'上传中':current.stage==='排队下载结果'?'排队下载结果':'下载作品')+' · '+mib(done)+(total>0?' / '+mib(total)+' MiB · '+Math.round(progress)+'%':' MiB · 等待总大小');
-    }else meta.textContent=safe(progressSummary(current)||(statusLabels[current.status]||'处理中')+(current.stage&&current.stage!==statusLabels[current.status]?' · '+current.stage:'')+
+    }else meta.textContent=safe((progressSummary(current)||(statusLabels[current.status]||'处理中')+(current.stage&&current.stage!==statusLabels[current.status]?' · '+current.stage:''))+
       (live&&current.created?' · 已用时 '+durationText(elapsed):current.finished&&current.created?' · 用时 '+durationText(elapsed):''));
     fill.style.width=progress+'%';track.setAttribute('aria-valuenow',String(Math.round(progress)));
   };

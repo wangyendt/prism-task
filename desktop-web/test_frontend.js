@@ -1149,26 +1149,34 @@ test('rich progress summary matches Android for seconds, units, substeps, queue 
   delete context.liveSample;
 });
 
-test('polling granular metrics updates existing history and result nodes without redraw',async()=>{
-  const old={state:run('state'),page:run('page'),filter:run('filter'),api:run('api')};
+test('polling granular metrics and ticking elapsed time update existing history and result nodes without redraw',async()=>{
+  const old={state:run('state'),page:run('page'),filter:run('filter'),api:run('api'),now:run('Date.now')};
   context.liveOld=old;
-  const job={localId:'live-metrics',kind:'media',engineTag:'media',created:Date.now(),status:'running',
+  const job={localId:'live-metrics',kind:'media',engineTag:'media',created:Date.now()-59000,status:'running',
     stage:'正在处理',result:{},artifacts:[],references:[],progress:{label:'正在采样',percent:25,current:2,total:8,unit:'steps'}};
   context.liveJob=job;
+  context.liveNow=job.created+59000;
   context.livePoll=async()=>({...job,progress:{...job.progress,percent:75,current:6}});
   const find=(n,cls)=>n.className===cls?n:n.children.map(c=>find(c,cls)).find(Boolean);
   try{
-    run("state={...state,jobs:[liveJob]};page='history';filter='all';api=livePoll;render();showJob(liveJob)");
+    run("Date.now=()=>liveNow;state={...state,jobs:[liveJob]};page='history';filter='all';api=livePoll;render();showJob(liveJob)");
     const history=byId('workspace'),dialog=byId('dialog');
     const hm=find(history,'job-progress-meta'),dm=find(dialog,'job-progress-meta');
     const hf=find(history,'job-progress-fill'),df=find(dialog,'job-progress-fill');
     const surface=find(dialog,'dialog-surface');surface.scrollTop=123;
     assert.equal(hf.style.width,'25%');assert.equal(df.style.width,'25%');
+    assert.equal(hm.textContent,'正在采样 · 2 / 8 步 · 25% · 已用时 59 秒');assert.equal(dm.textContent,hm.textContent);
     await run('pollAll()');
     assert.equal(find(history,'job-progress-meta'),hm);assert.equal(find(dialog,'job-progress-meta'),dm);
     assert.equal(find(history,'job-progress-fill'),hf);assert.equal(find(dialog,'job-progress-fill'),df);
-    assert.equal(hm.textContent,'正在采样 · 6 / 8 步 · 75%');assert.equal(dm.textContent,hm.textContent);
+    assert.equal(hm.textContent,'正在采样 · 6 / 8 步 · 75% · 已用时 59 秒');assert.equal(dm.textContent,hm.textContent);
     assert.equal(hf.style.width,'75%');assert.equal(df.style.width,'75%');assert.equal(find(dialog,'dialog-surface'),surface);assert.equal(surface.scrollTop,123);
+    // No new poll: the timer itself must advance alongside the same real progress.
+    context.liveNow+=1000;run('tickProgress()');
+    assert.equal(hm.textContent,'正在采样 · 6 / 8 步 · 75% · 已用时 1 分 0 秒');assert.equal(dm.textContent,hm.textContent);
+    assert.equal(find(history,'job-progress-meta'),hm);assert.equal(find(dialog,'job-progress-meta'),dm);
+    assert.equal(hf.style.width,'75%');assert.equal(df.style.width,'75%');
+    assert.equal(find(dialog,'dialog-surface'),surface);assert.equal(surface.scrollTop,123);
     run("state.jobs[0].progress={percent:48.1};tickProgress()");
     assert.equal(hf.style.width,'48.1%');assert.equal(df.style.width,'48.1%');
     context.livePoll=async()=>({...job,status:'upscaling',stage:'超清增强中',progress:{percent:60}});
@@ -1177,8 +1185,29 @@ test('polling granular metrics updates existing history and result nodes without
     assert.equal(find(dialog,'dialog-surface').scrollTop,123);
     assert.equal(find(dialog,'job-progress-fill').style.width,'60%');
   }finally{
-    run("closeDialog();pollDue.delete(liveJob.localId);pollErrors.delete(liveJob.localId);state=liveOld.state;page=liveOld.page;filter=liveOld.filter;api=liveOld.api");
-    for(const key of ['liveOld','liveJob','livePoll'])delete context[key];
+    run("closeDialog();pollDue.delete(liveJob.localId);pollErrors.delete(liveJob.localId);state=liveOld.state;page=liveOld.page;filter=liveOld.filter;api=liveOld.api;Date.now=liveOld.now");
+    for(const key of ['liveOld','liveJob','livePoll','liveNow'])delete context[key];
+  }
+});
+
+test('progress timer coexists with real frames and queue position, preserving fallback and transfer labels',()=>{
+  const oldState=run('state'),oldNow=run('Date.now');
+  context.timerFixture={oldState,oldNow,now:64000,job:{localId:'timer-fixture',created:1000,status:'upscaling',stage:'正在处理',
+    progress:{label:'2× SPAN 超清',current:640,total:1331,unit:'frames',secondsDone:26.7,secondsTotal:55.5,percent:48.1,gpus:[1,2,3]}}};
+  try{
+    run('Date.now=()=>timerFixture.now;state={...state,jobs:[timerFixture.job]}');
+    const block=run('jobProgress(timerFixture.job)'),meta=block.children[0];
+    assert.equal(meta.textContent,'2× SPAN 超清 · 26.7s / 55.5s（640 / 1331 帧）· 48% · 并行 3 卡 · 已用时 1 分 3 秒');
+    run("state.jobs[0]={...timerFixture.job,status:'queued',progress:{queuePosition:2}};tickProgress()");
+    assert.equal(meta.textContent,'排队中 · 第 2 位 · 已用时 1 分 3 秒');
+    run("state.jobs[0]={...timerFixture.job,status:'running',progress:null};tickProgress()");
+    assert.match(meta.textContent,/已用时 1 分 3 秒$/);
+    run("state.jobs[0]={...timerFixture.job,status:'downloading',transferBytes:1048576,transferTotal:2097152};tickProgress()");
+    assert.match(meta.textContent,/1.0 \/ 2.0 MiB · 50%$/);assert.doesNotMatch(meta.textContent,/已用时/);
+    run("state.jobs[0]={...timerFixture.job,status:'completed',finished:65000};tickProgress()");
+    assert.match(meta.textContent,/ · 用时 1 分 4 秒$/);assert.doesNotMatch(meta.textContent,/已用时|48%/);
+  }finally{
+    run('state=timerFixture.oldState;Date.now=timerFixture.oldNow');delete context.timerFixture;
   }
 });
 
