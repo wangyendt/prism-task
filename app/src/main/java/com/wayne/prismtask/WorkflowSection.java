@@ -1320,7 +1320,7 @@ final class WorkflowSection {
         if (!asset.shots().isEmpty()) a.hint(result, "适用镜头：" + asset.shots(), MUTED);
         btn(result, "复制提示词", () -> {
           ClipboardManager copy = (ClipboardManager)a.getSystemService(Context.CLIPBOARD_SERVICE);
-          copy.setPrimaryClip(ClipData.newPlainText("Prism 参考图", UiKit.safe(asset.prompt())));
+          copy.setPrimaryClip(ClipData.newPlainText("Prism 参考图", UiKit.safe(buildScriptAssetImagePrompt(asset.type(), asset.prompt()))));
           a.toast("已复制参考图提示词");
         });
       }

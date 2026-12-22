@@ -13,6 +13,37 @@ public class WorkflowProtocolTest {
   private final DirectorCharacter rainbow = new DirectorCharacter("dash", "Rainbow Dash", new File("dash.jpg"), "lib-dash");
   private final List<DirectorCharacter> characters = List.of(chase, rainbow);
 
+  @Test public void scriptAssetImagePromptsRemovePortraitClausesAndPictureReferences() {
+    String scene = "空镜场景摄影，画面中完全无人、无人物、无动物（empty scene, no people, no person, no characters）：";
+    String sceneEnd = "。清晰环境实景，无人物入画，无文字水印。";
+    String prop = "纯静物道具独立展示，完全无人、无手、无人物（isolated object only, no people, no hands）：";
+    String propEnd = "。干净中性背景，无文字水印。";
+    assertEquals(scene + "温馨卧室一角，米色墙面，木地板，柔和的暖色灯光" + sceneEnd,
+        buildScriptAssetImagePrompt("scene", "温馨卧室一角，米色墙面，木地板，柔和的暖色灯光，背景虚化，适合人物居中构图"));
+    assertEquals(prop + "复古深木色扶手椅，坐垫柔软" + propEnd,
+        buildScriptAssetImagePrompt("prop", "复古深木色扶手椅，坐垫柔软，作为 <Picture 1> 的主要落座支撑点"));
+    assertEquals(scene + "木桌，蓝窗，柔和 暖光" + sceneEnd,
+        buildScriptAssetImagePrompt("scene", " ，、木桌 <picture\t2>，人物居中构图；供 <Picture 3> 使用。蓝窗，\n 柔和   暖光，，。 "));
+    assertEquals(prop + "铜钥匙" + propEnd, buildScriptAssetImagePrompt("prop", "铜钥匙，供角色使用。"));
+    assertEquals("纯服装/造型参考展示，无文字水印：蓝色布衣，适合人物居中构图。",
+        buildScriptAssetImagePrompt("wardrobe", "蓝色布衣，<Picture 1>适合人物居中构图。"));
+    assertEquals("铜钥匙，无文字水印。", buildScriptAssetImagePrompt("other", "  <Picture 4>铜钥匙。 "));
+    assertEquals("无文字水印。", buildScriptAssetImagePrompt(null, null));
+    assertFalse(buildScriptAssetImagePrompt("scene", "，背景虚化。").contains("：。"));
+  }
+
+  @Test public void everyScriptPromptRequiresStandaloneSceneAndPropAssets() {
+    String rule = "两类资产 prompt 严禁出现「人物」「角色」「背景虚化」「适合人物居中」或 <Picture k>";
+    for (String prompt : List.of(directorScriptSystemPrompt(), kidsScriptSystemPrompt(), scriptOutlineSystemPrompt(),
+        buildDirectorScriptPrompt("寻宝", characters, 10, 2, ""), buildKidsExpansionPrompt("寻宝", characters, 10, 2, ""),
+        buildScriptOutlinePrompt("寻宝", characters, 10, 2, "", false),
+        buildScriptFromOutlinePrompt("寻宝", characters, 10, 2, "", false, parseScriptOutline("大纲")))) {
+      assertTrue(prompt.contains(rule));
+      assertTrue(prompt.contains("scene 的 prompt 只描述空镜环境"));
+      assertTrue(prompt.contains("prop 只描述独立静物"));
+    }
+  }
+
   @Test public void directorAndKidsHonorChosenUpscaleModeForLongVideos() throws Exception {
     WorkflowDrafts drafts = new WorkflowDrafts();
     List<DirectorShot> shots = List.of(new DirectorShot("first", 124, List.of()),
