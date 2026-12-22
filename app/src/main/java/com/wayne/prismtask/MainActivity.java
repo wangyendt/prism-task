@@ -1643,6 +1643,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       draft.slots.clear();
       draft.prompt = spec.optString("prompt", j.prompt); draft.profile = spec.optString("profile", j.model);
       draft.restoredModel = true;
+      draft.loras.clear(); draft.loras.addAll(MediaProtocol.parseLoraSelections(spec.optJSONArray("loras")));
       draft.mode = spec.optString("mode", "swap"); draft.algorithm = spec.optString("algorithm", "v4");
       draft.variant = spec.optString("variant", "1a"); draft.consent = false;
       draft.width = spec.optString("width", ""); draft.height = spec.optString("height", "");

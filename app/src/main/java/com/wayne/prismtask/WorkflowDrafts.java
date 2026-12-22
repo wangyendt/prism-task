@@ -42,7 +42,8 @@ final class WorkflowDrafts {
   static class Video {
     int width = 832, height = 480;
     boolean upscaleEnabled;
-    String upscaleMode = "restore", seed = "";
+    String upscaleMode = "restore", seed = "", videoModel = "h3";
+    final List<MediaProtocol.LoraSelection> loras = new ArrayList<>();
   }
 
   static final class Director extends Video {

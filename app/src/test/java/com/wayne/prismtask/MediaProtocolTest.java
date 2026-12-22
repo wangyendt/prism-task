@@ -9,6 +9,136 @@ import org.json.*;
 import org.junit.Test;
 
 public class MediaProtocolTest {
+  @Test public void h3LoraMetadataAndLegacyGroupInference() throws Exception {
+    JSONObject raw = new JSONObject().put("tasks", new JSONObject()).put("routes", new JSONObject())
+        .put("h3_loras", new JSONArray()
+            .put(new JSONObject().put("name", "h3/ref2va/MysticXXX_MMH3-V5-ref2va.safetensors")
+                .put("label", "MysticXXX MMH3 V5 ref2va").put("default_strength", 0.7)
+                .put("group", "ref2va").put("group_label", "多图 / 导演推荐 (REF2VA)")
+                .put("recommended_for", new JSONArray().put("ref2va").put("director").put(JSONObject.NULL))
+                .put("note", "多图参考/导演模式适配"))
+            .put(new JSONObject().put("name", "legacy/FL2VA.safetensors").put("default_strength", 0.4))
+            .put(new JSONObject().put("name", "legacy/REF2V.safetensors").put("default_strength", 0.5))
+            .put(new JSONObject().put("name", "ref2va/explicit.safetensors").put("default_strength", 0.5).put("group", "general"))
+            .put(new JSONObject().put("name", "motion.safetensors").put("default_strength", 0.6).put("group", "unknown")));
+    var entries = MediaProtocol.parseMediaCatalog(raw).h3Loras();
+    var first = entries.get(0);
+    assertEquals("ref2va", first.group());
+    assertEquals("多图 / 导演推荐 (REF2VA)", first.groupLabel());
+    assertEquals(List.of("ref2va", "director"), first.recommendedFor());
+    assertEquals("多图参考/导演模式适配", first.note());
+    assertEquals(List.of("ref2va", "i2v", "ref2va", "general", "general"),
+        entries.stream().map(MediaProtocol.H3Lora::group).toList());
+    assertEquals("单图 / 首尾帧推荐 (I2V)", entries.get(1).groupLabel());
+    assertEquals(List.of(), entries.get(1).recommendedFor());
+    assertEquals("", entries.get(1).note());
+    assertEquals("i2v", new MediaProtocol.H3Lora("X/I2V.safetensors", "X", 0.5).group());
+    assertEquals("i2v", MediaProtocol.inferLoraGroup("fl2v"));
+    assertEquals("general", MediaProtocol.inferLoraGroup("motion"));
+  }
+
+  @Test public void h3LoraTaskContextsOrderGroupsWithoutExcludingHybrid() {
+    for (String task : List.of("text_to_video", "image_to_video", "first_last", "extend_video"))
+      for (String profile : List.of("h3", "h3_eros"))
+        assertEquals("fl2va", MediaProtocol.loraTaskContext(task, profile));
+    for (String profile : List.of("h3", "h3_eros", "depth"))
+      assertEquals("ref2va", MediaProtocol.loraTaskContext("reference_video", profile));
+    assertEquals("ref2va", MediaProtocol.loraTaskContext("motion_transfer", "tara"));
+    assertEquals("", MediaProtocol.loraTaskContext("motion_transfer", "wan"));
+    for (String profile : List.of("h3md_ref", "h3md_ref_eros"))
+      assertEquals("director", MediaProtocol.loraTaskContext("director", profile));
+    for (String profile : List.of("h3md", "h3md_eros"))
+      assertEquals("fl2va", MediaProtocol.loraTaskContext("director", profile));
+    assertEquals(List.of("general", "ref2va", "i2v"), MediaProtocol.loraGroupOrder("director"));
+    assertEquals(List.of("general", "ref2va", "i2v"), MediaProtocol.loraGroupOrder("ref2va"));
+    assertEquals(List.of("general", "i2v", "ref2va"), MediaProtocol.loraGroupOrder("fl2va"));
+    assertEquals("ref2va", MediaProtocol.recommendedLoraGroup("director"));
+    assertEquals("i2v", MediaProtocol.recommendedLoraGroup("fl2va"));
+  }
+
+  @Test public void h3LoraPresetsRequireLiveCatalogStemsAndKeepExactNames() {
+    var motion = new MediaProtocol.H3Lora("h3/general/H3_MOTION_BOOSTERV2.SAFETENSORS", "Motion", 0.8);
+    var realism = new MediaProtocol.H3Lora("h3\\general\\hmnsfw_v4.safetensors", "Realism", 0.8);
+    var reference = new MediaProtocol.H3Lora("h3/ref2va/MysticXXX_MMH3-V5-ref2va.safetensors", "Ref", 0.4);
+    var decoy = new MediaProtocol.H3Lora("h3/other/H3_Motion_BoosterV2-extra.safetensors", "Extra", 0.5);
+    assertTrue(MediaProtocol.availableLoraPresets(List.of(decoy, realism, reference), "director").isEmpty());
+    assertEquals(List.of("动态增强"), MediaProtocol.availableLoraPresets(List.of(motion), "director")
+        .stream().map(MediaProtocol.LoraPreset::label).toList());
+    var all = List.of(decoy, motion, realism, reference);
+    var presets = MediaProtocol.availableLoraPresets(all, "ref2va");
+    assertEquals(List.of("动态增强", "综合写实", "多图/导演推荐"), presets.stream().map(MediaProtocol.LoraPreset::label).toList());
+    assertEquals(List.of(new MediaProtocol.LoraSelection(motion.name(), 0.6)), presets.get(0).selections());
+    assertEquals(List.of(new MediaProtocol.LoraSelection(motion.name(), 0.5),
+        new MediaProtocol.LoraSelection(realism.name(), 0.6)), presets.get(1).selections());
+    assertEquals(List.of(new MediaProtocol.LoraSelection(motion.name(), 0.5),
+        new MediaProtocol.LoraSelection(reference.name(), 0.7)), presets.get(2).selections());
+    assertEquals(2, MediaProtocol.availableLoraPresets(all, "fl2va").size());
+    assertEquals(2, MediaProtocol.availableLoraPresets(List.of(motion, reference), "director").size());
+  }
+
+  @Test public void h3LoraHighWeightWarningIsSoftAndUsesRawStrength() {
+    var selected = new ArrayList<MediaProtocol.LoraSelection>();
+    assertEquals(0, MediaProtocol.totalLoraStrength(selected), 0);
+    selected.add(new MediaProtocol.LoraSelection("first", 1.5));
+    selected.add(new MediaProtocol.LoraSelection("second", 1.0));
+    assertEquals(2.5, MediaProtocol.totalLoraStrength(selected), 0);
+    assertFalse(MediaProtocol.highLoraWeight(selected));
+    selected.set(1, new MediaProtocol.LoraSelection("second", 1.1));
+    assertTrue(MediaProtocol.highLoraWeight(selected));
+    assertTrue(MediaProtocol.validH3Loras(selected));
+    assertFalse(MediaProtocol.highLoraWeight(List.of(new MediaProtocol.LoraSelection("a", 0.1),
+        new MediaProtocol.LoraSelection("b", 1), new MediaProtocol.LoraSelection("c", 1.3),
+        new MediaProtocol.LoraSelection("d", 0.1))));
+    selected.clear();
+    for (int i=0; i<5; i++) selected.add(new MediaProtocol.LoraSelection("mount"+i, 0.1));
+    assertTrue(MediaProtocol.highLoraWeight(selected));
+    assertTrue(MediaProtocol.validH3Loras(selected));
+    selected.remove(4);
+    assertFalse(MediaProtocol.highLoraWeight(selected));
+  }
+
+  @Test public void h3CatalogAndReplaySelectionsAreBackwardCompatible() throws Exception {
+    JSONObject raw = new JSONObject().put("tasks", new JSONObject()).put("routes", new JSONObject());
+    assertTrue(MediaProtocol.parseMediaCatalog(raw).h3Loras().isEmpty());
+    raw.put("h3_loras", new JSONArray().put(new JSONObject().put("name", "motion.safetensors")
+        .put("label", "Motion Booster").put("default_strength", 0.6)).put(JSONObject.NULL)
+        .put(new JSONObject().put("name", "bad").put("default_strength", 3)));
+    assertEquals(List.of(new MediaProtocol.H3Lora("motion.safetensors", "Motion Booster", 0.6)),
+        MediaProtocol.parseMediaCatalog(raw).h3Loras());
+    var selections = List.of(new MediaProtocol.LoraSelection("motion.safetensors", 0.6));
+    JSONObject job = new JSONObject().put("capability", "text_to_video").put("profile", "h3_eros")
+        .put("loras", MediaProtocol.toLorasJson(selections));
+    JSONObject replay = MediaProtocol.replaySnapshot(MediaProtocol.mediaJob(job, false, ""), List.of());
+    assertEquals(selections, MediaProtocol.parseLoraSelections(replay.getJSONObject("job").getJSONArray("loras")));
+    assertFalse(MediaProtocol.mediaJob(job.put("loras", new JSONArray()), false, "").getJSONObject("job").has("loras"));
+  }
+
+  @Test public void h3LoraValidationAndProfileRouting() throws Exception {
+    assertTrue(MediaProtocol.validH3Loras(List.of()));
+    var six = new ArrayList<MediaProtocol.LoraSelection>();
+    for (int i = 0; i < 6; i++) six.add(new MediaProtocol.LoraSelection("lora"+i, i % 2 == 0 ? 0 : 2));
+    assertTrue(MediaProtocol.validH3Loras(six));
+    six.add(new MediaProtocol.LoraSelection("extra", 1));
+    assertFalse(MediaProtocol.validH3Loras(six));
+    for (double strength : new double[]{Double.NaN, Double.POSITIVE_INFINITY, -0.1, 2.1})
+      assertFalse(MediaProtocol.validH3Loras(List.of(new MediaProtocol.LoraSelection("x", strength))));
+    assertFalse(MediaProtocol.validH3Loras(List.of(new MediaProtocol.LoraSelection(" ", 1))));
+    assertFalse(MediaProtocol.validH3Loras(List.of(new MediaProtocol.LoraSelection("x", 1), new MediaProtocol.LoraSelection("x", 0))));
+    for (String task : List.of("text_to_video","image_to_video","first_last","extend_video","reference_video")) {
+      assertTrue(MediaProtocol.supportsH3Loras(task, "h3"));
+      assertTrue(MediaProtocol.supportsH3Loras(task, "h3_eros"));
+      assertEquals(List.of("h3", "h3_eros"), new ArrayList<>(MediaStudioSection.fallback(task).keySet()).subList(0,2));
+    }
+    assertTrue(MediaProtocol.supportsH3Loras("motion_transfer", "tara"));
+    assertTrue(MediaProtocol.supportsH3Loras("reference_video", "depth"));
+    assertTrue(MediaProtocol.supportsH3Loras("director", "h3md_ref_eros"));
+    assertFalse(MediaProtocol.supportsH3Loras("motion_transfer", "wan"));
+    assertFalse(MediaProtocol.supportsH3Loras("text_to_image", "h3"));
+    assertFalse(MediaProtocol.supportsH3Loras("video.studio", "h3"));
+    assertEquals("H3 Eros Max", MediaStudioSection.profileName("director", "h3md_ref_eros"));
+    assertThrows(IllegalArgumentException.class, () -> MediaProtocol.toLorasJson(six));
+  }
+
   @Test public void fitDimensionsMatchesCommonSourceRatiosAndBudgets() {
     assertArrayEquals(new int[]{512,768}, MediaProtocol.fitDimensions(1024,1536,true));
     assertArrayEquals(new int[]{480,864}, MediaProtocol.fitDimensions(1080,1920,true));

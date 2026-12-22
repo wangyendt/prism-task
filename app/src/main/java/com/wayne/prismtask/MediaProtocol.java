@@ -60,10 +60,170 @@ public final class MediaProtocol {
     }
     return new VideoLimits((250_000 + 23) / 24, 250, 1_250_000, 2048);
   }
+  public record H3Lora(String name, String label, double defaultStrength,
+      String group, String groupLabel, List<String> recommendedFor, String note) {
+    public H3Lora(String name, String label, double defaultStrength) {
+      this(name, label, defaultStrength, inferLoraGroup(name), "", List.of(), "");
+    }
+    public H3Lora {
+      if (group == null || !Set.of("general", "ref2va", "i2v").contains(group)) group = inferLoraGroup(name);
+      if (groupLabel == null || groupLabel.isBlank()) groupLabel = loraGroupLabel(group);
+      recommendedFor = recommendedFor == null ? List.of() : List.copyOf(recommendedFor);
+      note = note == null ? "" : note;
+    }
+  }
+  public record LoraSelection(String name, double strength) {}
+
+  public static String inferLoraGroup(String name) {
+    String key = name == null ? "" : name.toLowerCase(Locale.ROOT);
+    if (key.contains("ref2v")) return "ref2va";
+    if (key.contains("i2v") || key.contains("fl2v")) return "i2v";
+    return "general";
+  }
+
+  public static String loraTaskContext(String task, String profile) {
+    if (!supportsH3Loras(task, profile)) return "";
+    if ("director".equals(task)) return profile.startsWith("h3md_ref") ? "director" : "fl2va";
+    return "reference_video".equals(task) || "motion_transfer".equals(task) ? "ref2va" : "fl2va";
+  }
+
+  static boolean referenceLoraContext(String context) {
+    return "ref2va".equals(context) || "director".equals(context);
+  }
+
+  static List<String> loraGroupOrder(String context) {
+    return referenceLoraContext(context) ? List.of("general", "ref2va", "i2v") : List.of("general", "i2v", "ref2va");
+  }
+
+  static String loraGroupLabel(String group) {
+    return switch (group) {
+      case "ref2va" -> "多图 / 导演推荐 (REF2VA)";
+      case "i2v" -> "单图 / 首尾帧推荐 (I2V)";
+      default -> "通用（全 H3）";
+    };
+  }
+
+  static String recommendedLoraGroup(String context) {
+    return referenceLoraContext(context) ? "ref2va" : "i2v";
+  }
+
+  record LoraPreset(String label, List<LoraSelection> selections) {}
+
+  private static String loraStem(String name) {
+    String basename = name.replace('\\', '/');
+    basename = basename.substring(basename.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+    return basename.endsWith(".safetensors") ? basename.substring(0, basename.length() - ".safetensors".length()) : basename;
+  }
+
+  /** Resolve preset stems against the live catalog, preserving exact wire names. */
+  static List<LoraPreset> availableLoraPresets(List<H3Lora> catalog, String context) {
+    Map<String,String> names = new LinkedHashMap<>();
+    for (H3Lora lora : catalog) names.putIfAbsent(loraStem(lora.name()), lora.name());
+    String motion = names.get("h3_motion_boosterv2"), realism = names.get("hmnsfw_v4"),
+        reference = names.get("mysticxxx_mmh3-v5-ref2va");
+    List<LoraPreset> result = new ArrayList<>();
+    if (motion != null) {
+      result.add(new LoraPreset("动态增强", List.of(new LoraSelection(motion, 0.6))));
+      if (realism != null) result.add(new LoraPreset("综合写实", List.of(
+          new LoraSelection(motion, 0.5), new LoraSelection(realism, 0.6))));
+      if (reference != null && referenceLoraContext(context)) result.add(new LoraPreset("多图/导演推荐", List.of(
+          new LoraSelection(motion, 0.5), new LoraSelection(reference, 0.7))));
+    }
+    return List.copyOf(result);
+  }
+
+  static double totalLoraStrength(List<LoraSelection> selected) {
+    double total = 0;
+    for (LoraSelection lora : selected) total += lora.strength();
+    return total;
+  }
+
+  static boolean highLoraWeight(List<LoraSelection> selected) {
+    // Ignore binary floating-point noise at the exact decimal threshold.
+    return selected.size() > 4 || totalLoraStrength(selected) > Math.nextUp(2.5);
+  }
+
+  public static boolean supportsH3Loras(String task, String profile) {
+    if (task == null || profile == null) return false;
+    return switch (task) {
+      case "text_to_video", "image_to_video", "first_last", "extend_video" -> Set.of("h3", "h3_eros").contains(profile);
+      case "reference_video" -> Set.of("h3", "h3_eros", "depth").contains(profile);
+      case "motion_transfer" -> "tara".equals(profile);
+      case "director" -> Set.of("h3md", "h3md_ref", "h3md_eros", "h3md_ref_eros").contains(profile);
+      default -> false;
+    };
+  }
+
+  private static boolean validStrength(double strength) {
+    return Double.isFinite(strength) && strength >= 0 && strength <= 2;
+  }
+
+  public static boolean validH3Loras(List<LoraSelection> loras) {
+    if (loras == null || loras.size() > 6) return false;
+    Set<String> names = new HashSet<>();
+    for (LoraSelection lora : loras)
+      if (lora == null || lora.name() == null || lora.name().isBlank() ||
+          !names.add(lora.name()) || !validStrength(lora.strength())) return false;
+    return true;
+  }
+
+  public static JSONArray toLorasJson(List<LoraSelection> loras) throws JSONException {
+    if (!validH3Loras(loras)) throw new IllegalArgumentException("H3 LoRA 须为 0–6 个不同名称，权重 0.0–2.0");
+    JSONArray result = new JSONArray();
+    for (LoraSelection lora : loras)
+      result.put(new JSONObject().put("name", lora.name()).put("strength", lora.strength()));
+    return result;
+  }
+
+  /** Older jobs have no LoRA array. Ignore malformed historical data safely. */
+  static List<LoraSelection> parseLoraSelections(JSONArray array) {
+    List<LoraSelection> result = new ArrayList<>();
+    if (array != null) for (int i = 0; i < array.length(); i++) {
+      JSONObject item = array.optJSONObject(i);
+      if (item == null || !(item.opt("name") instanceof String name) ||
+          !(item.opt("strength") instanceof Number strength)) continue;
+      LoraSelection selection = new LoraSelection(name, strength.doubleValue());
+      List<LoraSelection> next = new ArrayList<>(result);
+      next.add(selection);
+      if (validH3Loras(next)) result.add(selection);
+    }
+    return List.copyOf(result);
+  }
+
+  private static List<H3Lora> parseH3Loras(JSONArray array) {
+    List<H3Lora> result = new ArrayList<>();
+    Set<String> names = new HashSet<>();
+    if (array != null) for (int i = 0; i < array.length(); i++) {
+      JSONObject item = array.optJSONObject(i);
+      if (item == null || !(item.opt("name") instanceof String name) || name.isBlank() ||
+          !(item.opt("default_strength") instanceof Number strength) ||
+          !validStrength(strength.doubleValue()) || !names.add(name)) continue;
+      List<String> recommended = new ArrayList<>();
+      JSONArray values = item.optJSONArray("recommended_for");
+      if (values != null) for (int j = 0; j < values.length(); j++)
+        if (values.opt(j) instanceof String value && !value.isBlank()) recommended.add(value);
+      String label = catalogString(item, "label", name);
+      result.add(new H3Lora(name, label, strength.doubleValue(), catalogString(item, "group", ""),
+          catalogString(item, "group_label", ""), recommended, catalogString(item, "note", "")));
+    }
+    return List.copyOf(result);
+  }
+
+  private static String catalogString(JSONObject item, String key, String fallback) {
+    return item.opt(key) instanceof String value && !value.isBlank() ? value : fallback;
+  }
+
   public record MediaCatalog(String version, Map<String, JSONObject> tasks,
       Map<String, Map<String, String>> routes, JSONObject aliases, JSONObject quality,
       JSONObject studio, JSONObject llm, List<String> upscaleModes, boolean extractorReady,
-      int multiImageMax, int directorMaxCharacters, JSONObject raw) {
+      int multiImageMax, int directorMaxCharacters, JSONObject raw, List<H3Lora> h3Loras) {
+    public MediaCatalog(String version, Map<String, JSONObject> tasks,
+        Map<String, Map<String, String>> routes, JSONObject aliases, JSONObject quality,
+        JSONObject studio, JSONObject llm, List<String> upscaleModes, boolean extractorReady,
+        int multiImageMax, int directorMaxCharacters, JSONObject raw) {
+      this(version, tasks, routes, aliases, quality, studio, llm, upscaleModes, extractorReady,
+          multiImageMax, directorMaxCharacters, raw, List.of());
+    }
     public JSONObject task(String capability, String profile) {
       return tasks.get(routes.getOrDefault(capability, Map.of()).getOrDefault(profile, ""));
     }
@@ -97,7 +257,7 @@ public final class MediaProtocol {
         Collections.unmodifiableMap(routes), object(raw, "aliases"), object(raw, "quality"),
         object(raw, "studio"), object(raw, "llm"), List.copyOf(upscale),
         raw.optBoolean("extractor_ready"), raw.optInt("multi_image_max", 6),
-        raw.optInt("director_max_characters", 8), raw);
+        raw.optInt("director_max_characters", 8), raw, parseH3Loras(raw.optJSONArray("h3_loras")));
   }
 
   private static JSONObject object(JSONObject raw, String key) {
@@ -171,7 +331,15 @@ public final class MediaProtocol {
   }
 
   public static JSONObject mediaJob(JSONObject job, boolean upscale, String mode) throws JSONException {
+    if (job.has("loras")) {
+      JSONArray loras = job.optJSONArray("loras");
+      if (!supportsH3Loras(job.optString("capability"), job.optString("profile")) ||
+          loras == null || parseLoraSelections(loras).size() != loras.length())
+        throw new IllegalArgumentException("H3 LoRA 参数无效");
+    }
     JSONObject body = envelope("media", job);
+    if (body.getJSONObject("job").optJSONArray("loras") != null &&
+        body.getJSONObject("job").getJSONArray("loras").length() == 0) body.getJSONObject("job").remove("loras");
     if (upscale) {
       if (mode == null || !Set.of("restore", "alternate", "fast").contains(mode))
         throw new IllegalArgumentException("请选择画质增强模式");
@@ -181,6 +349,7 @@ public final class MediaProtocol {
   }
 
   public static JSONObject studioJob(JSONObject job) throws JSONException {
+    if (job.has("loras")) throw new IllegalArgumentException("此任务不支持 H3 LoRA");
     if ("audio.clone".equals(job.optString("task"))) {
       Object prompt = job.opt("prompt"), transcript = job.opt("prompt_text");
       if (!Boolean.TRUE.equals(job.opt("consent")) || !(prompt instanceof String text) || text.isBlank() || text.length() > 500

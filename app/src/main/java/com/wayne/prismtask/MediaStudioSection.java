@@ -30,6 +30,7 @@ final class MediaStudioSection {
     String mode = "swap", algorithm = "v4", variant = "1a", activeFrames = "", upscaleMode = "restore";
     boolean upscale, consent, cloneVoice;
     String promptText="", voiceId="", audioName="新音色";
+    final List<MediaProtocol.LoraSelection> loras = new ArrayList<>();
     final Map<String, MediaPayload.Slot> slots = new LinkedHashMap<>();
     final Map<String, PrismApp.InlineExtraction> extracts = new HashMap<>();
     PrismApp.InlineExtraction extraction(String slot) {
@@ -55,8 +56,8 @@ final class MediaStudioSection {
       case "text_to_image" -> new String[]{"flux","qwen","portrait"};
       case "image_to_image" -> new String[]{"flux","qwen","zimage"};
       case "multi_image" -> new String[]{"flux"};
-      case "text_to_video","image_to_video","first_last","extend_video" -> new String[]{"h3"};
-      case "reference_video" -> new String[]{"h3","depth"};
+      case "text_to_video","image_to_video","first_last","extend_video" -> new String[]{"h3","h3_eros"};
+      case "reference_video" -> new String[]{"h3","h3_eros","depth"};
       case "motion_transfer" -> new String[]{"wan","tara"};
       case "image_upscale","video_upscale" -> new String[]{"restore","alternate","fast"};
       case "depth","pose","segment" -> new String[]{"default"};
@@ -76,6 +77,7 @@ final class MediaStudioSection {
     if (key.contains("zimage") || key.contains("z-image") || key.contains("realistic") || key.equals("portrait"))
       return task.equals("image_to_image") ? "Z-Image 重绘" : "写实定妆";
     if (key.contains("wan")) return task.equals("motion_transfer") ? "Wan Animate 2" : "Wan";
+    if (key.contains("eros")) return "H3 Eros Max";
     if (key.contains("h3") || key.equals("tara")) return task.equals("motion_transfer") ? "H3 TARA" : "H3";
     if (key.equals("depth")) return "H3 + Depth";
     if (key.equals("voxcpm2")) return "VoxCPM2";
@@ -222,6 +224,8 @@ final class MediaStudioSection {
       ui.prompt(form,d.prompt, task.equals("tts") ? "输入要朗读的文字" : "描述你想创作的内容",v -> d.prompt=v);
       a.gap(form,12);
     }
+    if (MediaProtocol.supportsH3Loras(task,d.profile))
+      H3LoraControls.render(a, form, d.loras, "H3 LoRA", MediaProtocol.loraTaskContext(task, d.profile));
     if (GENERATION.contains(task)) {
       if (hasDimensions(task,d.profile)) dimensions(form,task,d);
       else a.hint(form,"此模型输出尺寸随参考图自动确定。",MUTED);
@@ -664,6 +668,8 @@ final class MediaStudioSection {
     if ((GENERATION.contains(task) || task.equals("tts") || task.equals("segment") || studio && d.mode.equals("wan_refine")) && d.prompt.isBlank()) {
       a.toast("请输入提示词"); return;
     }
+    boolean h3 = MediaProtocol.supportsH3Loras(task,d.profile);
+    if (h3 && !MediaProtocol.validH3Loras(d.loras)) { a.toast("请检查 H3 LoRA 权重（0.0–2.0）"); return; }
     JSONObject job=new JSONObject();
     try {
       if (clone) {
@@ -673,6 +679,7 @@ final class MediaStudioSection {
         job.put("task","video.studio").put("mode",d.mode).put("algorithm",d.algorithm).put("variant",d.variant)
            .put("consent",true).put("upscale",d.upscale || d.mode.equals("upscale"));
       } else job.put("capability",task).put("profile",d.profile);
+      if (h3 && !d.loras.isEmpty()) job.put("loras", MediaProtocol.toLorasJson(d.loras));
       if (GENERATION.contains(task) || task.equals("tts") || task.equals("segment") || studio && d.mode.equals("wan_refine")) job.put("prompt",d.prompt);
       if (hasDimensions(task,d.profile)) {
         int w=Integer.parseInt(d.width),h=Integer.parseInt(d.height);

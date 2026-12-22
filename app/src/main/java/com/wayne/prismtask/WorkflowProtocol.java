@@ -50,7 +50,7 @@ public final class WorkflowProtocol {
       · 先建立全局连续性圣经 bible：setting 锁定空间布局、门窗方位、人物与道具的位置关系；lighting_palette 锁定光源方向、色温、阴影和色彩；wardrobe_arc 按剧情阶段记录服装、发型、配饰和道具状态的变化；continuity_rules 锁定视线、运动方向、轴线和角色身份。
       · 每一镜必须推进叙事、动作或情绪，安排起承转合、铺垫与回收，后半段不得注水、重复原地走路/微笑/睡觉或无意义循环。时长越长越需要新的事件与可观察变化。
       · 按帧数 / 24 计算每镜秒数：短镜集中一个清晰动作，长镜（≥150 帧，约 6–10 秒）必须有前段起始姿态 → 中段分步动作、眼神和物体运动 → 后段完成姿态或短暂定格，动作数量、幅度和节奏符合真实时间。
-      · 每镜 prompt 是自包含的视觉指令：明确景别、构图、摄像机运动，重述必要的空间、光影、服装锚点，说明承接上镜的结束姿势、位置、手中物件和视线，或明确切到新场景。transition 用 continue（连续）或 cut（有意切镜）。物理逻辑必须成立，例如前扣衫只能从正面解扣、物件不能凭空出现，换装须可追溯。
+      · 每镜 prompt 是自包含的视觉指令：明确景别、构图、摄像机运动，重述必要的空间、光影、服装锚点，说明承接上镜的结束姿势、位置、手中物件和视线，或明确切到新场景。同场景连续镜头使用 transition: continue，仅真正场景或时间跳跃使用 cut；每个 continue 镜头开头明确状态延续：精确承接上镜结束时的服装、配饰、身体姿势/位置及道具状态。物理逻辑必须成立，例如前扣衫只能从正面解扣、物件不能凭空出现，换装须可追溯。
       · 参考图是身份与外观依据，严格按用户给定的全局 <Picture k> 编号绑定，不能交换、虚构编号或仅写人名；characters 只列本镜所用的已有参考角色。未生成的参考资产不得提前占用编号。
       · 若尚有参考槽位，assets 建议对连贯性最有价值的场景全景、关键道具、阶段造型等独立视觉参考图，附具体可绘制 prompt 和适用镜头号，现有角色与建议资产合计不超过 8。按用户帧数计划输出完整逐镜剧本。
       · 自适应节奏：自动判断目标时长与创意体量。若长时长仅有一两句创意，忠于核心情节主动扩写合理的过渡微节拍、跨场景的空间移动、具体道具与家具互动、情绪递进和自然落地的结尾，绝不靠重复静止动作填时长；若短时长包含密集情节，保留最有视觉表现力的转折点，合并过渡节拍，使每镜清晰、不仓促。
@@ -63,7 +63,7 @@ public final class WorkflowProtocol {
       你是温暖明亮的儿童动画分镜导演。用安全、有趣、适龄的情节表现友谊、好奇心与合作，拒绝惊吓、危险模仿和暴力，儿童可以看懂每个可见动作的因果。
       · 先写连续性圣经 bible（setting、lighting_palette、wardrobe_arc、continuity_rules），锁定场景布局、柔和光源与色调、角色体型/毛色/服装及阶段性道具变化。每个变化要有画面依据，不瞬移、不突然换装。
       · 全片有清晰起承转合：引入愿望、遇到温和的小困难、尝试与合作、解决和温暖收束；不重复原地动作或静止微笑来填时长。
-      · 按每镜 frames / 24 秒分配动画动作密度，短镜聚焦单一动作，≥150 帧的长镜写出前段姿态 → 中段生动的分步动作与表情/视线 → 后段完成姿态与衔接。每镜重述景别、镜头运动、环境、光影、角色外观与上镜结束状态；transition 为 continue 或 cut。
+      · 按每镜 frames / 24 秒分配动画动作密度，短镜聚焦单一动作，≥150 帧的长镜写出前段姿态 → 中段生动的分步动作与表情/视线 → 后段完成姿态与衔接。每镜重述景别、镜头运动、环境、光影、角色外观与上镜结束状态；同场景连续镜头使用 transition: continue，仅真正场景或时间跳跃使用 cut；每个 continue 镜头开头明确状态延续：精确承接上镜结束时的服装、配饰、身体姿势/位置及道具状态。
       · 严格用已有全局 <Picture k> 指代参考角色，characters 列本镜所用角色，不新增编号。剩余槽位可建议场景、道具、造型参考资产，附绘图 prompt 和适用镜头号，合计最多 8 槽。
       · 自适应节奏：自动判断目标时长与创意体量。若长时长仅有一两句创意，忠于核心情节主动扩写合理的过渡微节拍、跨场景的空间移动、具体道具与家具互动、情绪递进和自然落地的结尾，绝不靠重复静止动作填时长；若短时长包含密集情节，保留最有视觉表现力的转折点，合并过渡节拍，使每镜清晰、不仓促。
       · 严格去重：任意两镜不得复用相同句子或重复同一静态动作/情绪循环；每镜至少有一个具体的新视觉推进（空间位移、姿态变化、道具互动、换装步骤或镜头揭示）。必要的连续性视觉锚点可以重述，但不能替代新的动作。服装与物理步骤必须完整：例如穿着牛仔裤或外套时，须先展示合理的脱下/调整步骤再呈现内层衣物；绝不脱去用户明确要求保留的衣物。
@@ -78,7 +78,7 @@ public final class WorkflowProtocol {
       """.stripTrailing();
   public static String ipRosterSystemPrompt() { return IP_ROSTER_SYSTEM; }
   private static final String SCRIPT_OUTLINE_SYSTEM = """
-      你是长片分镜的总导演与连续性统筹。此阶段只规划全局圣经和逐幕大纲，不写最终镜头 prompt。先以 bible 的 setting、lighting_palette、wardrobe_arc、continuity_rules 锁定空间、光影、服装阶段、道具状态和物理逻辑。按给定的每镜帧数 / 24 秒设计动作密度，拒绝注水和原地循环，使每幕推进新的事件并衔接上一幕结束状态；长镜规划前、中、后动作，儿童故事必须温暖安全、明确起承转合。
+      你是长片分镜的总导演与连续性统筹。此阶段只规划全局圣经和逐幕大纲，不写最终镜头 prompt。先以 bible 的 setting、lighting_palette、wardrobe_arc、continuity_rules 锁定空间、光影、服装阶段、道具状态和物理逻辑。按给定的每镜帧数 / 24 秒设计动作密度，拒绝注水和原地循环，使每幕推进新的事件并衔接上一幕结束状态；长镜规划前、中、后动作，儿童故事必须温暖安全、明确起承转合。同场景连续镜头使用 transition: continue，仅真正场景或时间跳跃使用 cut；每个 continue 镜头开头明确状态延续：精确承接上镜结束时的服装、配饰、身体姿势/位置及道具状态。
       只使用已有全局 <Picture k> 编号；在剩余槽位内提出真正有用的 assets（场景/道具/造型参考图，含名称、可绘制 prompt、适用镜头号）。acts 必须按时间顺序覆盖全部镜头且区间不重叠、不遗漏；每幕写 shot_range（首尾镜头号，1 起算）、goal、start_state、end_state 和 key_beats（每镜 shot 编号及 beat，说明推进、承接与结束状态）。保持要点精确，给后续逐镜展开留出空间。
       · 自适应节奏：自动判断目标时长与创意体量。若长时长仅有一两句创意，忠于核心情节主动扩写合理的过渡微节拍、跨场景的空间移动、具体道具与家具互动、情绪递进和自然落地的结尾，绝不靠重复静止动作填时长；若短时长包含密集情节，保留最有视觉表现力的转折点，合并过渡节拍，使每镜清晰、不仓促。
       · 严格去重：任意两镜不得复用相同句子或重复同一静态动作/情绪循环；每镜至少有一个具体的新视觉推进（空间位移、姿态变化、道具互动、换装步骤或镜头揭示）。必要的连续性视觉锚点可以重述，但不能替代新的动作。服装与物理步骤必须完整：例如穿着牛仔裤或外套时，须先展示合理的脱下/调整步骤再呈现内层衣物；绝不脱去用户明确要求保留的衣物。
@@ -257,7 +257,7 @@ public final class WorkflowProtocol {
   public static String buildScriptFromOutlinePrompt(String premise, List<DirectorCharacter> characters,
       int seconds, int count, String style, boolean kids, Map<String,String> descriptions, ScriptOutline outline) {
     return scriptPrompt(scriptInstruction(kids), premise, characters, seconds, count, style, descriptions)
-        + "\n阶段 2：以下是阶段 1 的全局圣经、资产与分幕大纲。保留核心故事、锁定的 bible 和 assets，按原帧数预算逐镜展开；不要另起炉灶、漏镜或改变锁定的连续性状态。主动审查并重写大纲中的重复节拍、无依据的空间回退，去重并补齐遗漏的服装与物理过渡步骤；不得脱去用户要求保留的衣物。按目标时长与创意体量自适应扩写或压缩，确保每镜有具体的新视觉推进，不复用相同句子或静态动作/情绪循环。默认全景、中远景或中景，保留头部空间，少量有目的地使用特写，避免切头和连续极端局部特写。最终仍只输出剧本 JSON（不是 acts 大纲）。\n"
+        + "\n阶段 2：以下是阶段 1 的全局圣经、资产与分幕大纲。保留核心故事、锁定的 bible 和 assets，按原帧数预算逐镜展开；不要另起炉灶、漏镜或改变锁定的连续性状态。同场景连续镜头使用 transition: continue，仅真正场景或时间跳跃使用 cut；每个 continue 镜头开头明确状态延续：精确承接上镜结束时的服装、配饰、身体姿势/位置及道具状态。主动审查并重写大纲中的重复节拍、无依据的空间回退，去重并补齐遗漏的服装与物理过渡步骤；不得脱去用户要求保留的衣物。按目标时长与创意体量自适应扩写或压缩，确保每镜有具体的新视觉推进，不复用相同句子或静态动作/情绪循环。默认全景、中远景或中景，保留头部空间，少量有目的地使用特写，避免切头和连续极端局部特写。最终仍只输出剧本 JSON（不是 acts 大纲）。\n"
         + (outline == null ? "" : outline.structured() ? outline.planJson() : outline.raw());
   }
 
@@ -519,6 +519,12 @@ public final class WorkflowProtocol {
     return total;
   }
 
+  public static int netDirectorFrames(List<DirectorShot> shots) {
+    int net = totalFrames(shots);
+    for (int i = 1; i < shots.size(); i++) if (!"cut".equals(shots.get(i).transition())) net -= 22;
+    return net;
+  }
+
   /** One-based shot pairs, matching the desktop display order and eight-pair cap. */
   public record DuplicateShotPair(int first, int second) {}
   private static final Pattern SHOT_SIZE_PREFIX = Pattern.compile(
@@ -598,6 +604,13 @@ public final class WorkflowProtocol {
 
   public static JSONObject buildDirectorJob(List<DirectorCharacter> characters, List<DirectorShot> shots,
       int width, int height, Long seed) throws JSONException {
+    return buildDirectorJob(characters, shots, width, height, seed, "h3", List.of());
+  }
+
+  public static JSONObject buildDirectorJob(List<DirectorCharacter> characters, List<DirectorShot> shots,
+      int width, int height, Long seed, String videoModel, List<MediaProtocol.LoraSelection> loras) throws JSONException {
+    if (!MediaProtocol.validH3Loras(loras)) throw new IllegalArgumentException("H3 LoRA 须为 0–6 个不同名称，权重 0.0–2.0");
+    if (!"h3".equals(videoModel) && !"h3_eros".equals(videoModel)) throw new IllegalArgumentException("视频底模无效");
     if (characters.size() > 8) throw new IllegalArgumentException("最多八位参考角色");
     if (!MediaProtocol.validDirectorFrames(shots.stream().mapToInt(DirectorShot::frames).toArray()))
       throw new IllegalArgumentException("请选择 1–120 个有效镜头，合计不超过 14,400 帧");
@@ -610,19 +623,24 @@ public final class WorkflowProtocol {
         throw new IllegalArgumentException("每位角色需要唯一 ID、名称与参考图片");
       refs.put(new JSONObject().put("id", c.id()).put("name", safe(c.name())).put("slot", "ref" + i));
     }
-    for (DirectorShot shot : shots) {
+    for (int i = 0; i < shots.size(); i++) {
+      DirectorShot shot = shots.get(i);
       if (shot.prompt() == null || shot.prompt().isBlank()) throw new IllegalArgumentException("请填写每个镜头的画面描述");
       if (!ids.containsAll(shot.characterIds())) throw new IllegalArgumentException("镜头包含未添加的角色");
       JSONObject item = new JSONObject().put("prompt", safe(bindDirectorPrompt(shot.prompt(), characters, shot.characterIds()))).put("frames", shot.frames());
-      if ("continue".equals(shot.transition()) || "cut".equals(shot.transition())) item.put("transition", shot.transition());
+      if ("cut".equals(shot.transition())) item.put("transition", "cut");
+      else if (i > 0) item.put("transition", "continue");
       if (!characters.isEmpty()) item.put("images", new JSONArray(new LinkedHashSet<>(shot.characterIds())));
       scenes.put(item);
     }
+    String profile = characters.isEmpty() ? "h3md" : "h3md_ref";
+    if ("h3_eros".equals(videoModel)) profile += "_eros";
     JSONObject job = new JSONObject().put("capability", "director")
-        .put("profile", characters.isEmpty() ? "h3md" : "h3md_ref").put("width", width).put("height", height)
+        .put("profile", profile).put("width", width).put("height", height)
         .put("shots", scenes);
     if (!characters.isEmpty()) job.put("characters", refs);
     if (seed != null) job.put("seed", seed);
+    if (!loras.isEmpty()) job.put("loras", MediaProtocol.toLorasJson(loras));
     return job;
   }
 }

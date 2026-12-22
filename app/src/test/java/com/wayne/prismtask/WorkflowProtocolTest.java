@@ -206,18 +206,26 @@ public class WorkflowProtocolTest {
     assertThrows(IllegalArgumentException.class, () -> buildDirectorJob(List.of(new DirectorCharacter("chase","Chase",null,null)),valid,832,480,null));
   }
 
-  @Test public void directorJobForwardsOptionalShotTransitions() throws Exception {
+  @Test public void directorJobActivatesContinuityAndErosLoras() throws Exception {
     List<DirectorShot> shots = List.of(
         new DirectorShot("First", 73, List.of(), "continue"),
         new DirectorShot("Second", 73, List.of(), "cut"),
         new DirectorShot("Third", 73, List.of()),
         new DirectorShot("Fourth", 73, List.of(), "invalid"));
     for (List<DirectorCharacter> cast : List.of(List.<DirectorCharacter>of(), characters)) {
-      JSONArray wire = buildDirectorJob(cast, shots, 832, 480, null).getJSONArray("shots");
-      assertEquals("continue", wire.getJSONObject(0).getString("transition"));
+      var loras = List.of(new MediaProtocol.LoraSelection("motion.safetensors", 0.6));
+      JSONObject job = buildDirectorJob(cast, shots, 832, 480, null, "h3_eros", loras);
+      assertEquals(cast.isEmpty() ? "h3md_eros" : "h3md_ref_eros", job.getString("profile"));
+      assertEquals(loras, MediaProtocol.parseLoraSelections(job.getJSONArray("loras")));
+      JSONArray wire = job.getJSONArray("shots");
+      assertFalse(wire.getJSONObject(0).has("transition"));
       assertEquals("cut", wire.getJSONObject(1).getString("transition"));
-      assertFalse(wire.getJSONObject(2).has("transition"));
-      assertFalse(wire.getJSONObject(3).has("transition"));
+      assertEquals("continue", wire.getJSONObject(2).getString("transition"));
+      assertEquals("continue", wire.getJSONObject(3).getString("transition"));
+      assertEquals(292, totalFrames(shots));
+      assertEquals(248, netDirectorFrames(shots));
+      assertFalse(buildDirectorJob(cast, shots, 832, 480, null).has("loras"));
+      assertThrows(IllegalArgumentException.class, () -> buildDirectorJob(cast, shots, 832, 480, null, "h3", List.of(new MediaProtocol.LoraSelection("x", 3))));
     }
   }
 
@@ -276,7 +284,7 @@ public class WorkflowProtocolTest {
     Path desktop = Paths.get("desktop-web/static/app.js");
     if (!Files.exists(desktop)) desktop = Paths.get("../desktop-web/static/app.js");
     if (Files.isRegularFile(desktop)) {
-      String js = Files.readString(desktop);
+      String js = Files.readString(desktop).replace("\r\n", "\n");
       for (var entry : systems.entrySet()) {
         String marker = "const " + entry.getKey() + " = `";
         int start = js.indexOf(marker);

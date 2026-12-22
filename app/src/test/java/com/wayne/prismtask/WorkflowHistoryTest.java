@@ -168,11 +168,14 @@ public class WorkflowHistoryTest {
     for (boolean kids : List.of(false, true)) {
       WorkflowDrafts.Video v = kids ? original.kids.video : original.director;
       v.width = 480; v.height = 832; v.seed = "123"; v.upscaleEnabled = true; v.upscaleMode = "alternate";
+      v.videoModel = "h3_eros"; v.loras.add(new MediaProtocol.LoraSelection("motion.safetensors", 0.6));
       WorkflowHistory.Snapshot snap = WorkflowHistory.director(original, chars, v);
+      assertEquals("h3_eros", snap.draft().getString("videoModel"));
+      assertEquals(v.loras, MediaProtocol.parseLoraSelections(snap.draft().getJSONArray("loras")));
       assertTrue(snap.files().isEmpty());
       PrismApp.Job j = job("media", kids ? "小朋友故事视频" : "导演视频");
       j.references.addAll(List.of(photo0, photo1));
-      JSONObject spec = buildDirectorJob(chars, shots, v.width, v.height, 123L);
+      JSONObject spec = buildDirectorJob(chars, shots, v.width, v.height, 123L, v.videoModel, v.loras);
       spec.getJSONArray("shots").getJSONObject(0).getJSONArray("images").put("missing");
       j.retrySpec = new JSONObject().put("workflowDraft", snap.draft()).put("body", new JSONObject().put("job", spec))
           .put("fileSlots", new JSONObject().put("ref0", ref(photo0)).put("ref1", ref(photo1)));
@@ -186,23 +189,25 @@ public class WorkflowHistoryTest {
       detached.add(restored.get(1).image());
       assertEquals(List.of("friend"), restoredShots.get(0).characterIds());
       assertEquals("本镜参考人物：<Picture 2>。story", restoredShots.get(0).prompt());
-      assertEquals(List.of("cut", "continue", ""), restoredShots.stream().map(DirectorShot::transition).toList());
+      assertEquals(List.of("cut", "continue", "continue"), restoredShots.stream().map(DirectorShot::transition).toList());
       assertEquals("本镜参考人物：<Picture 1>。story", buildDirectorJob(restored, restoredShots, 480, 832, 123L)
           .getJSONArray("shots").getJSONObject(0).getString("prompt"));
       JSONArray wire = buildDirectorJob(restored, restoredShots, 480, 832, 123L).getJSONArray("shots");
       assertEquals("cut", wire.getJSONObject(0).getString("transition"));
       assertEquals("continue", wire.getJSONObject(1).getString("transition"));
-      assertFalse(wire.getJSONObject(2).has("transition"));
+      assertEquals("continue", wire.getJSONObject(2).getString("transition"));
       WorkflowDrafts.Video r = kids ? d.kids.video : d.director;
       assertEquals(480, r.width); assertEquals(832, r.height); assertEquals("123", r.seed);
       assertTrue(r.upscaleEnabled); assertEquals("alternate", r.upscaleMode);
+      assertEquals(v.videoModel, r.videoModel); assertEquals(v.loras, r.loras);
       if (kids) {
         assertEquals("story", d.kids.tab); assertEquals("A story", d.kids.premise);
         assertEquals(5, d.kids.seconds); assertFalse(d.kids.expandStory); assertEquals("local", d.kids.text.profile);
       }
       // Legacy director uses the saved actual request slots, even without draft metadata.
       j.retrySpec.remove("workflowDraft"); assertTrue(restore(d, j, dir));
-      assertEquals(List.of("cut", "continue", ""), restoredShots.stream().map(DirectorShot::transition).toList());
+      assertEquals(v.videoModel, r.videoModel); assertEquals(v.loras, r.loras);
+      assertEquals(List.of("cut", "continue", "continue"), restoredShots.stream().map(DirectorShot::transition).toList());
       File legacyImage = (kids ? d.kids.temporary : d.director.characters).get(0).image();
       assertDetached(photo0, legacyImage);
       detached.add(legacyImage);

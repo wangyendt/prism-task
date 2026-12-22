@@ -31,7 +31,8 @@ final class WorkflowHistory {
   }
   private static JSONObject video(JSONObject d, WorkflowDrafts.Video v) throws JSONException {
     return d.put("width", v.width).put("height", v.height).put("seed", v.seed)
-        .put("upscale", v.upscaleEnabled).put("upscaleMode", v.upscaleMode);
+        .put("upscale", v.upscaleEnabled).put("upscaleMode", v.upscaleMode)
+        .put("videoModel", v.videoModel).put("loras", MediaProtocol.toLorasJson(v.loras));
   }
   private static JSONObject story(WorkflowDrafts.Kids k) throws JSONException {
     return video(new JSONObject().put("tab", "kids").put("kidsTab", "story").put("premise", k.premise)
@@ -147,6 +148,12 @@ final class WorkflowHistory {
     v.seed = wd.optString("seed", spec.optString("seed", ""));
     v.upscaleEnabled = wd.optBoolean("upscale", upscale.optBoolean("enabled"));
     v.upscaleMode = wd.optString("upscaleMode", upscale.optString("mode", "restore"));
+    String profile = spec.optString("profile");
+    v.videoModel = ("director".equals(spec.optString("capability")) ? profile.endsWith("_eros") :
+        "h3_eros".equals(wd.optString("videoModel"))) ? "h3_eros" : "h3";
+    v.loras.clear();
+    v.loras.addAll(MediaProtocol.parseLoraSelections("director".equals(spec.optString("capability")) ?
+        spec.optJSONArray("loras") : wd.optJSONArray("loras")));
   }
   static File saved(JSONObject ref, List<File> files, File directory) {
     String name = ref.optString("filename");

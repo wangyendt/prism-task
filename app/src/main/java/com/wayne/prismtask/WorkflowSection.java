@@ -390,7 +390,21 @@ final class WorkflowSection {
         mode, setMode);
     if (video) a.hint(c, "超过 33 帧的视频自动采用 2× SPAN 流式超清，保留音轨。", MUTED);
   }
-  private void video(LinearLayout c, WorkflowDrafts.Video v) {
+  private void videoModel(LinearLayout c, WorkflowDrafts.Video v, boolean hasReferences) {
+    a.eyebrow(c, "视频底模 / Video Model");
+    MediaProtocol.MediaCatalog catalog = app().mediaCatalog;
+    Map<String,String> routes = catalog == null ? Map.of() : catalog.routes().getOrDefault("director", Map.of());
+    boolean eros = catalog == null || routes.containsKey("h3md_eros") || routes.containsKey("h3md_ref_eros");
+    choose(c, eros ? new String[]{"h3","h3_eros"} : new String[]{"h3"},
+        eros ? new String[]{"H3 原版 (4步)","H3 Eros Max (8步)"} : new String[]{"H3 原版 (4步)"},
+        v.videoModel, model -> { v.videoModel = model; refresh(); });
+    if (!eros) a.hint(c, "此目录暂不支持 H3 Eros Max" +
+        ("h3_eros".equals(v.videoModel) ? "（历史底模已保留，请确认或切换）" : ""), MUTED);
+    String profile = (hasReferences ? "h3md_ref" : "h3md") + ("h3_eros".equals(v.videoModel) ? "_eros" : "");
+    H3LoraControls.render(a, c, v.loras, "H3 LoRA 挂载", MediaProtocol.loraTaskContext("director", profile));
+  }
+  private void video(LinearLayout c, WorkflowDrafts.Video v, boolean hasReferences) {
+    videoModel(c, v, hasReferences);
     dimensions(c, v); gap(c);
     upscale(c, v.upscaleEnabled, v.upscaleMode, b -> v.upscaleEnabled = b, m -> v.upscaleMode = m, true);
   }
@@ -433,6 +447,7 @@ final class WorkflowSection {
       switchTo("script");
     });
     LinearLayout settings = card("OUTPUT / 画面与超清设置");
+    videoModel(settings, director, !director.characters.isEmpty());
     dimensions(settings, director); gap(settings);
     ui.edit(settings, director.seed, "随机种子（可选）", false, v -> director.seed = v);
     upscale(settings, director.upscaleEnabled, director.upscaleMode, v -> director.upscaleEnabled = v,
@@ -509,8 +524,8 @@ final class WorkflowSection {
   private void shotCards(LinearLayout c, List<DirectorShot> shots, List<DirectorCharacter> characters,
       Runnable onPromptChange) {
     int total = totalFrames(shots);
-    TextView summary = a.text(String.format(Locale.ROOT, "共 %d 镜 · %,d / 14,400 帧（约 %d 分 %d 秒）",
-        shots.size(), total, total / 1440, total / 24 % 60), 14, total > MAX_DIRECTOR_FRAMES ? CORAL : MINT, true);
+    TextView summary = a.text(String.format(Locale.ROOT, "共 %d 镜 · 原始 %,d / 14,400 帧 · 净时长 %.2f 秒（扣除连续镜 22 帧）",
+        shots.size(), total, netDirectorFrames(shots) / 24.0), 14, total > MAX_DIRECTOR_FRAMES ? CORAL : MINT, true);
     a.pad(summary, 10); summary.setBackground(a.shape(BG, 14, true)); c.addView(summary);
     for (int i = 0; i < shots.size(); i++) {
       int index = i;
@@ -523,7 +538,8 @@ final class WorkflowSection {
       heading.setLetterSpacing(.1f);
       header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
       boolean cut = "cut".equals(shot.transition());
-      TextView transition = a.pill(cut ? "切镜" : "连续", cut, () -> {
+      TextView transition = a.pill(i == 0 ? "首镜" : cut ? "切镜" : "连续 (22帧衔接)", cut, () -> {
+        if (index == 0) return;
         int position = shotIndex(shots, edited[0]);
         if (position < 0) return;
         DirectorShot current = shots.get(position);
@@ -534,8 +550,9 @@ final class WorkflowSection {
       });
       transition.setPadding(a.dp(10), a.dp(5), a.dp(10), a.dp(5));
       transition.setMinimumHeight(a.dp(36));
-      transition.setSelected(cut);
-      transition.setTooltipText("切镜处服务端可多卡分段并行渲染");
+      transition.setSelected(cut && i > 0);
+      transition.setEnabled(i > 0);
+      transition.setTooltipText(i == 0 ? "首镜无衔接" : "连续镜扣除 22 帧；切镜无重叠");
       header.addView(transition, new LinearLayout.LayoutParams(-2, -2));
       c.addView(header);
       TextView binding = a.text("", 12, 0xffffcf80, false);
@@ -563,6 +580,7 @@ final class WorkflowSection {
         DirectorShot current = shots.get(index);
         edited[0] = new DirectorShot(current.prompt(), Integer.parseInt(v), current.characterIds(), current.transition());
         shots.set(index, edited[0]);
+        refresh();
       });
       if (!characters.isEmpty()) {
         gap(c); a.eyebrow(c, "出场角色（可多选）");
@@ -623,7 +641,7 @@ final class WorkflowSection {
     PrismApp app = app();
     List<DirectorCharacter> snapshot = List.copyOf(characters);
     JSONObject job; WorkflowHistory.Snapshot draft;
-    try { job = buildDirectorJob(snapshot, shots, settings.width, settings.height, seed); draft = WorkflowHistory.director(d(), snapshot, settings); }
+    try { job = buildDirectorJob(snapshot, shots, settings.width, settings.height, seed, settings.videoModel, settings.loras); draft = WorkflowHistory.director(d(), snapshot, settings); }
     catch (JSONException | IllegalArgumentException e) {
       warn(e instanceof IllegalArgumentException ? e.getMessage() : "请检查分镜参数"); return;
     }
@@ -1152,7 +1170,7 @@ final class WorkflowSection {
       btn(preview, "＋ 添加镜头", () -> addShot(k.shots));
     }
     LinearLayout output = card("VIDEO / 视频设置与超清");
-    video(output, k.video);
+    video(output, k.video, !d().storyCharacters(k).isEmpty());
     ui.edit(output, k.video.seed, "随机种子（可选）", false, v -> k.video.seed = v);
     submit("一键生成小朋友故事视频", () -> {
       if (k.expandStory && k.shots.isEmpty()) expand(k, true);
@@ -1345,6 +1363,7 @@ final class WorkflowSection {
     if (video != null) {
       dest.width = video.width; dest.height = video.height; dest.seed = video.seed;
       dest.upscaleEnabled = video.upscaleEnabled; dest.upscaleMode = video.upscaleMode;
+      dest.videoModel = video.videoModel; replace(dest.loras, video.loras);
     }
     switchTo("director");
   }
