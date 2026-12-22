@@ -76,6 +76,7 @@ public final class PrismApp extends Application {
     public boolean usesCodex() { return "codex".equals(engine) || "workflow".equals(engine) && "codex".equals(kind); }
     public boolean usesLlm() { return "llm".equals(engine) || "workflow".equals(engine) && "llm".equals(kind); }
     public JSONObject mediaMeta = new JSONObject();
+    public JSONObject progress; // Live only; not persisted in history.
     public long created, statusSince, finished;
     public long transferBytes, transferTotal;
     public volatile JSONObject retrySpec;
@@ -690,6 +691,7 @@ public final class PrismApp extends Application {
     long now = System.currentTimeMillis();
     if (!status.equals(job.status)) job.statusSince = now;
     job.status = status;
+    if (Protocol.terminal(status) || UiRules.isTransfer(status)) job.progress = null;
     if (Protocol.terminal(status) && job.finished == 0) job.finished = now;
   }
 
@@ -1809,9 +1811,11 @@ public final class PrismApp extends Application {
       String stage = response.optString("stage", status);
       JSONObject result = new JSONObject(), meta = new JSONObject();
       JSONObject raw = response.optJSONObject("result");
+      List<String> secrets = new ArrayList<>(currentSecrets());
+      secrets.add(client.credential());
+      JSONObject progress = !Protocol.terminal(status) && Set.of("media", "studio").contains(job.kind)
+          ? MediaProtocol.sanitizeProgress(response.optJSONObject("progress"), secrets.toArray(new String[0])) : null;
       if ("failed".equals(status)) {
-        List<String> secrets = new ArrayList<>(currentSecrets());
-        secrets.add(client.credential());
         result = TaskFailure.failureResultForKind(response, "extract".equals(job.kind), secrets.toArray(new String[0]));
       } else if (raw != null) {
         for (String field : List.of("text", "task", "profile", "upscaled", "upscaleModel", "title",
@@ -1831,20 +1835,27 @@ public final class PrismApp extends Application {
       JSONObject finalResult = result;
       main.post(() -> {
         if (active != job) return;
+        String nextStage = "failed".equals(status) ? "failed" : stage;
+        String nextMessage = finalResult.optString("errorMessage", "");
+        boolean metricsOnly = !Protocol.terminal(status) && status.equals(job.status)
+            && nextStage.equals(job.stage) && nextMessage.equals(job.message)
+            && finalResult.toString().equals(job.result.toString()) && meta.toString().equals(job.mediaMeta.toString());
         if (!"completed".equals(status)) updateStatus(job, status);
-        job.stage = "failed".equals(status) ? "failed" : stage;
+        job.progress = progress;
+        job.stage = nextStage;
         job.result = finalResult;
         job.mediaMeta = meta;
         job.upscaled = finalResult.optBoolean("upscaled");
         job.upscaleModel = finalResult.optString("upscaleModel", "");
-        job.message = finalResult.optString("errorMessage", "");
+        job.message = nextMessage;
         failures = 0;
         if (status.equals("completed")) download(job);
         else if (terminal(job)) {
           active = null;
           finishExtract(job, status.equals("cancelled") ? "任务已取消" : job.message);
         } else schedule(job, 2);
-        persist(); emit("job");
+        if (metricsOnly) emit("progress");
+        else { persist(); emit("job"); }
       });
     } catch (Exception e) {
       String message = friendly(e);

@@ -9,6 +9,33 @@ import org.json.*;
 import org.junit.Test;
 
 public class MediaProtocolTest {
+  @Test public void progressAllowlistRejectsInvalidTypesAndScrubsSecrets() throws Exception {
+    JSONObject raw = new JSONObject()
+        .put("percent", 48.1).put("phase", "upscaling").put("label", "2× SPAN 超清")
+        .put("current", 640).put("total", 1331).put("unit", "frames")
+        .put("secondsDone", 26.7).put("secondsTotal", 55.5).put("step", 5).put("steps", 8)
+        .put("gpus", new JSONArray().put(1).put(2).put(2).put("3").put(false).put(-1).put(1.5))
+        .put("queuePosition", 2).put("authorization", "fixture-private").put("unknown", new JSONObject());
+    JSONObject safe = MediaProtocol.sanitizeProgress(raw);
+    assertNotNull(safe);
+    assertEquals(12, safe.length());
+    assertEquals(48.1, safe.getDouble("percent"), 0.001);
+    assertEquals("2× SPAN 超清", safe.getString("label"));
+    assertEquals("[1,2]", safe.getJSONArray("gpus").toString());
+    assertFalse(safe.has("authorization"));
+    assertFalse(safe.has("unknown"));
+    JSONObject invalid = new JSONObject().put("percent", 101).put("current", true)
+        .put("total", "4").put("secondsDone", -1).put("unit", new JSONArray())
+        .put("label", "<script>").put("phase", "https://fixture.example").put("gpus", new JSONArray().put("1"));
+    assertNull(MediaProtocol.sanitizeProgress(invalid));
+    assertNull(MediaProtocol.sanitizeProgress(null));
+    assertNull(MediaProtocol.sanitizeProgress(new JSONObject()));
+    assertNull(MediaProtocol.sanitizeProgress(new JSONObject("{\"percent\":\"NaN\",\"total\":\"Infinity\"}")));
+    JSONObject redacted = MediaProtocol.sanitizeProgress(new JSONObject().put("label", "准备 fixture-private"), "fixture-private");
+    assertEquals("准备 ••••", redacted.getString("label"));
+    assertEquals("准备", MediaProtocol.sanitizeProgress(new JSONObject().put("label", "准备 Bearer private")).getString("label"));
+  }
+
   @Test public void h3LoraMetadataAndLegacyGroupInference() throws Exception {
     JSONObject raw = new JSONObject().put("tasks", new JSONObject()).put("routes", new JSONObject())
         .put("h3_loras", new JSONArray()

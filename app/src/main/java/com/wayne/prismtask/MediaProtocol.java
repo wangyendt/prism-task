@@ -6,6 +6,48 @@ import org.json.*;
 /** Wire contract for the media gateway. Raw catalog metadata is not presentation text. */
 public final class MediaProtocol {
   private MediaProtocol() {}
+  /** Live, public progress metrics only. Reject coercions and diagnostic data. */
+  public static JSONObject sanitizeProgress(JSONObject raw) {
+    return sanitizeProgress(raw, new String[0]);
+  }
+
+  static JSONObject sanitizeProgress(JSONObject raw, String... secrets) {
+    if (raw == null) return null;
+    JSONObject clean = new JSONObject();
+    try {
+      for (String key : List.of("percent", "current", "total", "secondsDone", "secondsTotal", "step", "steps", "queuePosition")) {
+        double value = progressNumber(raw, key);
+        if (Double.isFinite(value) && (!key.equals("percent") || value <= 100)) clean.put(key, value);
+      }
+      for (String key : List.of("phase", "label", "unit")) {
+        String value = TaskFailure.scrubDetail(raw.opt(key), secrets);
+        if (!value.isBlank() && !value.contains("<") && !value.contains(">")) clean.put(key, value);
+      }
+      JSONArray gpus = raw.optJSONArray("gpus");
+      if (gpus != null) {
+        Set<Integer> ids = new LinkedHashSet<>();
+        for (int i = 0; i < gpus.length(); i++) {
+          if (gpus.opt(i) instanceof Number n) {
+            double value = n.doubleValue();
+            if (value >= 0 && value <= Integer.MAX_VALUE && value == Math.floor(value)) ids.add((int)value);
+          }
+        }
+        if (!ids.isEmpty()) clean.put("gpus", new JSONArray(ids));
+      }
+    } catch (JSONException invalid) {
+      return null;
+    }
+    return clean.length() == 0 ? null : clean;
+  }
+
+  static double progressNumber(JSONObject raw, String key) {
+    if (raw != null && raw.opt(key) instanceof Number n) {
+      double value = n.doubleValue();
+      if (Double.isFinite(value) && value >= 0) return value;
+    }
+    return Double.NaN;
+  }
+
   /** Deep copy only replay data, never bearer fields or previous Studio consent. */
   static JSONObject replaySnapshot(JSONObject source, Collection<String> secrets) throws JSONException {
     return (JSONObject) replayValue(source, secrets);

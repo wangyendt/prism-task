@@ -1,7 +1,13 @@
 package com.wayne.prismtask;
 
 import java.net.URI;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.regex.*;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /** Pure input constraints shared by dialogs and JVM tests. */
 final class UiRules {
@@ -30,7 +36,21 @@ final class UiRules {
   }
 
   static double statusProgress(String status, long elapsedMs, long done, long total) {
+    return statusProgress(status, elapsedMs, done, total, null);
+  }
+
+  private static double realProgress(JSONObject progress) {
+    double percent = MediaProtocol.progressNumber(progress, "percent");
+    if (Double.isFinite(percent) && percent <= 100) return Math.max(0, Math.min(100, percent));
+    double current = MediaProtocol.progressNumber(progress, "current"), total = MediaProtocol.progressNumber(progress, "total");
+    if (Double.isFinite(current) && Double.isFinite(total) && total > 0) return Math.min(100, current / total * 100);
+    return Double.NaN;
+  }
+
+  static double statusProgress(String status, long elapsedMs, long done, long total, JSONObject progress) {
     if (isTransfer(status)) return total > 0 ? Math.max(0, Math.min(100, done * 100.0 / total)) : 0;
+    double real = realProgress(progress);
+    if (!Protocol.terminal(status) && Double.isFinite(real)) return real;
     double seconds = Math.max(0, elapsedMs) / 1000.0;
     return switch (status) {
       case "submitting" -> 12;
@@ -41,6 +61,52 @@ final class UiRules {
       case "needs_input" -> 70;
       default -> 0;
     };
+  }
+
+  private static String metric(double value) {
+    return BigDecimal.valueOf(value).stripTrailingZeros().toPlainString();
+  }
+
+  private static String seconds(double value) {
+    // Round the actual double, matching JavaScript's toFixed(1).
+    return new BigDecimal(value).setScale(1, RoundingMode.HALF_UP).toPlainString() + "s";
+  }
+
+  static String progressDetail(JSONObject progress) {
+    if (progress == null) return "";
+    double position = MediaProtocol.progressNumber(progress, "queuePosition");
+    String phase = progress.optString("phase", "");
+    if (Double.isFinite(position) && position > 0 && (phase.isEmpty() || phase.equals("queued") || phase.equals("queue")))
+      return "排队中 · 第 " + metric(position) + " 位";
+    List<String> parts = new ArrayList<>();
+    if (progress.opt("label") instanceof String label && !label.isBlank()) parts.add(label.trim());
+    double done = MediaProtocol.progressNumber(progress, "secondsDone"), duration = MediaProtocol.progressNumber(progress, "secondsTotal");
+    boolean hasSeconds = Double.isFinite(done) && Double.isFinite(duration) && duration > 0;
+    if (hasSeconds) parts.add(seconds(done) + " / " + seconds(duration));
+    double current = MediaProtocol.progressNumber(progress, "current"), total = MediaProtocol.progressNumber(progress, "total");
+    String unit = progress.optString("unit", "");
+    if (Double.isFinite(current) && Double.isFinite(total) && total > 0) {
+      String suffix = switch (unit) {
+        case "frames" -> " 帧";
+        case "images" -> " 张";
+        case "items" -> " 项";
+        case "chunks", "segments" -> " 段";
+        case "shots" -> " 镜";
+        case "steps" -> " 步";
+        default -> "";
+      };
+      String count = metric(current) + " / " + metric(total) + suffix;
+      if (hasSeconds && unit.equals("frames")) parts.set(parts.size()-1, parts.get(parts.size()-1) + "（" + count + "）");
+      else parts.add(count);
+    }
+    double step = MediaProtocol.progressNumber(progress, "step"), steps = MediaProtocol.progressNumber(progress, "steps");
+    if (!unit.equals("steps") && Double.isFinite(step) && Double.isFinite(steps) && steps > 0)
+      parts.add("步数 " + metric(step) + "/" + metric(steps));
+    double percent = realProgress(progress);
+    if (Double.isFinite(percent)) parts.add(Math.round(percent) + "%");
+    JSONArray gpus = progress.optJSONArray("gpus");
+    if (gpus != null && gpus.length() > 1) parts.add("并行 " + gpus.length() + " 卡");
+    return String.join(" · ", parts).replace("） · ", "）· ");
   }
 
   static String transferText(String status, long done, long total) {

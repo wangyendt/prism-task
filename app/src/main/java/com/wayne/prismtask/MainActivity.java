@@ -1193,9 +1193,12 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
             job.status.equals("downloading") && job.stage.equals("排队下载结果") ? "排队下载结果 · " +
                 UiRules.transferText(job.status, job.transferBytes, job.transferTotal) :
             UiRules.transferText(job.status, job.transferBytes, job.transferTotal));
-      } else meta.setText(UiKit.safe(label + (stage.isBlank() || label.equals(stage) ? "" : " · " + stage)
-          + (job.created > 0 && end > 0 ? (live ? " · 已用时 " : " · 用时 ") + duration : "")));
-      bar.update(job.status, now - stageStart, job.transferBytes, job.transferTotal);
+      } else {
+        String detail = live ? UiRules.progressDetail(job.progress) : "";
+        meta.setText(UiKit.safe(detail.isEmpty() ? label + (stage.isBlank() || label.equals(stage) ? "" : " · " + stage)
+            + (job.created > 0 && end > 0 ? (live ? " · 已用时 " : " · 用时 ") + duration : "") : detail));
+      }
+      bar.update(job.status, now - stageStart, job.transferBytes, job.transferTotal, job.progress);
     };
     update.run();
     if (live) {

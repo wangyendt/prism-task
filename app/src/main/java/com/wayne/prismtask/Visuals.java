@@ -6,6 +6,7 @@ import android.text.*;
 import android.text.style.*;
 import android.view.View;
 import java.util.regex.*;
+import org.json.JSONObject;
 
 final class Visuals {
   static final int BG = Color.rgb(16, 31, 43),
@@ -24,10 +25,10 @@ final class Visuals {
     private double percent;
     private boolean active;
     JobProgress(Context context) { super(context); }
-    void update(String status, long elapsed, long done, long total) {
+    void update(String status, long elapsed, long done, long total, JSONObject progress) {
       active = !Protocol.terminal(status);
       color = UiRules.statusColor(status);
-      percent = UiRules.statusProgress(status, elapsed, done, total);
+      percent = UiRules.statusProgress(status, elapsed, done, total, progress);
       setContentDescription(Math.round(percent) + "%");
       invalidate();
     }
