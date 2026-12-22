@@ -109,6 +109,19 @@ final class UiRules {
     return String.join(" · ", parts).replace("） · ", "）· ");
   }
 
+  /** Non-transfer job metadata, using total job time even with live backend metrics. */
+  static String jobProgressText(String status, String label, String stage, long created, long finished,
+      long now, JSONObject progress) {
+    boolean live = !Protocol.terminal(status);
+    String detail = live ? progressDetail(progress) : "";
+    String text = detail.isEmpty() ? label + (stage.isBlank() || label.equals(stage) ? "" : " · " + stage) : detail;
+    long end = live ? now : finished;
+    if (created <= 0 || end <= 0) return text;
+    long seconds = Math.max(0, end - created) / 1000;
+    String duration = seconds < 60 ? seconds + " 秒" : seconds / 60 + " 分 " + seconds % 60 + " 秒";
+    return text + (live ? " · 已用时 " : " · 用时 ") + duration;
+  }
+
   static String transferText(String status, long done, long total) {
     String label = "uploading".equals(status) ? "上传中" : "下载作品";
     if (total <= 0) return String.format(java.util.Locale.ROOT, "%s · %.1f MiB · 等待总大小", label, done / 1048576.0);

@@ -6,6 +6,20 @@ import org.json.JSONObject;
 import org.json.JSONArray;
 
 public class UiRulesTest {
+  @Test public void granularJobProgressAlwaysIncludesTotalElapsedTime() throws Exception {
+    JSONObject p = new JSONObject().put("label", "2× SPAN 超清").put("current", 640)
+        .put("total", 1331).put("unit", "frames").put("secondsDone", 26.7)
+        .put("secondsTotal", 55.5).put("percent", 48.1).put("gpus", new JSONArray("[1,2,3]"));
+    String summary = "2× SPAN 超清 · 26.7s / 55.5s（640 / 1331 帧）· 48% · 并行 3 卡";
+    assertEquals(summary + " · 已用时 59 秒", UiRules.jobProgressText("upscaling", "超清增强中", "", 1000, 0, 60000, p));
+    assertEquals(summary + " · 已用时 1 分 0 秒", UiRules.jobProgressText("upscaling", "超清增强中", "", 1000, 0, 61000, p));
+    assertEquals("排队中 · 第 2 位 · 已用时 1 分 3 秒", UiRules.jobProgressText("queued", "排队中", "", 1000, 0, 64000,
+        new JSONObject().put("queuePosition", 2)));
+    assertEquals("处理中 · 正在处理 · 已用时 1 分 3 秒", UiRules.jobProgressText("running", "处理中", "正在处理", 1000, 0, 64000, null));
+    assertEquals("已完成 · 用时 1 分 4 秒", UiRules.jobProgressText("completed", "已完成", "", 1000, 65000, 99000, p));
+    assertEquals(summary, UiRules.jobProgressText("upscaling", "超清增强中", "", 0, 0, 64000, p));
+  }
+
   @Test public void realProgressHasPriorityExceptTransfersAndTerminal() throws Exception {
     JSONObject progress = new JSONObject().put("percent", 48.1).put("current", 6).put("total", 8);
     assertEquals(48.1, UiRules.statusProgress("upscaling", 999999, 0, 0, progress), 0);

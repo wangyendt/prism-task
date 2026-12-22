@@ -1183,9 +1183,6 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     Runnable update = () -> {
       long now = System.currentTimeMillis();
       long stageStart = job.statusSince > 0 ? job.statusSince : job.created;
-      long end = live ? now : job.finished;
-      long seconds = Math.max(0, end - job.created) / 1000;
-      String duration = seconds < 60 ? seconds + " 秒" : seconds / 60 + " 分 " + seconds % 60 + " 秒";
       String stage = job.usesCodex() || job.stage.isBlank() ? "" : MediaProtocol.stageLabel(job.stage);
       String label = statusLabel(job.status);
       if (UiRules.isTransfer(job.status)) {
@@ -1194,9 +1191,8 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
                 UiRules.transferText(job.status, job.transferBytes, job.transferTotal) :
             UiRules.transferText(job.status, job.transferBytes, job.transferTotal));
       } else {
-        String detail = live ? UiRules.progressDetail(job.progress) : "";
-        meta.setText(UiKit.safe(detail.isEmpty() ? label + (stage.isBlank() || label.equals(stage) ? "" : " · " + stage)
-            + (job.created > 0 && end > 0 ? (live ? " · 已用时 " : " · 用时 ") + duration : "") : detail));
+        meta.setText(UiKit.safe(UiRules.jobProgressText(job.status, label, stage,
+            job.created, job.finished, now, job.progress)));
       }
       bar.update(job.status, now - stageStart, job.transferBytes, job.transferTotal, job.progress);
     };
