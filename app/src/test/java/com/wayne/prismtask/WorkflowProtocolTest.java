@@ -314,8 +314,27 @@ public class WorkflowProtocolTest {
       }
       String prompt = buildScriptFromOutlinePrompt("寻宝", characters, 60, 8, "", false, parseScriptOutline("大纲"));
       String stage2 = prompt.lines().filter(line -> line.startsWith("阶段 2：")).findFirst().orElseThrow();
-      assertTrue("Stage-2 directive parity", js.contains(stage2));
+      int stage2Start = js.indexOf("'\\n阶段 2：");
+      assertTrue("Stage-2 directive present", stage2Start >= 0);
+      int stage2End = js.indexOf("\\n'+", stage2Start);
+      assertTrue("Stage-2 directive terminates", stage2End > stage2Start);
+      assertEquals("Stage-2 directive parity", stage2, js.substring(stage2Start + 3, stage2End));
     }
+  }
+
+  @Test public void directorOutlineAndExpansionRequireCenteredFramingAndExactWardrobe() {
+    String stage2 = buildScriptFromOutlinePrompt("成年角色换装后继续剧情", characters, 60, 8, "", false,
+        parseScriptOutline("大纲"));
+    List<String> rules = List.of("单人主体或核心角色默认位于画面中央区域",
+        "道具、台灯、家具仅为次要背景元素", "不得占据半幅画面或把主体挤到左右边缘",
+        "连续镜头中摄像机轻柔横摇或平移跟随主体", "保持主体居中、完整头部与充足头部空间",
+        "不切头、不在画面边缘裁切主体", "每次换装或脱下衣物必须逐步呈现并实际完成",
+        "外衣、裙装不得在镜头之间无故消失", "每一后续镜头必须逐件明确重述准确的颜色、面料/材质和衣物款式",
+        "身穿黑色蕾丝胸罩与配套黑色蕾丝内裤，外衣与裙装已脱下置于身侧",
+        "不得缩写成「仅余内衣」或省略服装细节", "不凭空增加换装或脱衣情节，儿童故事保持安全适龄");
+    for (String prompt : List.of(directorScriptSystemPrompt(), scriptOutlineSystemPrompt(), stage2))
+      for (String rule : rules) assertTrue(rule, prompt.contains(rule));
+    assertFalse(kidsScriptSystemPrompt().contains("黑色蕾丝胸罩"));
   }
 
   @Test public void longScriptThresholdsAndTokenFloor() {
