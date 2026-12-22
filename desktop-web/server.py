@@ -7,6 +7,7 @@ import copy
 import json
 import io
 import http.client
+import math
 import os
 from pathlib import Path
 import re
@@ -209,6 +210,37 @@ def safe_error_detail(value):
     if match:
         value = value[:match.start()]
     return " ".join(value.split())[:300].strip()
+
+def sanitize_progress(raw, *secrets):
+    """Only public progress metrics; never forward arbitrary upstream data."""
+    if not isinstance(raw, dict):
+        return None
+    clean = {}
+    for key in ("percent", "current", "total", "secondsDone", "secondsTotal", "step", "steps", "queuePosition"):
+        value = raw.get(key)
+        try:
+            if type(value) in (int, float) and math.isfinite(value) and value >= 0 and (key != "percent" or value <= 100):
+                clean[key] = value
+        except OverflowError:
+            pass
+    for key in ("phase", "label", "unit"):
+        value = raw.get(key)
+        if isinstance(value, str):
+            for secret in secrets:
+                if secret:
+                    value = value.replace(secret, "••••")
+            value = safe_error_detail(value)
+            if value and "<" not in value and ">" not in value:
+                clean[key] = value
+    if isinstance(raw.get("gpus"), list):
+        gpus = []
+        for gpu in raw["gpus"]:
+            if type(gpu) in (int, float) and 0 <= gpu <= 2147483647 and int(gpu) == gpu and gpu not in gpus:
+                gpus.append(int(gpu))
+        if gpus:
+            clean["gpus"] = gpus
+    return clean or None
+
 
 TRANSFERS = {"uploading", "downloading"}
 STAGES = {
@@ -616,6 +648,8 @@ class Store:
             (self.home / "config.json").chmod(0o600)
         self.jobs = read_json(self.home / "jobs.json", [])
         for job in self.jobs:
+            # Progress is live, not a reliable snapshot across restarts.
+            job.pop("progress", None)
             if job["status"] == "uploading":
                 job.update(status="failed", stage="上传中断", errorMessage="上传已中断，请重试",
                            finished=int(time.time()*1000), transferBytes=0, transferTotal=0)
@@ -1055,6 +1089,7 @@ class Store:
     def transfer_failed(self, job, status, stage, exc, token=""):
         with self.lock:
             if job in self.jobs and job["status"] == status:
+                job.pop("progress", None)
                 job.update(status="failed", stage=stage,
                            errorMessage=self.scrub(str(exc)) if isinstance(exc, Error) else "连接或本地存储异常，请重试",
                            finished=int(time.time()*1000))
@@ -1074,6 +1109,7 @@ class Store:
 
     def expire_download(self, job):
         self.clear_resume_parts(job)
+        job.pop("progress", None)
         job.update(status="failed", stage="缓存已过期", downloadExpired=True, downloadFailed=False,
                    errorMessage=DOWNLOAD_EXPIRED, finished=int(time.time()*1000),
                    transferBytes=0, transferTotal=0)
@@ -1389,6 +1425,7 @@ class Store:
         job.update(status="downloading", stage=stage, transferBytes=offset, transferTotal=total,
                    statusSince=int(time.time()*1000), result=result, errorMessage="", downloadFailed=False,
                    pendingDownloads=[dict(zip(("index", "mime", "url", "size", "limit"), a)) for a in specs])
+        job.pop("progress", None)
         job.pop("finished", None)
         job.pop("downloadExpired", None)
         self.save("jobs", self.jobs)
@@ -1454,6 +1491,12 @@ class Store:
             return value
         result = redact(result)
         specs = self.artifact_specs(job, base, raw.get("artifacts") or []) if status == "completed" else []
+        progress = sanitize_progress(response.get("progress"), token, *(self.config.get(k) for k in TOKENS)) \
+            if status not in TERMINAL and job.get("kind") in {"media", "studio"} else None
+        if progress:
+            job["progress"] = progress
+        else:
+            job.pop("progress", None)
         if specs:
             return self.start_download(job, token, specs, result)
         error = ""
@@ -1487,6 +1530,7 @@ class Store:
             job["statusSince"] = now
         if status in TERMINAL:
             job["finished"] = now
+            job.pop("progress", None)
         job.update(status=status, stage=stage, result=result, artifacts=artifacts, errorMessage=error,
                    transferBytes=0, transferTotal=0)
         if status == "completed":
@@ -1582,12 +1626,14 @@ class Store:
     def cancel(self, job):
         if job["status"] in TRANSFERS:
             job.update(status="cancelled", stage="已取消", finished=int(time.time()*1000))
+            job.pop("progress", None)
             self.save("jobs", self.jobs)
         elif job["status"] not in TERMINAL:
             base, token = self.job_credentials(job)
             response = self.transport(service_link(base, job["statusUrl"]+"/cancel"), "POST", token, {})
             if response.get("status") == "cancelled":
                 job.update(status="cancelled", stage="已取消", finished=int(time.time()*1000))
+                job.pop("progress", None)
             else:
                 job.update(stage="已请求取消，等待服务确认")
             self.save("jobs", self.jobs)

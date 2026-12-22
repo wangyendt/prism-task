@@ -50,8 +50,37 @@ function jobError(j){
   const message=describeError(j.errorMessage||j.pollError||j.result?.errorMessage||(j.status==='failed'?'任务处理失败，请检查素材或稍后重试':''));
   return withErrorCode(message,code);
 }
-function statusProgress(status,elapsedMs,done=0,total=0){
+const progressNumber=n=>typeof n==='number'&&Number.isFinite(n)&&n>=0;
+function realProgress(p){
+  if(progressNumber(p?.percent)&&p.percent<=100)return Math.max(0,Math.min(100,p.percent));
+  if(progressNumber(p?.current)&&progressNumber(p?.total)&&p.total>0)return Math.min(100,p.current/p.total*100);
+  return null;
+}
+function progressSummary(j){
+  const p=j.progress;
+  if(!p||terminal.has(j.status)||transferring(j.status))return '';
+  if(progressNumber(p.queuePosition)&&p.queuePosition>0&&(!p.phase||p.phase==='queued'||p.phase==='queue'))
+    return '排队中 · 第 '+p.queuePosition+' 位';
+  const parts=[];
+  if(typeof p.label==='string'&&p.label.trim())parts.push(p.label.trim());
+  const seconds=progressNumber(p.secondsDone)&&progressNumber(p.secondsTotal)&&p.secondsTotal>0;
+  if(seconds)parts.push(p.secondsDone.toFixed(1)+'s / '+p.secondsTotal.toFixed(1)+'s');
+  const units={frames:'帧',images:'张',items:'项',chunks:'段',segments:'段',shots:'镜',steps:'步'};
+  if(progressNumber(p.current)&&progressNumber(p.total)&&p.total>0){
+    const count=p.current+' / '+p.total+(Object.hasOwn(units,p.unit)?' '+units[p.unit]:'');
+    if(seconds&&p.unit==='frames')parts[parts.length-1]+='（'+count+'）';
+    else parts.push(count);
+  }
+  if(p.unit!=='steps'&&progressNumber(p.step)&&progressNumber(p.steps)&&p.steps>0)parts.push('步数 '+p.step+'/'+p.steps);
+  const percent=realProgress(p);
+  if(percent!==null)parts.push(Math.round(percent)+'%');
+  if(Array.isArray(p.gpus)&&p.gpus.length>1)parts.push('并行 '+p.gpus.length+' 卡');
+  return parts.join(' · ').replaceAll('） · ','）· ');
+}
+function statusProgress(status,elapsedMs,done=0,total=0,progress=null){
   if(transferring(status))return total>0?Math.max(0,Math.min(100,done*100/total)):0;
+  const real=realProgress(progress);
+  if(!terminal.has(status)&&real!==null)return real;
   const t=Math.max(0,elapsedMs)/1000;
   return ({submitting:12,queued:22,running:30+54*(1-Math.exp(-t/90)),
     upscaling:86+10*(1-Math.exp(-t/45)),completed:100,failed:100,cancelled:100,needs_input:70})[status]??0;
@@ -67,15 +96,15 @@ function jobProgress(j){
   track.setAttribute('role','progressbar');track.setAttribute('aria-valuemin','0');track.setAttribute('aria-valuemax','100');
   add(block,meta,add(track,fill));
   const update=()=>{
-    const now=Date.now(),elapsed=j.created?Math.max(0,(active?now:j.finished||j.created)-j.created):0;
     const current=state.jobs.find(x=>x.localId===j.localId)||j;
-    const progress=statusProgress(current.status,now-(current.statusSince||current.created||now),current.transferBytes,current.transferTotal);
+    const now=Date.now(),live=!terminal.has(current.status),elapsed=current.created?Math.max(0,(live?now:current.finished||current.created)-current.created):0;
+    const progress=statusProgress(current.status,now-(current.statusSince||current.created||now),current.transferBytes,current.transferTotal,current.progress);
     if(transferring(current.status)){
       const done=current.transferBytes||0,total=current.transferTotal||0;
       const mib=n=>(n/1048576).toFixed(1);
       meta.textContent=(current.status==='uploading'?'上传中':current.stage==='排队下载结果'?'排队下载结果':'下载作品')+' · '+mib(done)+(total>0?' / '+mib(total)+' MiB · '+Math.round(progress)+'%':' MiB · 等待总大小');
-    }else meta.textContent=safe((statusLabels[j.status]||'处理中')+(j.stage&&j.stage!==statusLabels[j.status]?' · '+j.stage:'')+
-      (active&&j.created?' · 已用时 '+durationText(elapsed):j.finished&&j.created?' · 用时 '+durationText(elapsed):''));
+    }else meta.textContent=safe(progressSummary(current)||(statusLabels[current.status]||'处理中')+(current.stage&&current.stage!==statusLabels[current.status]?' · '+current.stage:'')+
+      (live&&current.created?' · 已用时 '+durationText(elapsed):current.finished&&current.created?' · 用时 '+durationText(elapsed):''));
     fill.style.width=progress+'%';track.setAttribute('aria-valuenow',String(Math.round(progress)));
   };
   update();if(active)liveProgress.set(block,update);return block;
@@ -2637,12 +2666,21 @@ async function pollAll(){
       if(terminal.has(previous.status))return;
       state.jobs[i]=updated;
       pollErrors.delete(j.localId);
-      const bytesOnly=transferring(updated.status)&&previous.status===updated.status&&
-        JSON.stringify({...previous,transferBytes:0,transferTotal:0})===JSON.stringify({...updated,transferBytes:0,transferTotal:0});
-      if(bytesOnly)tickProgress();
+      // Metrics alone should mutate the existing cards and modal, not replace
+      // their DOM (which would interrupt scrolling and selection).
+      const withoutMetrics=({progress,transferBytes,transferTotal,...rest})=>rest;
+      const metricsOnly=JSON.stringify(withoutMetrics(previous))===JSON.stringify(withoutMetrics(updated));
+      if(metricsOnly)tickProgress();
       else{
-        if(page==='history')render();
-        if(viewedJob===updated.localId&&$('dialog').open)showJob(updated,true);
+        if(page==='history'){
+          const x=window.scrollX||0,y=window.scrollY||0;
+          render();window.scrollTo?.(x,y);
+        }
+        if(viewedJob===updated.localId&&$('dialog').open){
+          const dialog=$('dialog'),scroll=dialog.children[0]?.scrollTop||0;
+          showJob(updated,true);
+          if(dialog.children[0])dialog.children[0].scrollTop=scroll;
+        }
       }
     }catch(e){
       pollErrors.set(j.localId,Date.now()+15000);

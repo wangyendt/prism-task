@@ -1075,6 +1075,48 @@ class Integration(unittest.TestCase):
         self.api("media/submit",payload)
         self.assertEqual("media-fixture-private",self.gateway.calls[-1][2])
 
+    def test_live_progress_forwarding_and_terminal_cleanup(self):
+        self.configure()
+        progress = dict(percent=48.1, phase="upscaling", label="2× SPAN 超清", current=640,
+                        total=1331, unit="frames", secondsDone=26.7, secondsTotal=55.5,
+                        step=5, steps=8, gpus=[1, 2, 3, 4, 5, 6, 7], queuePosition=2)
+        for terminal in ("completed", "failed", "cancelled", "cancel_api"):
+            with self.subTest(terminal=terminal):
+                job = self.api("media/submit", dict(kind="media", job=dict(capability="video_upscale", profile="fast"),
+                                                   files={"video":dict(mime="video/mp4", data=b64(VIDEO))}))
+                route = "jobs/"+job["localId"]
+                self.gateway.jobs[job["statusUrl"]] = dict(status="upscaling", progress=dict(progress, token="media-fixture-private", diagnostics={"raw": "ignored"}))
+                running = self.api(route+"/poll", {})
+                self.assertEqual(progress, running["progress"])
+                self.assertEqual(progress, next(x for x in self.api("state")["jobs"] if x["localId"] == job["localId"])["progress"])
+                self.gateway.jobs[job["statusUrl"]] = dict(status="running")
+                self.assertNotIn("progress", self.api(route+"/poll", {}))
+                self.gateway.jobs[job["statusUrl"]] = dict(status="running", progress=progress)
+                self.assertEqual(progress, self.api(route+"/poll", {})["progress"])
+                if terminal == "completed":
+                    self.gateway.complete(job, "video/mp4", VIDEO)
+                    self.gateway.jobs[job["statusUrl"]]["progress"] = progress
+                elif terminal != "cancel_api":
+                    self.gateway.jobs[job["statusUrl"]] = dict(status=terminal, progress=progress)
+                done = self.api(route+("/cancel" if terminal == "cancel_api" else "/poll"), {})
+                self.assertEqual("cancelled" if terminal == "cancel_api" else terminal, done["status"])
+                self.assertNotIn("progress", done)
+                self.assertNotIn("progress", next(x for x in json.loads((self.home/"jobs.json").read_text(encoding="utf-8")) if x["localId"] == job["localId"]))
+        studio = self.api("media/submit", dict(kind="studio", job=dict(task="audio.clone", prompt="hi", consent=True),
+                                               files={"audio":dict(mime="audio/wav", data=b64(AUDIO))}))
+        self.gateway.jobs[studio["statusUrl"]] = dict(status="queued", progress=dict(queuePosition=2))
+        self.assertEqual({"queuePosition": 2}, self.api("jobs/"+studio["localId"]+"/poll", {})["progress"])
+
+    def test_progress_sanitization_is_strict_and_secret_safe(self):
+        self.assertEqual({"percent": 0, "label":"准备 ••••", "gpus":[0, 2]},
+                         server.sanitize_progress(dict(percent=0, current=True, total="8", secondsDone=float("nan"),
+                             secondsTotal=float("inf"), step=-1, steps=10**1000, phase="https://fixture.example",
+                             unit="<script>", label="准备 fixture-private", gpus=[0, 2, 2, "3", True, -1, 1.5, float("nan")],
+                             credentials="secret", arbitrary={"nested":1}), "fixture-private"))
+        self.assertEqual({"label":"准备"}, server.sanitize_progress({"label":"准备 Bearer private"}))
+        for raw in (None, [], {}, {"percent":101}, {"percent":float("-inf")}, {"gpus":[None, "1"]}):
+            self.assertIsNone(server.sanitize_progress(raw))
+
     def test_long_video_upscale_modes_and_gpu_metadata_round_trip(self):
         self.configure()
         shots = [dict(prompt="scene", frames=243), dict(prompt="second", frames=243, transition="continue")]

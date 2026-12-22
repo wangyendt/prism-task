@@ -1117,6 +1117,71 @@ test('byte progress is accurate, updates in-place, and uses fast transfer pollin
   run('state.jobs=[]');
 });
 
+test('real progress wins over elapsed time but never over bytes or terminal state',()=>{
+  assert.equal(run("statusProgress('upscaling',999999,0,0,{percent:48.1,current:6,total:8})"),48.1);
+  assert.equal(run("statusProgress('running',0,0,0,{current:6,total:8})"),75);
+  assert.equal(run("statusProgress('running',0,0,0,{percent:200,current:10,total:8})"),100);
+  assert.equal(run("statusProgress('queued',0,0,0,{percent:0})"),0);
+  assert.equal(run("statusProgress('uploading',0,37,100,{percent:48.1})"),37);
+  assert.equal(run("statusProgress('downloading',0,43,100,{percent:48.1})"),43);
+  assert.equal(run("statusProgress('completed',0,0,0,{percent:48.1})"),100);
+  for(const p of ['{percent:NaN}','{percent:Infinity}','{percent:"50"}','{current:6,total:0}','null'])
+    assert.equal(run("statusProgress('running',90000,0,0,"+p+")"),run("statusProgress('running',90000)"));
+});
+
+test('rich progress summary matches Android for seconds, units, substeps, queue and GPUs',()=>{
+  context.liveSample={label:'2× SPAN 超清',phase:'upscaling',percent:48.1,current:640,total:1331,unit:'frames',
+    secondsDone:26.7,secondsTotal:55.5,gpus:[1,2,3,4,5,6,7]};
+  assert.equal(run("progressSummary({status:'upscaling',progress:liveSample})"),
+    '2× SPAN 超清 · 26.7s / 55.5s（640 / 1331 帧）· 48% · 并行 7 卡');
+  assert.equal(run("progressSummary({status:'upscaling',progress:{...liveSample,step:5,steps:8}})"),
+    '2× SPAN 超清 · 26.7s / 55.5s（640 / 1331 帧）· 步数 5/8 · 48% · 并行 7 卡');
+  for(const [unit,suffix] of Object.entries({images:'张',items:'项',chunks:'段',segments:'段',shots:'镜',steps:'步'})){
+    context.liveSample={label:'提升画质',unit,current:2,total:4,gpus:[1],...(unit==='steps'?{step:2,steps:4}:{})};
+    assert.equal(run("progressSummary({status:'running',progress:liveSample})"),'提升画质 · 2 / 4 '+suffix+' · 50%');
+  }
+  assert.equal(run("progressSummary({status:'queued',progress:{phase:'queued',queuePosition:2}})"),'排队中 · 第 2 位');
+  assert.equal(run("progressSummary({status:'running',progress:{label:'正在采样',unit:'steps',current:6,total:8,percent:75}})"),'正在采样 · 6 / 8 步 · 75%');
+  assert.equal(run("progressSummary({status:'running',progress:{secondsDone:2.15,secondsTotal:3.25}})"),'2.1s / 3.3s');
+  for(const status of ['completed','failed','cancelled','uploading','downloading'])
+    assert.equal(run("progressSummary({status:"+JSON.stringify(status)+",progress:{percent:50}})"),'');
+  assert.equal(run("progressSummary({status:'running',progress:{current:3,total:0}})"),'');
+  delete context.liveSample;
+});
+
+test('polling granular metrics updates existing history and result nodes without redraw',async()=>{
+  const old={state:run('state'),page:run('page'),filter:run('filter'),api:run('api')};
+  context.liveOld=old;
+  const job={localId:'live-metrics',kind:'media',engineTag:'media',created:Date.now(),status:'running',
+    stage:'正在处理',result:{},artifacts:[],references:[],progress:{label:'正在采样',percent:25,current:2,total:8,unit:'steps'}};
+  context.liveJob=job;
+  context.livePoll=async()=>({...job,progress:{...job.progress,percent:75,current:6}});
+  const find=(n,cls)=>n.className===cls?n:n.children.map(c=>find(c,cls)).find(Boolean);
+  try{
+    run("state={...state,jobs:[liveJob]};page='history';filter='all';api=livePoll;render();showJob(liveJob)");
+    const history=byId('workspace'),dialog=byId('dialog');
+    const hm=find(history,'job-progress-meta'),dm=find(dialog,'job-progress-meta');
+    const hf=find(history,'job-progress-fill'),df=find(dialog,'job-progress-fill');
+    const surface=find(dialog,'dialog-surface');surface.scrollTop=123;
+    assert.equal(hf.style.width,'25%');assert.equal(df.style.width,'25%');
+    await run('pollAll()');
+    assert.equal(find(history,'job-progress-meta'),hm);assert.equal(find(dialog,'job-progress-meta'),dm);
+    assert.equal(find(history,'job-progress-fill'),hf);assert.equal(find(dialog,'job-progress-fill'),df);
+    assert.equal(hm.textContent,'正在采样 · 6 / 8 步 · 75%');assert.equal(dm.textContent,hm.textContent);
+    assert.equal(hf.style.width,'75%');assert.equal(df.style.width,'75%');assert.equal(find(dialog,'dialog-surface'),surface);assert.equal(surface.scrollTop,123);
+    run("state.jobs[0].progress={percent:48.1};tickProgress()");
+    assert.equal(hf.style.width,'48.1%');assert.equal(df.style.width,'48.1%');
+    context.livePoll=async()=>({...job,status:'upscaling',stage:'超清增强中',progress:{percent:60}});
+    run("api=livePoll;pollDue.delete(liveJob.localId)");
+    await run('pollAll()');
+    assert.equal(find(dialog,'dialog-surface').scrollTop,123);
+    assert.equal(find(dialog,'job-progress-fill').style.width,'60%');
+  }finally{
+    run("closeDialog();pollDue.delete(liveJob.localId);pollErrors.delete(liveJob.localId);state=liveOld.state;page=liveOld.page;filter=liveOld.filter;api=liveOld.api");
+    for(const key of ['liveOld','liveJob','livePoll'])delete context[key];
+  }
+});
+
 test('Studio errors translate to specific Chinese hints',()=>{
   const cases={REF_NO_FACE:'参考图未检测到清晰人脸',REF_MULTIPLE_FACES:'多张人脸',
     REF_OVERSIZE:'800 万像素',VIDEO_NO_FACE:'视频中未检测到可用人脸',
