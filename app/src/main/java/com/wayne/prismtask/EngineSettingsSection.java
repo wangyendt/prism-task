@@ -78,7 +78,7 @@ final class EngineSettingsSection {
   void update(){
     PrismApp app=a.app;
     if(mediaStatus==null)return;
-    mediaStatus.setText(app.refreshingMedia?"正在刷新目录…":app.mediaCatalog==null?"尚无目录":
+    mediaStatus.setText(app.visibleMediaRefresh()?"正在刷新目录…":app.mediaCatalog==null?"尚无目录":
         "目录已缓存 · "+app.mediaCatalog.tasks().values().stream().filter(t->t.optBoolean("enabled",true)).count()
             +" / "+app.mediaCatalog.tasks().size()+" 项可用 · 视频提取"+(app.mediaCatalog.extractorReady()?"已就绪":"未就绪"));
     llmStatus.setText(app.refreshingLlm?"正在刷新…":app.llmCatalog==null?"尚无模型状态":

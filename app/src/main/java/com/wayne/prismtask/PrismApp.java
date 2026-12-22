@@ -31,6 +31,8 @@ public final class PrismApp extends Application {
   boolean asrWorking;
   int asrProgress;
   private long lastMediaRefresh, lastLlmRefresh;
+  private boolean silentMediaRefresh;
+  private long mediaRefreshEpoch;
 
   public interface Listener {
     void changed(String event);
@@ -1213,7 +1215,7 @@ public final class PrismApp extends Application {
   }
 
   public synchronized boolean configureMedia(String endpoint, String normalToken, String studioToken) {
-    if (submitting || workflowCompleting() || refreshingMedia || refreshingLlm || (active != null && !active.usesCodex())) {
+    if (submitting || workflowCompleting() || visibleMediaRefresh() || refreshingLlm || (active != null && !active.usesCodex())) {
       error("请先等待当前操作结束");
       return false;
     }
@@ -1227,6 +1229,9 @@ public final class PrismApp extends Application {
       if (studioToken != null) tokens.put("studio", studioToken);
       vault.writeBoundSlots(tokens, normalized);
       mediaBase = normalized;
+      // A settings save supersedes any silent request using previous credentials.
+      mediaRefreshEpoch++;
+      refreshingMedia = silentMediaRefresh = false;
       prefs.edit().putString("mediaBase", mediaBase).apply();
       loadMediaCatalogs();
       lastMediaRefresh = lastLlmRefresh = 0;
@@ -1276,30 +1281,38 @@ public final class PrismApp extends Application {
   }
 
   public void refreshMediaCatalog(boolean force) {
-    if (preview || refreshingMedia) return;
-    if (force && System.currentTimeMillis() - lastMediaRefresh < 15000) {
-      error("手动刷新间隔至少 15 秒，稍后再试"); return;
+    refreshMediaCatalog(force, false);
+  }
+
+  boolean visibleMediaRefresh() {
+    return refreshingMedia && !silentMediaRefresh;
+  }
+
+  public void refreshMediaCatalog(boolean force, boolean silent) {
+    long now = System.currentTimeMillis();
+    var decision = MediaCatalogRefresh.decision(preview, refreshingMedia, hasToken("media"),
+        force, silent, lastMediaRefresh, now);
+    if (decision != MediaCatalogRefresh.Decision.START) {
+      if (!silent && decision == MediaCatalogRefresh.Decision.UNCONFIGURED) error("请先填写对应服务的凭证");
+      if (!silent && decision == MediaCatalogRefresh.Decision.THROTTLED) error("手动刷新间隔至少 15 秒，稍后再试");
+      return;
     }
     String endpoint = mediaBase;
+    long epoch = ++mediaRefreshEpoch;
     refreshingMedia = true;
-    lastMediaRefresh = System.currentTimeMillis();
-    emit("mediaCatalog");
-    io.execute(() -> {
-      try {
-        MediaProtocol.MediaCatalog fetched = mediaClient(endpoint, "media").catalog();
-        main.post(() -> {
-          refreshingMedia = false;
-          if (mediaBase.equals(endpoint)) {
-            mediaCatalog = fetched;
-            prefs.edit().putString(catalogKey("media", endpoint), fetched.raw().toString()).apply();
-          }
-          emit("mediaCatalog");
-        });
-      } catch (Exception e) {
-        String message = friendly(e);
-        main.post(() -> { refreshingMedia = false; error(message); emit("mediaCatalog"); });
-      }
-    });
+    silentMediaRefresh = silent;
+    lastMediaRefresh = now;
+    if (!silent) emit("mediaCatalog");
+    MediaCatalogRefresh.fetch(io, main::post, () -> mediaClient(endpoint, "media").catalog(), silent,
+        () -> { if (mediaRefreshEpoch == epoch) { refreshingMedia = false; silentMediaRefresh = false; } },
+        fetched -> {
+          if (mediaRefreshEpoch != epoch || !mediaBase.equals(endpoint)) return;
+          boolean notify = MediaCatalogRefresh.shouldEmit(mediaCatalog, fetched, silent);
+          prefs.edit().putString(catalogKey("media", endpoint), fetched.raw().toString()).apply();
+          mediaCatalog = fetched;
+          if (notify) emit("mediaCatalog");
+        },
+        e -> { if (mediaRefreshEpoch == epoch) { error(friendly(e)); emit("mediaCatalog"); } });
   }
 
   public void refreshLlmModels(boolean force) {

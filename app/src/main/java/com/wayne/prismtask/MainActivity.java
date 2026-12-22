@@ -144,6 +144,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     app.listeners.add(this);
     if (stopped) { stopped = false; renderPreservingScroll(); }
     if (!app.preview && !app.refreshing) app.refresh(false);
+    if (!app.preview && app.hasToken("media")) app.refreshMediaCatalog(false, true);
     refreshEngine();
   }
 
@@ -190,6 +191,16 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
 
   @Override
   public void changed(String event) {
+    if (event.equals("mediaCatalog")) {
+      if (page.equals("settings")) {
+        if (catalogStatus != null) catalogStatus.setText(UiKit.safe(catalogLine()));
+        engineSettings.update();
+      } else if ((page.equals("workflows") || page.equals("studio") && app.engine.equals("media"))
+          && !(getCurrentFocus() instanceof EditText) && hasWindowFocus()) {
+        renderPreservingScroll();
+      }
+      return;
+    }
     if (event.equals("progress")) {
       for (Runnable update : liveProgress) update.run();
       return;
@@ -227,9 +238,8 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
         renderPreservingScroll();
     } else if (!page.equals("settings") || event.equals("settings")) {
       if (!page.equals("studio") || event.equals("settings") || event.equals("attachment") || event.equals("draft")
-          || event.equals("mediaCatalog") && app.engine.equals("media")
           || event.equals("llmCatalog") && app.engine.equals("llm")
-          || app.engine.equals("codex") && !event.equals("mediaCatalog") && !event.equals("llmCatalog"))
+          || app.engine.equals("codex") && !event.equals("llmCatalog"))
         renderPreservingScroll();
     } else {
       if (catalogStatus != null) catalogStatus.setText(UiKit.safe(catalogLine()));
@@ -526,7 +536,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
   void refreshEngine() {
     if (app.preview) return;
     if (app.engine.equals("media") && app.hasToken("media") && app.mediaCatalog == null)
-      app.refreshMediaCatalog(false);
+      app.refreshMediaCatalog(false, true);
     if (app.engine.equals("llm") && app.hasToken("llm") && app.llmCatalog == null)
       app.refreshLlmModels(false);
   }
