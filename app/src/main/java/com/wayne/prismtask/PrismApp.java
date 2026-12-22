@@ -175,14 +175,16 @@ public final class PrismApp extends Application {
       x.result = j.optJSONObject("result");
       if (x.result == null) x.result = new JSONObject();
       x.message = "上传中断".equals(x.stage) ? "上传已中断，请重试" : j.optString("message", "");
-      if ("extract".equals(x.kind) && "failed".equals(x.status)) {
-        String code = x.result.optString("errorCode", x.result.optString("code"));
-        if (!MediaProtocol.isExtractError(code) && x.message.equals("视频平台限制了提取，请检查分享链接"))
+      if ("failed".equals(x.status)) {
+        String code = TaskFailure.responseCode(j);
+        if (code.isEmpty() && "extract".equals(x.kind) && x.message.equals("视频平台限制了提取，请检查分享链接"))
           code = "EXTRACT_CHALLENGE_OR_BLOCKED";
-        if (MediaProtocol.isExtractError(code)) {
-          x.message = MediaProtocol.describeError(code);
+        if (!code.isEmpty() && !Set.of("上传失败", "下载失败", "缓存已过期").contains(x.stage)) {
+          String detail = TaskFailure.scrubDetail(x.result.opt("errorDetail"));
+          x.message = TaskFailure.withDetail(MediaProtocol.isExtractError(code) ? MediaProtocol.describeError(code)
+              : TaskFailure.describe(code, x.model, x.effort), detail);
           x.result.put("errorCode", code).put("errorMessage", x.message);
-        }
+        } else if (code.isEmpty()) x.result.remove("errorCode");
       }
       JSONArray paths = j.optJSONArray("files");
       if (paths != null)
@@ -605,7 +607,7 @@ public final class PrismApp extends Application {
                         : friendly(e);
             main.post(
                 () -> {
-                  failUpload(job, message);
+                  failUpload(job, message, e);
                   if (callback != null) callback.finished(null, message);
                 });
           } finally {
@@ -642,13 +644,22 @@ public final class PrismApp extends Application {
     updateStatus(job, "queued");
   }
 
-  private void failUpload(Job job, String message) {
+  private void failUpload(Job job, String message, Exception error) {
     submitting = false;
     if (active == job) active = null;
     updateStatus(job, "failed");
     job.stage = "上传失败";
     job.message = message;
+    saveFailureCode(job, error);
     persist(); emit("job");
+  }
+
+  private void saveFailureCode(Job job, Exception error) {
+    if (!(error instanceof Api.Failure f)) return;
+    String code = TaskFailure.safeCode(f.code, currentSecrets().toArray(new String[0]));
+    if (!code.isEmpty()) try {
+      job.result.put("errorCode", code).put("errorMessage", job.message);
+    } catch (JSONException ignored) {}
   }
 
   private Api.ProgressListener transferListener(Job job, String status) {
@@ -900,7 +911,7 @@ public final class PrismApp extends Application {
           .contains(status)) throw new JSONException("Unknown status");
       JSONObject raw = response.optJSONObject("result");
       JSONObject result = new JSONObject();
-      if (raw != null) {
+      if (raw != null && !"failed".equals(status)) {
         for (String field :
             List.of(
                 "text",
@@ -913,7 +924,7 @@ public final class PrismApp extends Application {
                 "taskId")) if (raw.has(field)) result.put(field, raw.get(field));
       }
       if ("failed".equals(status)) {
-        JSONObject failure = client.failureResult(response, job.model, job.effort);
+        JSONObject failure = client.failureResult(response, job.model, job.effort, currentSecrets().toArray(new String[0]));
         for (Iterator<String> it = failure.keys(); it.hasNext();) {
           String key = it.next(); result.put(key, failure.get(key));
         }
@@ -1581,7 +1592,7 @@ public final class PrismApp extends Application {
         if(Set.of("completed","failed","cancelled").contains(remote)) {
           attempt.terminal();attempt.check();
           if(remote.equals("failed")){
-            String error=MediaProtocol.extractErrorCode(response);
+            String error=MediaProtocol.extractErrorCode(response, api.credential());
             throw new Api.Failure(502,MediaProtocol.describeError(error),error);
           }
           if(remote.equals("cancelled"))throw new CancellationException();
@@ -1631,10 +1642,10 @@ public final class PrismApp extends Application {
     } catch(CancellationException e) {
       status="cancelled";
     } catch(Exception e) {
-      code=e instanceof Api.Failure f && MediaProtocol.isExtractError(f.code)?f.code:
+      code=e instanceof Api.Failure f ? TaskFailure.safeCode(f.code):
           e instanceof MediaApi.LimitExceeded?"EXTRACT_TOO_LARGE":
           e instanceof java.net.SocketTimeoutException?"EXTRACT_TIMEOUT":"EXTRACT_FAILED";
-      message=MediaProtocol.describeError(code);
+      message=e instanceof Api.Failure f ? f.getMessage() : MediaProtocol.describeError(code);
     } finally {
       attempt.cancelUpstream();
       if(output!=null) MediaApi.resumePart(output).delete();
@@ -1766,7 +1777,7 @@ public final class PrismApp extends Application {
             : !sent && e instanceof IOException && !(e instanceof Api.Failure)
                 ? "素材准备失败，请检查文件大小与存储空间" : friendly(e);
         main.post(() -> {
-          failUpload(job, message);
+          failUpload(job, message, e);
           if (callback != null) callback.finished(null, message);
         });
       } finally { payload.delete(); preparedTemps.forEach(File::delete); }
@@ -1785,35 +1796,28 @@ public final class PrismApp extends Application {
       String stage = response.optString("stage", status);
       JSONObject result = new JSONObject(), meta = new JSONObject();
       JSONObject raw = response.optJSONObject("result");
-      if (raw != null) {
+      if ("failed".equals(status)) {
+        List<String> secrets = new ArrayList<>(currentSecrets());
+        secrets.add(client.credential());
+        result = TaskFailure.failureResultForKind(response, "extract".equals(job.kind), secrets.toArray(new String[0]));
+      } else if (raw != null) {
         for (String field : List.of("text", "task", "profile", "upscaled", "upscaleModel", "title",
             "duration", "width", "height", "fps", "stats", "gpus")) {
           if (raw.has(field)) { result.put(field, raw.get(field)); if (!field.equals("text")) meta.put(field, raw.get(field)); }
         }
-        if ("failed".equals(status)) {
-          JSONObject err = raw.optJSONObject("error");
-          String code = "extract".equals(job.kind) ? MediaProtocol.extractErrorCode(response) :
-              raw.optString("errorCode",err == null ? raw.optString("code") : err.optString("code"));
-          if(MediaProtocol.isExtractError(code))result.put("errorCode",code);
-          result.put("errorMessage", MediaProtocol.describeError(code));
-        }
         JSONArray artifacts = mediaArtifacts(job, raw);
         if (artifacts != null) result.put("artifacts", artifacts);
       }
-      if ("failed".equals(status) && !result.has("errorMessage")) {
-        String code="extract".equals(job.kind)?MediaProtocol.extractErrorCode(response):"";
-        if(MediaProtocol.isExtractError(code))result.put("errorCode",code);
-        result.put("errorMessage", MediaProtocol.describeError(code));
-      }
+      JSONObject finalResult = result;
       main.post(() -> {
         if (active != job) return;
         if (!"completed".equals(status)) updateStatus(job, status);
-        job.stage = stage;
-        job.result = result;
+        job.stage = "failed".equals(status) ? "failed" : stage;
+        job.result = finalResult;
         job.mediaMeta = meta;
-        job.upscaled = result.optBoolean("upscaled");
-        job.upscaleModel = result.optString("upscaleModel", "");
-        job.message = result.optString("errorMessage", "");
+        job.upscaled = finalResult.optBoolean("upscaled");
+        job.upscaleModel = finalResult.optString("upscaleModel", "");
+        job.message = finalResult.optString("errorMessage", "");
         failures = 0;
         if (status.equals("completed")) download(job);
         else if (terminal(job)) {
@@ -1993,6 +1997,7 @@ public final class PrismApp extends Application {
         "产物下载不完整".equals(failure.getMessage()) ? "产物下载不完整" : friendly(failure);
     job.files = files;
     job.message = message;
+    if (failure != null) saveFailureCode(job, failure);
     job.transferBytes = job.transferTotal = 0;
     updateStatus(job, message.isEmpty() ? "completed" : "failed");
     job.stage = message.isEmpty() ? "completed" : expired ? "缓存已过期" : "下载失败";

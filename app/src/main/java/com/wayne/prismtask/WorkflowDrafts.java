@@ -75,6 +75,57 @@ final class WorkflowDrafts {
     }
   }
 
+  /** A frozen composer input keeps the reference numbering and prose stable across both jobs. */
+  record ScriptInput(String premise, String style, boolean kids, int seconds, int count,
+      List<DirectorCharacter> characters, Map<String,String> descriptions) {
+    ScriptInput { characters = List.copyOf(characters); descriptions = Map.copyOf(descriptions); }
+    String kind() { return kids ? "kids" : "director"; }
+    String prompt(ScriptOutline outline) {
+      if (outline != null) return buildScriptFromOutlinePrompt(premise, characters, seconds, count, style, kids, descriptions, outline);
+      return kids ? buildKidsExpansionPrompt(premise, characters, seconds, count, style, descriptions)
+          : buildDirectorScriptPrompt(premise, characters, seconds, count, style, descriptions);
+    }
+    String outlinePrompt() {
+      return buildScriptOutlinePrompt(premise, characters, seconds, count, style, kids, descriptions);
+    }
+  }
+  private Map<String,String> appearanceDescriptions(List<DirectorCharacter> characters, Map<String,String> custom) {
+    Map<String,String> descriptions = new LinkedHashMap<>();
+    for (DirectorCharacter c : characters) {
+      String value = custom.getOrDefault(c.id(), "");
+      if (value.isBlank() && c.libraryId() != null)
+        value = libraryEntries.stream().filter(item -> item.id().equals(c.libraryId()))
+            .map(CharacterLibrary.Character::prompt).filter(Objects::nonNull).findFirst().orElse("");
+      if (!value.isBlank()) descriptions.put(c.id(), value);
+    }
+    return descriptions;
+  }
+  ScriptInput scriptInput(WorkflowDrafts.Script s) {
+    return new ScriptInput(s.premise, s.style, "kids".equals(s.target), s.seconds, s.shotCount,
+        s.characters, appearanceDescriptions(s.characters, s.descriptions));
+  }
+  ScriptInput storyInput(WorkflowDrafts.Kids k) {
+    List<DirectorCharacter> chars = storyCharacters(k);
+    return new ScriptInput(k.premise, "温暖的儿童动画", true, k.seconds, k.shotCount,
+        chars, appearanceDescriptions(chars, k.descriptions));
+  }
+  List<DirectorCharacter> storyCharacters(WorkflowDrafts.Kids k) {
+    List<DirectorCharacter> all = new ArrayList<>(k.temporary);
+    for (DirectorCharacter ch : libraryCharacters) if (all.stream().noneMatch(c -> c.id().equals(ch.id()))) all.add(ch);
+    List<DirectorCharacter> selected = new ArrayList<>();
+    for (String id : k.selectedIds) {
+      all.stream().filter(c -> c.id().equals(id)).findFirst().ifPresent(selected::add);
+    }
+    return selected;
+  }
+  /** The core signature intentionally excludes the text engine/model/thinking. */
+  record LastOutline(ScriptOutline outline, ScriptInput signature) {
+    ScriptOutline matching(ScriptInput current) { return signature.equals(current) ? outline : null; }
+  }
+  static ScriptOutline matchingOutline(LastOutline saved, ScriptInput current) {
+    return saved == null ? null : saved.matching(current);
+  }
+
   static final class Kids {
     String group = "", tab = "library", imageEngine = "codex", imageProfile = "flux";
     String characterName = "", appearance = "", imageSize = "1536x1024", imageQuality = "auto";
@@ -105,6 +156,7 @@ final class WorkflowDrafts {
     final TextEngine text = new TextEngine();
     final List<DirectorShot> shots = new ArrayList<>();
     ParsedScript parsed;
+    LastOutline lastOutline;
     void clearShots() { shots.clear(); parsed = null; }
     final Video video = new Video();
   }
@@ -127,5 +179,6 @@ final class WorkflowDrafts {
     int generatedSeconds = 10;
     final TextEngine text = new TextEngine();
     ParsedScript parsed;
+    LastOutline lastOutline;
   }
 }

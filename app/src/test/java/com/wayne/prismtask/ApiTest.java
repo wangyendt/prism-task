@@ -33,6 +33,27 @@ public class ApiTest {
     }
   }
 
+  @Test public void httpFailuresForBothClientsPreserveSafeCodesAndStatus() throws Exception {
+    for (int status : new int[]{400,401,403,404,408,410,413,422,429,500,502,503,504}) {
+      String raw = "{\"result\":{\"error\":{\"code\":\"FUTURE_CODE\",\"message\":\"PRIVATE https://example.test/log\"}}}";
+      Api codex = new Api(base,"PRIVATE_TOKEN",new Fake().reply(status,raw));
+      Api.Failure failure = assertThrows(Api.Failure.class,()->codex.poll("/v1/jobs/example"));
+      assertEquals(status,failure.status);
+      assertEquals("FUTURE_CODE",failure.code);
+      assertTrue(failure.getMessage().contains("（错误码：FUTURE_CODE）"));
+      assertTrue(failure.getMessage().contains("HTTP "+status));
+      assertFalse(failure.getMessage().contains("PRIVATE"));
+      MediaApi media = new MediaApi(base,"PRIVATE_TOKEN",new Fake().reply(status,raw));
+      assertEquals(failure.getMessage(),assertThrows(Api.Failure.class,()->media.submitExtract("share")).getMessage());
+    }
+    assertTrue(Api.failure(502,"").getMessage().contains("网关未收到"));
+    assertTrue(Api.failure(504,"").getMessage().contains("超时"));
+    assertTrue(Api.failure(429,"").getMessage().contains("额度限制"));
+    Api.Failure invalid=Api.failure(new Api.Reply(401,new byte[0],"PRIVATE_TOKEN"),"PRIVATE_TOKEN");
+    assertEquals("",invalid.code);
+    assertFalse(invalid.getMessage().contains("PRIVATE_TOKEN"));
+  }
+
   @Test
   public void modelRefreshAuthenticatedAndReadOnly() throws Exception {
     Fake f = new Fake().reply(200, ProtocolTest.fixture("[]", "null").toString());

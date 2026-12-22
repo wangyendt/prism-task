@@ -206,6 +206,21 @@ public class WorkflowProtocolTest {
     assertThrows(IllegalArgumentException.class, () -> buildDirectorJob(List.of(new DirectorCharacter("chase","Chase",null,null)),valid,832,480,null));
   }
 
+  @Test public void directorJobForwardsOptionalShotTransitions() throws Exception {
+    List<DirectorShot> shots = List.of(
+        new DirectorShot("First", 73, List.of(), "continue"),
+        new DirectorShot("Second", 73, List.of(), "cut"),
+        new DirectorShot("Third", 73, List.of()),
+        new DirectorShot("Fourth", 73, List.of(), "invalid"));
+    for (List<DirectorCharacter> cast : List.of(List.<DirectorCharacter>of(), characters)) {
+      JSONArray wire = buildDirectorJob(cast, shots, 832, 480, null).getJSONArray("shots");
+      assertEquals("continue", wire.getJSONObject(0).getString("transition"));
+      assertEquals("cut", wire.getJSONObject(1).getString("transition"));
+      assertFalse(wire.getJSONObject(2).has("transition"));
+      assertFalse(wire.getJSONObject(3).has("transition"));
+    }
+  }
+
   @Test public void workflowSourcesContainNoBackendName() throws Exception {
     String forbidden = "L" + "20";
     Path root = Paths.get("src/main/java/com/wayne/prismtask");
@@ -350,14 +365,16 @@ public class WorkflowProtocolTest {
     assertEquals("", new ParsedScript("legacy", List.of(), false).notes());
   }
 
-  @Test public void frameCappingPreservesTransitionAndDirectorWireRemainsUnchanged() throws Exception {
+  @Test public void frameCappingPreservesTransitionOnDirectorWire() throws Exception {
     JSONArray items = new JSONArray();
     for (int i = 0; i < 120; i++) items.put(new JSONObject().put("prompt", "scene").put("frames", 243).put("transition", "cut"));
     ParsedScript script = parseGeneratedScript(new JSONObject().put("shots", items).toString(), List.of(), 600);
     assertTrue(script.shots().stream().allMatch(shot -> "cut".equals(shot.transition())));
     assertTrue(totalFrames(script.shots()) <= MAX_DIRECTOR_FRAMES);
     JSONObject wire = buildDirectorJob(List.of(), script.shots(), 832, 480, null);
-    assertFalse(wire.getJSONArray("shots").getJSONObject(0).has("transition"));
+    for (int i = 0; i < items.length(); i++) {
+      assertEquals("cut", wire.getJSONArray("shots").getJSONObject(i).getString("transition"));
+    }
   }
 
   private static List<DirectorShot> shots(String... prompts) {

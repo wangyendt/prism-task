@@ -1201,9 +1201,10 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
 
   private String failureMessage(PrismApp.Job job) {
     String message = job.message.isBlank() ? job.result.optString("errorMessage") : job.message;
-    if (job.usesCodex() && "failed".equals(job.status)) {
-      if (message.isBlank()) message = TaskFailure.describe(job.result.optString("errorCode", job.status), job.model, job.effort);
-      return TaskFailure.withDetail(message, job.result.optString("errorDetail"));
+    if ("failed".equals(job.status)) {
+      String code = TaskFailure.safeCode(job.result.opt("errorCode"));
+      if (message.isBlank()) message = MediaProtocol.describeError(code);
+      return TaskFailure.withCode(message, code);
     }
     return message;
   }
@@ -1286,10 +1287,12 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       if (retryable(job)) {
         String message = failureMessage(job);
         if (!message.isBlank()) { hint(card, message, CORAL); gap(card, 8); }
-        if ("failed".equals(job.status) && job.result.has("errorCode")) card.addView(mono(job.result.optString("errorCode"), 10, MUTED));
       }
       if (PrismApp.canRedownload(job)) { card.addView(redownloadButton(job)); gap(card, 8); }
       if (retryable(job)) { card.addView(retryButton(job)); gap(card, 8); }
+      if (WorkflowHistory.canContinueStage2(job)) {
+        card.addView(button("继续生成阶段 2 分镜", "arrow", true, () -> continueStage2FromJob(job))); gap(card, 8);
+      }
       card.addView(button("续写", "pen", false, () -> continueJob(job))); gap(card, 8);
       card.addView(button("删除记录", "close", false, () -> UiKit.showModal(new AlertDialog.Builder(this)
           .setTitle("删除此任务及本机产物？").setNegativeButton("保留",null)
@@ -1334,6 +1337,9 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     jobProgress(meta, job);
     if (PrismApp.canRedownload(job)) { gap(meta, 12); meta.addView(redownloadButton(job)); }
     if (retryable(job)) { gap(meta, 12); meta.addView(retryButton(job)); }
+    if (WorkflowHistory.canContinueStage2(job)) {
+      gap(meta, 12); meta.addView(button("继续生成阶段 2 分镜", "arrow", true, () -> continueStage2FromJob(current)));
+    }
     gap(meta, 18);
     eyebrow(meta, "REQUEST / 提交信息");
     TextView request = text(job.prompt, 15, INK, false);
@@ -1449,8 +1455,6 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
             failureMessage(job).isBlank() ? "任务未完成" : failureMessage(job),
             CORAL);
         gap(fail, 12);
-        if(job.usesCodex() || MediaProtocol.isExtractError(job.result.optString("errorCode")))
-          fail.addView(mono(job.result.optString("errorCode", job.status), 10, MUTED));
         gap(fail, 16);
         fail.addView(button("继续续写", "pen", false, () -> {
           continueJob(current);
@@ -1570,26 +1574,44 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
         UiKit.task(job.task.isEmpty() ? job.kind : job.task));
   }
 
-  void continueJob(PrismApp.Job j) {
+  void continueJob(PrismApp.Job j) { continueJob(j, false); }
+
+  private void continueStage2FromJob(PrismApp.Job j) {
+    if (WorkflowHistory.canContinueStage2(j)) continueJob(j, true);
+  }
+
+  private void continueJob(PrismApp.Job j, boolean stage2) {
     if (app.submitting || app.importing) { toast("请等待素材处理结束"); return; }
+    if (stage2 && !workflow.canStart()) return;
+    if (WorkflowHistory.canContinueStage2(j))
+      workflow.prepareOutlineHistory(() -> restoreContinuedJob(j, stage2));
+    else restoreContinuedJob(j, false);
+  }
+
+  private void restoreContinuedJob(PrismApp.Job j, boolean stage2) {
+    if (app.submitting || app.importing || stage2 && !workflow.canStart()) return;
     // Codex already has its own independent staging path. All other history
     // references must be copied before attaching them to an active draft.
     if ((!j.references.isEmpty() || !j.draftReferences.isEmpty()) && (WorkflowHistory.isWorkflow(j) || !j.usesCodex())) {
       toast("正在恢复素材…");
       app.restoreDraftReferences(j, staged -> {
-        if (!isDestroyed()) applyContinuedJob(j, staged);
+        if (!isDestroyed()) applyContinuedJob(j, staged, stage2);
       });
-    } else applyContinuedJob(j, WorkflowHistory.StagedReferences.EMPTY);
+    } else applyContinuedJob(j, WorkflowHistory.StagedReferences.EMPTY, stage2);
   }
 
-  private void applyContinuedJob(PrismApp.Job j, WorkflowHistory.StagedReferences staged) {
+  private void applyContinuedJob(PrismApp.Job j, WorkflowHistory.StagedReferences staged, boolean stage2) {
+    if (stage2 && !workflow.canStart()) return;
     JSONObject retry = j.retrySpec == null ? new JSONObject() : j.retrySpec;
     JSONObject body = retry.optJSONObject("body");
     JSONObject spec = body == null ? null : body.optJSONObject("job");
     if (spec == null) spec = new JSONObject();
     if (WorkflowHistory.restore(app.workflows, j, staged, app.catalog)) {
-      navigate("workflows"); return;
+      navigate("workflows");
+      if (stage2) workflow.continueStage2(WorkflowProtocol.parseScriptOutline(j.result.optString("text")));
+      return;
     }
+    if (stage2) { toast("剧本规划草稿恢复失败"); return; }
     if ("extract".equals(j.kind)) {
       inputsUi.douyin(retry.optString("text", j.prompt), "extend_video", "video");
       return;

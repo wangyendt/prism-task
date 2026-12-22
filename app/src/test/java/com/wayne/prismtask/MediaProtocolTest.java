@@ -224,14 +224,37 @@ public class MediaProtocolTest {
       MediaApi api=new MediaApi("https://example.org", "fixture",transport);
       Api.Failure failure=assertThrows(Api.Failure.class,()->api.submitExtract("share"));
       assertEquals(code,failure.code);
-      assertEquals(entry.getValue(),failure.getMessage());
+      assertEquals(entry.getValue()+"（HTTP 403）（错误码："+code+"）",failure.getMessage());
       JSONObject history=new JSONObject().put("id","abc").put("base","https://example.org")
           .put("url","/v1/jobs/abc").put("mode","text").put("prompt","share").put("model","")
           .put("status","failed").put("created",1).put("kind","extract").put("engine","media")
           .put("message","旧描述").put("result",new JSONObject().put("errorCode",code));
       assertEquals(entry.getValue(),PrismApp.Job.parse(history,new File(".")).message);
     }
-    assertEquals("EXTRACT_FAILED",MediaProtocol.extractErrorCode(new JSONObject().put("errorCode","UNKNOWN_PRIVATE_VALUE")));
+    assertEquals("UNKNOWN_PRIVATE_VALUE",MediaProtocol.extractErrorCode(new JSONObject().put("errorCode","UNKNOWN_PRIVATE_VALUE")));
+    assertEquals("EXTRACT_FAILED",MediaProtocol.extractErrorCode(new JSONObject().put("errorCode","UNKNOWN_PRIVATE_VALUE"),"UNKNOWN_PRIVATE_VALUE"));
+  }
+
+  @Test public void comprehensiveActionableErrorsAndAliases() throws Exception {
+    Map<String,String> examples = Map.of(
+        "EMPTY","max_tokens", "BUSY","GPU 算力", "OOM","显存", "STARTUP_TIMEOUT","首次冷启动",
+        "WORKER_ERROR","切换其他模型", "SEGMENT_FAILED","减少单次镜头数", "DIRECT_EMPTY_IMAGE","版权 IP",
+        "CONTEXT_LENGTH_EXCEEDED","分段生成", "CONTENT_POLICY","内容策略");
+    for (var entry : examples.entrySet()) {
+      String code=entry.getKey(), message=MediaProtocol.describeError(code);
+      assertTrue(code, message.contains(entry.getValue()));
+      JSONObject result=TaskFailure.failureResultForKind(new JSONObject().put("errorCode",code), false);
+      assertEquals(code,result.getString("errorCode"));
+      assertEquals(message+"（错误码："+code+"）",result.getString("errorMessage"));
+    }
+    for (String alias : List.of("CUDA_OOM","GPU_OOM","OUT_OF_MEMORY","INSUFFICIENT_GPUS","NO_GPU"))
+      assertEquals(MediaProtocol.describeError("OOM"),MediaProtocol.describeError(alias));
+    assertEquals(MediaProtocol.describeError("EMPTY"),MediaProtocol.describeError("DIRECT_EMPTY_TEXT"));
+    assertEquals(MediaProtocol.describeError("QUEUE_FULL"),MediaProtocol.describeError("JOB_BUFFER_FULL"));
+    assertTrue(MediaProtocol.showThinkingWarning("RPRMAX-local",true));
+    assertFalse(MediaProtocol.showThinkingWarning("rprmax",false));
+    assertFalse(MediaProtocol.showThinkingWarning("abliterix",true));
+    assertFalse(MediaProtocol.showThinkingWarning(null,true));
   }
 
   @Test public void boundedTransferReportsByteCounts() throws Exception {

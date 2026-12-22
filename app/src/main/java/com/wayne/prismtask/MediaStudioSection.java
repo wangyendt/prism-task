@@ -581,7 +581,7 @@ final class MediaStudioSection {
       button.setText(busy?"取消":"提取");
       button.setContentDescription(busy?"取消视频提取":"提取抖音视频");
       input.setEnabled(!busy);
-      String message=failed?state.errorMessage+(state.errorCode.isEmpty()?"":"（"+state.errorCode+"）"):
+      String message=failed?TaskFailure.withCode(state.errorMessage,state.errorCode):
           state.status.equals("cancelled")?"已取消":busy?
           state.status.equals("downloading")?String.format(Locale.ROOT,"下载中 · %.1f%s",
               state.done/1048576d,state.total>0?String.format(Locale.ROOT," / %.1f MiB · %d%%",

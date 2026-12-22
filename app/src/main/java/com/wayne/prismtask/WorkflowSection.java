@@ -2,6 +2,8 @@ package com.wayne.prismtask;
 
 import static com.wayne.prismtask.Visuals.*;
 import static com.wayne.prismtask.WorkflowProtocol.*;
+import com.wayne.prismtask.WorkflowDrafts.ScriptInput;
+import com.wayne.prismtask.WorkflowDrafts.LastOutline;
 import android.app.AlertDialog;
 import android.content.*;
 import android.widget.*;
@@ -180,7 +182,8 @@ final class WorkflowSection {
       gap(c);
       a.eyebrow(c, "MAX TOKENS / 生成长度");
       choices(c, new String[]{"512","1024","2048","4096","8192","16384"}, "" + text.maxTokens, v -> text.maxTokens = Integer.parseInt(v));
-      ui.check(c, "深度思考", text.thinking, v -> text.thinking = v);
+      ui.check(c, "深度思考", text.thinking, v -> { text.thinking = v; refresh(); });
+      if (MediaProtocol.showThinkingWarning(text.profile, text.thinking)) a.hint(c, MediaProtocol.THINKING_WARNING, AMBER);
     }
     btn(c, text.showSystem ? "收起系统提示词" : "系统提示词（默认使用内置专业版）+", () -> {
       text.showSystem = !text.showSystem; refresh();
@@ -215,8 +218,8 @@ final class WorkflowSection {
     }
     return true;
   }
-  private boolean canStart() {
-    if (busy() || app().active != null || app().submitting || app().preview) {
+  boolean canStart() {
+    if (busy() || app().active != null || app().submitting || app().importing || app().preview) {
       warn("请退出预览并等待当前工作结束"); return false;
     }
     return true;
@@ -243,40 +246,6 @@ final class WorkflowSection {
     });
   }
 
-  /** A frozen composer input keeps the reference numbering and prose stable across both jobs. */
-  private record ScriptInput(String premise, String style, boolean kids, int seconds, int count,
-      List<DirectorCharacter> characters, Map<String,String> descriptions) {
-    ScriptInput { characters = List.copyOf(characters); descriptions = Map.copyOf(descriptions); }
-    String kind() { return kids ? "kids" : "director"; }
-    String prompt(ScriptOutline outline) {
-      if (outline != null) return buildScriptFromOutlinePrompt(premise, characters, seconds, count, style, kids, descriptions, outline);
-      return kids ? buildKidsExpansionPrompt(premise, characters, seconds, count, style, descriptions)
-          : buildDirectorScriptPrompt(premise, characters, seconds, count, style, descriptions);
-    }
-    String outlinePrompt() {
-      return buildScriptOutlinePrompt(premise, characters, seconds, count, style, kids, descriptions);
-    }
-  }
-  private Map<String,String> appearanceDescriptions(List<DirectorCharacter> characters, Map<String,String> custom) {
-    Map<String,String> descriptions = new LinkedHashMap<>();
-    for (DirectorCharacter c : characters) {
-      String value = custom.getOrDefault(c.id(), "");
-      if (value.isBlank() && c.libraryId() != null)
-        value = d().libraryEntries.stream().filter(item -> item.id().equals(c.libraryId()))
-            .map(CharacterLibrary.Character::prompt).filter(Objects::nonNull).findFirst().orElse("");
-      if (!value.isBlank()) descriptions.put(c.id(), value);
-    }
-    return descriptions;
-  }
-  private ScriptInput scriptInput(WorkflowDrafts.Script s) {
-    return new ScriptInput(s.premise, s.style, "kids".equals(s.target), s.seconds, s.shotCount,
-        s.characters, appearanceDescriptions(s.characters, s.descriptions));
-  }
-  private ScriptInput storyInput(WorkflowDrafts.Kids k) {
-    List<DirectorCharacter> chars = storyCharacters(k);
-    return new ScriptInput(k.premise, "温暖的儿童动画", true, k.seconds, k.shotCount,
-        chars, appearanceDescriptions(chars, k.descriptions));
-  }
   private void finishScriptRun(WorkflowDrafts.ScriptRun run, List<File> temp, String message) {
     temp.forEach(File::delete);
     if (d().scriptRun != run) return;
@@ -294,7 +263,8 @@ final class WorkflowSection {
     return true;
   }
   private void generateScriptWorkflow(String label, ScriptInput input, WorkflowDrafts.TextEngine text,
-      WorkflowHistory.Snapshot originalDraft, Supplier<Boolean> current, BiConsumer<String,ParsedScript> completed) {
+      WorkflowHistory.Snapshot originalDraft, ScriptOutline outline, Consumer<ScriptOutline> planned,
+      Supplier<Boolean> current, BiConsumer<String,ParsedScript> completed) {
     if (input.characters().size() > 8 || input.characters().stream().anyMatch(c -> c.name().isBlank())) {
       warn("请填写参考角色名称，最多八个参考槽位"); return;
     }
@@ -304,7 +274,7 @@ final class WorkflowSection {
     // Prepare once, and reuse the same prepared files for both stages. Local LLM
     // never receives attachments; its draft-only originals are retained locally.
     if (!"codex".equals(config.engine) || input.characters().stream().noneMatch(c -> c.image() != null)) {
-      startScriptStages(label, input, config, originalDraft, current, completed, run, List.of(), List.of()); return;
+      startScriptStages(label, input, config, originalDraft, outline, planned, current, completed, run, List.of(), List.of()); return;
     }
     PrismApp app = app();
     String endpoint = app.base;
@@ -327,41 +297,63 @@ final class WorkflowSection {
           if (!Objects.equals(endpoint, app.base)) {
             finishScriptRun(run, temp, "连接设置已变化，请重新提交"); return;
           }
-          startScriptStages(label, input, config, draft, current, completed, run, temp, images);
+          startScriptStages(label, input, config, draft, outline, planned, current, completed, run, temp, images);
         });
       } catch (Exception e) {
         app.main.post(() -> finishScriptRun(run, temp, "角色参考图片准备失败，请检查图片与存储空间"));
       }
     });
   }
+  /** Build the actual first request, including the saved outline on a direct Stage 2 entry. */
+  record ScriptStage(String label, String progress, String prompt, String system, WorkflowHistory.Snapshot draft,
+      ScriptOutline outline, boolean planning) {}
+  static ScriptStage firstScriptStage(String label, ScriptInput input, WorkflowDrafts.TextEngine config,
+      WorkflowHistory.Snapshot draft, ScriptOutline outline) throws JSONException {
+    if (outline == null && config.twoStage && shouldUseTwoStage(input.seconds(), input.count()))
+      return new ScriptStage("剧本规划", "阶段 1 / 2 · 剧本规划", input.outlinePrompt(),
+          scriptOutlineSystemPrompt(), draft, null, true);
+    return expansionStage(label, input, config, draft, outline);
+  }
+  private static ScriptStage expansionStage(String label, ScriptInput input, WorkflowDrafts.TextEngine config,
+      WorkflowHistory.Snapshot draft, ScriptOutline outline) throws JSONException {
+    return new ScriptStage(label, outline == null ? label : "阶段 2 / 2 · " + label,
+        input.prompt(outline), config.effectiveSystem(input.kind()),
+        outline == null ? draft : WorkflowHistory.withOutline(draft, outline), outline, false);
+  }
   private void startScriptStages(String label, ScriptInput input, WorkflowDrafts.TextEngine config,
-      WorkflowHistory.Snapshot draft, Supplier<Boolean> current, BiConsumer<String,ParsedScript> completed,
+      WorkflowHistory.Snapshot draft, ScriptOutline outline, Consumer<ScriptOutline> planned,
+      Supplier<Boolean> current, BiConsumer<String,ParsedScript> completed,
       WorkflowDrafts.ScriptRun run, List<File> temp, List<PrismApp.InputImage> images) {
     if (!continueScriptRun(run, temp, current)) return;
-    if (!config.twoStage || !shouldUseTwoStage(input.seconds(), input.count())) {
-      expandScriptStage(label, input, config, draft, current, completed, run, temp, images, null); return;
-    }
-    run.stage = "阶段 1 / 2 · 剧本规划"; refresh();
-    submitText("剧本规划", input.outlinePrompt(), scriptOutlineSystemPrompt(), config, draft, images, job -> {
-      if (!continueScriptRun(run, temp, current)) return;
-      if (!validTextResult(job)) { finishScriptRun(run, temp, "剧本规划未完成，可在任务页查看状态"); return; }
-      ScriptOutline outline = parseScriptOutline(job.result.optString("text"));
-      try {
-        expandScriptStage(label, input, config, WorkflowHistory.withOutline(draft, outline),
-            current, completed, run, temp, images, outline);
-      } catch (JSONException e) { finishScriptRun(run, temp, "剧本规划草稿整理失败"); }
-    });
+    try {
+      ScriptStage stage = firstScriptStage(label, input, config, draft, outline);
+      if (!stage.planning()) {
+        expandScriptStage(stage, input, config, current, completed, run, temp, images); return;
+      }
+      run.stage = stage.progress(); refresh();
+      submitText(stage.label(), stage.prompt(), stage.system(), config, stage.draft(), images, job -> {
+        ScriptOutline result = validTextResult(job) ? parseScriptOutline(job.result.optString("text")) : null;
+        // Retain a successful plan before starting Stage 2 (even if the user stopped).
+        if (result != null && d().scriptRun == run) planned.accept(result);
+        if (!continueScriptRun(run, temp, current)) return;
+        if (result == null) { finishScriptRun(run, temp, "剧本规划未完成，可在任务页查看状态"); return; }
+        try {
+          expandScriptStage(expansionStage(label, input, config, draft, result), input, config,
+              current, completed, run, temp, images);
+        } catch (JSONException e) { finishScriptRun(run, temp, "剧本规划草稿整理失败"); }
+      });
+    } catch (JSONException e) { finishScriptRun(run, temp, "剧本规划草稿整理失败"); }
   }
-  private void expandScriptStage(String label, ScriptInput input, WorkflowDrafts.TextEngine config,
-      WorkflowHistory.Snapshot draft, Supplier<Boolean> current, BiConsumer<String,ParsedScript> completed,
-      WorkflowDrafts.ScriptRun run, List<File> temp, List<PrismApp.InputImage> images, ScriptOutline outline) {
+  private void expandScriptStage(ScriptStage stage, ScriptInput input, WorkflowDrafts.TextEngine config,
+      Supplier<Boolean> current, BiConsumer<String,ParsedScript> completed,
+      WorkflowDrafts.ScriptRun run, List<File> temp, List<PrismApp.InputImage> images) {
     if (!continueScriptRun(run, temp, current)) return;
-    run.stage = outline == null ? label : "阶段 2 / 2 · " + label; refresh();
-    submitText(label, input.prompt(outline), config.effectiveSystem(input.kind()), config, draft, images, job -> {
+    run.stage = stage.progress(); refresh();
+    submitText(stage.label(), stage.prompt(), stage.system(), config, stage.draft(), images, job -> {
       if (!continueScriptRun(run, temp, current)) return;
-      if (!validTextResult(job)) { finishScriptRun(run, temp, label + "未完成，可在任务页查看状态"); return; }
+      if (!validTextResult(job)) { finishScriptRun(run, temp, stage.label() + "未完成，可在任务页查看状态"); return; }
       String raw = WorkflowProtocol.safe(job.result.optString("text"));
-      ParsedScript parsed = parseGeneratedScript(raw, input.characters(), input.seconds(), outline);
+      ParsedScript parsed = parseGeneratedScript(raw, input.characters(), input.seconds(), stage.outline());
       if (parsed.shots().isEmpty()) { finishScriptRun(run, temp, "未生成有效分镜，请查看任务结果"); return; }
       // Release the workflow lock before auto-chaining into Kids video.
       finishScriptRun(run, temp, null);
@@ -523,9 +515,29 @@ final class WorkflowSection {
     for (int i = 0; i < shots.size(); i++) {
       int index = i;
       DirectorShot shot = shots.get(i);
-      gap(c); a.eyebrow(c, "SHOT " + (i + 1) + " / 镜头 " + (i + 1) + transitionLabel(shot));
       // Keep the target bound to the current shot even if recording outlives this view.
       DirectorShot[] edited = {shot};
+      gap(c);
+      LinearLayout header = a.horizontal();
+      TextView heading = a.mono("SHOT " + (i + 1) + " / 镜头 " + (i + 1), 11, MUTED);
+      heading.setLetterSpacing(.1f);
+      header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+      boolean cut = "cut".equals(shot.transition());
+      TextView transition = a.pill(cut ? "切镜" : "连续", cut, () -> {
+        int position = shotIndex(shots, edited[0]);
+        if (position < 0) return;
+        DirectorShot current = shots.get(position);
+        edited[0] = new DirectorShot(current.prompt(), current.frames(), current.characterIds(),
+            "cut".equals(current.transition()) ? "continue" : "cut");
+        shots.set(position, edited[0]);
+        refresh();
+      });
+      transition.setPadding(a.dp(10), a.dp(5), a.dp(10), a.dp(5));
+      transition.setMinimumHeight(a.dp(36));
+      transition.setSelected(cut);
+      transition.setTooltipText("切镜处服务端可多卡分段并行渲染");
+      header.addView(transition, new LinearLayout.LayoutParams(-2, -2));
+      c.addView(header);
       TextView binding = a.text("", 12, 0xffffcf80, false);
       Runnable updateBinding = () -> {
         String message = bindingHint(edited[0], characters);
@@ -1058,17 +1070,37 @@ final class WorkflowSection {
   }
 
   // ---- Kids story and script writer ----
-  private List<DirectorCharacter> storyCharacters(WorkflowDrafts.Kids k) {
-    List<DirectorCharacter> all = new ArrayList<>(k.temporary);
-    for (DirectorCharacter ch : d().libraryCharacters) if (indexOf(all, ch.id()) < 0) all.add(ch);
-    List<DirectorCharacter> selected = new ArrayList<>();
-    for (String id : k.selectedIds) {
-      int index = indexOf(all, id);
-      if (index >= 0) selected.add(all.get(index));
-    }
-    return selected;
+  /** Load the library before history restoration so navigation cannot race the
+   * immediate Stage 2 submission or replace its restored library references. */
+  void prepareOutlineHistory(Runnable ready) {
+    if (d().libraryBusy) { warn("素材库正在更新，请稍后继续"); return; }
+    if (!d().libraryLoaded && app().characterLibrary != null)
+      libraryWork(library -> {}, false, ok -> { if (!a.isDestroyed()) ready.run(); });
+    else ready.run();
+  }
+  void continueStage2(ScriptOutline outline) {
+    if ("kids".equals(d().tab)) expand(d().kids, false, outline);
+    else generateScript(d().script, outline);
+  }
+  private Runnable scriptResumeControl(LinearLayout parent, Supplier<ScriptOutline> matching, Consumer<ScriptOutline> launch) {
+    LinearLayout holder = a.vertical();
+    parent.addView(holder);
+    Runnable update = () -> {
+      holder.removeAllViews();
+      if (matching.get() == null) return;
+      gap(holder);
+      TextView resume = a.pill("基于已有规划继续阶段 2", false, () -> {
+        ScriptOutline outline = matching.get();
+        if (outline == null) warn("创作草稿已修改，请重新规划");
+        else launch.accept(outline);
+      });
+      resume.setEnabled(!busy() && !app().submitting && !app().importing && app().active == null);
+      holder.addView(resume);
+    };
+    update.run(); return update;
   }
   private void story(WorkflowDrafts.Kids k) {
+    Runnable[] refreshResume = {() -> {}};
     LinearLayout cast = card("CAST / 跨 IP 角色选择（最多八位）");
     for (String group : d().groups) {
       gap(cast); a.eyebrow(cast, UiKit.safe(group));
@@ -1089,19 +1121,21 @@ final class WorkflowSection {
       }
     }
     if (d().libraryEntries.isEmpty() && k.temporary.isEmpty()) a.hint(cast, "可先在角色素材库中创建角色。", MUTED);
-    a.hint(cast, "已选择 " + storyCharacters(k).size() + " 位角色", MINT);
+    a.hint(cast, "已选择 " + d().storyCharacters(k).size() + " 位角色", MINT);
     LinearLayout idea = card("STORY / 故事创意与时长");
     premisePrompt(idea, "例：汪汪队和小马宝莉一起去恐龙岛冒险，发现迷路的小三角龙…",
-        () -> k.premise, v -> k.premise = v, storyCharacters(k));
+        () -> k.premise, v -> { k.premise = v; refreshResume[0].run(); }, d().storyCharacters(k));
     if (!k.shots.isEmpty()) a.hint(idea, "修改创意后，请重新生成扩展剧情以更新已有分镜。", MUTED);
-    gap(idea); duration(idea, k.seconds, v -> { if (k.seconds != v) { k.seconds = v; k.clearShots(); k.text.raiseScriptTokens(v, k.shotCount); } });
-    shotCount(idea,k.shotCount,v->{if(k.shotCount!=v){k.shotCount=v;k.clearShots();k.text.raiseScriptTokens(k.seconds,v);}});
+    gap(idea); duration(idea, k.seconds, v -> { if (k.seconds != v) { k.seconds = v; k.clearShots(); k.text.raiseScriptTokens(v, k.shotCount); refreshResume[0].run(); } });
+    shotCount(idea,k.shotCount,v->{if(k.shotCount!=v){k.shotCount=v;k.clearShots();k.text.raiseScriptTokens(k.seconds,v);refreshResume[0].run();}});
     ui.check(idea, "自动扩展剧情", k.expandStory, v -> { k.expandStory = v; refresh(); });
     if (k.expandStory) {
       LinearLayout text = card("EXPAND / 剧情扩展引擎");
       textEngine(text, k.text, "kids");
       twoStageControls(text, k.text, k.seconds, k.shotCount);
       btn(text, "生成扩展剧情", () -> expand(k, false));
+      refreshResume[0] = scriptResumeControl(text, () -> WorkflowDrafts.matchingOutline(k.lastOutline, d().storyInput(k)),
+          outline -> expand(k, false, outline));
     }
     if (!k.shots.isEmpty()) {
       LinearLayout preview = card("PREVIEW / 可编辑分镜");
@@ -1114,7 +1148,7 @@ final class WorkflowSection {
       };
       preview.addView(warning); refreshWarning.run();
       if (k.parsed != null) scriptMetadata(preview, k.parsed);
-      shotCards(preview, k.shots, storyCharacters(k), refreshWarning);
+      shotCards(preview, k.shots, d().storyCharacters(k), refreshWarning);
       btn(preview, "＋ 添加镜头", () -> addShot(k.shots));
     }
     LinearLayout output = card("VIDEO / 视频设置与超清");
@@ -1122,13 +1156,13 @@ final class WorkflowSection {
     ui.edit(output, k.video.seed, "随机种子（可选）", false, v -> k.video.seed = v);
     submit("一键生成小朋友故事视频", () -> {
       if (k.expandStory && k.shots.isEmpty()) expand(k, true);
-      else submitKidsVideo(k, storyCharacters(k), storyShots(k));
+      else submitKidsVideo(k, d().storyCharacters(k), storyShots(k));
     });
     btn(a.content, "导入导演模式精调", () -> {
       if (k.expandStory && k.shots.isEmpty()) { warn("请先生成扩展剧情，或关闭自动扩展"); return; }
       List<DirectorShot> shots = storyShots(k);
       if (shots.isEmpty()) { warn("请填写故事创意"); return; }
-      toDirector(storyCharacters(k), shots, k.video);
+      toDirector(d().storyCharacters(k), shots, k.video);
     });
   }
   private void storyChoice(LinearLayout c, WorkflowDrafts.Kids k, String id, String name, File image) {
@@ -1148,7 +1182,7 @@ final class WorkflowSection {
     if (!k.shots.isEmpty()) return List.copyOf(k.shots);
     if (k.premise.isBlank()) return List.of();
     List<Integer> plan = planShotFrames(k.seconds, k.shotCount);
-    List<String> ids = storyCharacters(k).stream().map(DirectorCharacter::id).toList();
+    List<String> ids = d().storyCharacters(k).stream().map(DirectorCharacter::id).toList();
     List<DirectorShot> shots = new ArrayList<>();
     for (int i = 0; i < plan.size(); i++) shots.add(new DirectorShot(
         k.premise + "。连续故事的第 " + (i + 1) + " 镜，适合儿童的生动动画画面。", plan.get(i), ids));
@@ -1158,20 +1192,22 @@ final class WorkflowSection {
     try { submitVideo("小朋友故事视频", chars, shots, k.video, k.video.seed.isBlank() ? null : Long.valueOf(k.video.seed.trim())); }
     catch (NumberFormatException e) { warn("随机种子需要为整数"); }
   }
-  private void expand(WorkflowDrafts.Kids k, boolean chain) {
+  private void expand(WorkflowDrafts.Kids k, boolean chain) { expand(k, chain, null); }
+  private void expand(WorkflowDrafts.Kids k, boolean chain, ScriptOutline outline) {
     if (!canStart() || !validText(k.text)) return;
     if (k.premise.isBlank()) { warn("请先填写故事创意"); return; }
     k.text.raiseScriptTokens(k.seconds, k.shotCount);
-    ScriptInput input = storyInput(k);
+    ScriptInput input = d().storyInput(k);
     List<DirectorShot> previousShots = List.copyOf(k.shots);
     boolean expand = k.expandStory;
     WorkflowHistory.Snapshot draft;
     try { draft = WorkflowHistory.kids(k, input.characters(), input.descriptions()); }
     catch (JSONException e) { warn("故事草稿参数有误"); return; }
-    generateScriptWorkflow("故事扩展", input, k.text, draft,
-        () -> input.equals(storyInput(k)) && previousShots.equals(k.shots) && expand == k.expandStory,
+    generateScriptWorkflow("小朋友扩展剧情", input, k.text, draft, outline,
+        plan -> { if (input.equals(d().storyInput(k))) k.lastOutline = new LastOutline(plan, input); },
+        () -> input.equals(d().storyInput(k)) && previousShots.equals(k.shots) && expand == k.expandStory,
         (raw, parsed) -> {
-          k.parsed = parsed; replace(k.shots, parsed.shots());
+          k.lastOutline = null; k.parsed = parsed; replace(k.shots, parsed.shots());
           if (chain && k.expandStory) submitKidsVideo(k, input.characters(), k.shots);
           else warn("扩展剧本已填入，可编辑分镜或导入导演模式");
         });
@@ -1182,12 +1218,12 @@ final class WorkflowSection {
     ui.segmented(mode, new String[]{"director","kids"}, new String[]{"通用导演剧本","小朋友扩展剧情"},
         s.target, v -> { s.target = v; refresh(); });
     LinearLayout cast = card("CAST / 出场角色");
-    Runnable[] refreshNames = {() -> {}};
-    characterCards(cast, s.characters, null, true, () -> refreshNames[0].run());
+    Runnable[] refreshNames = {() -> {}}, refreshResume = {() -> {}};
+    characterCards(cast, s.characters, null, true, () -> { refreshNames[0].run(); refreshResume[0].run(); });
     for (DirectorCharacter ch : s.characters) if (ch.libraryId() == null) {
       gap(cast);
       ui.edit(cast, UiKit.safe(s.descriptions.getOrDefault(ch.id(), "")), UiKit.safe(ch.name()) + " · 外观描述", false,
-          v -> s.descriptions.put(ch.id(), v));
+          v -> { s.descriptions.put(ch.id(), v); refreshResume[0].run(); });
     }
     if ("kids".equals(s.target)) btn(cast, "从素材库选取", () -> pickLibrary(s.characters, false));
     btn(cast, "批量导入角色图片", () -> addImageCharacter(s.characters, false));
@@ -1200,29 +1236,32 @@ final class WorkflowSection {
       });
     });
     LinearLayout idea = card("IDEA / 创意、风格与节奏");
-    refreshNames[0] = premisePrompt(idea, "故事梗概 / 希望发生的情节", () -> s.premise, v -> s.premise = v, s.characters);
-    gap(idea); ui.edit(idea, UiKit.safe(s.style), "风格备注（可选）", true, v -> s.style = v);
-    gap(idea); duration(idea, s.seconds, v -> { s.seconds = v; s.text.raiseScriptTokens(v, s.shotCount); });
-    gap(idea); shotCount(idea,s.shotCount,v -> { s.shotCount=v; s.text.raiseScriptTokens(s.seconds,v); });
+    refreshNames[0] = premisePrompt(idea, "故事梗概 / 希望发生的情节", () -> s.premise, v -> { s.premise = v; refreshResume[0].run(); }, s.characters);
+    gap(idea); ui.edit(idea, UiKit.safe(s.style), "风格备注（可选）", true, v -> { s.style = v; refreshResume[0].run(); });
+    gap(idea); duration(idea, s.seconds, v -> { s.seconds = v; s.text.raiseScriptTokens(v, s.shotCount); refreshResume[0].run(); });
+    gap(idea); shotCount(idea,s.shotCount,v -> { s.shotCount=v; s.text.raiseScriptTokens(s.seconds,v); refreshResume[0].run(); });
     twoStageControls(idea, s.text, s.seconds, s.shotCount);
     LinearLayout engine = card("ENGINE / 文字生成引擎");
     textEngine(engine, s.text, s.target);
-    submit("生成详细剧本", () -> generateScript(s));
+    submit("生成详细剧本", () -> generateScript(s, null));
+    refreshResume[0] = scriptResumeControl(a.content, () -> WorkflowDrafts.matchingOutline(s.lastOutline, d().scriptInput(s)),
+        outline -> generateScript(s, outline));
     if (s.parsed != null) scriptResult(s);
   }
-  private void generateScript(WorkflowDrafts.Script s) {
+  private void generateScript(WorkflowDrafts.Script s, ScriptOutline outline) {
     if (!canStart() || !validText(s.text)) return;
     if (s.premise.isBlank()) { warn("请填写故事创意"); return; }
     s.text.raiseScriptTokens(s.seconds, s.shotCount);
-    ScriptInput input = scriptInput(s);
+    ScriptInput input = d().scriptInput(s);
     ParsedScript previous = s.parsed;
     WorkflowHistory.Snapshot draft;
     try { draft = WorkflowHistory.script(s, input.descriptions()); }
     catch (JSONException e) { warn("剧本草稿参数有误"); return; }
-    generateScriptWorkflow("剧本生成", input, s.text, draft,
-        () -> input.equals(scriptInput(s)) && s.parsed == previous,
+    generateScriptWorkflow("剧本生成", input, s.text, draft, outline,
+        plan -> { if (input.equals(d().scriptInput(s))) s.lastOutline = new LastOutline(plan, input); },
+        () -> input.equals(d().scriptInput(s)) && s.parsed == previous,
         (raw, parsed) -> {
-          s.raw = raw; s.parsed = parsed;
+          s.lastOutline = null; s.raw = raw; s.parsed = parsed;
           s.generatedCharacters = input.characters(); s.generatedDescriptions = input.descriptions();
           s.generatedPremise = input.premise(); s.generatedSeconds = input.seconds();
           warn("剧本已生成");

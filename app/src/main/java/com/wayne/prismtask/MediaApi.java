@@ -45,16 +45,16 @@ public final class MediaApi {
     return submitJob(body, credential, null);
   }
   public JSONObject submitJob(File body, String credential, Api.ProgressListener progress) throws IOException, JSONException {
-    if (!body.isFile() || body.length() == 0) throw failure(400);
-    if (body.length() > MediaPayload.MAX_BODY) throw failure(413);
-    return submission(reply(transport.sendFile(Protocol.endpoint(base, "v1/jobs"), credential, body, 8 * 1024 * 1024, progress), 202));
+    if (!body.isFile() || body.length() == 0) throw Api.failure(400, "");
+    if (body.length() > MediaPayload.MAX_BODY) throw Api.failure(413, "");
+    return submission(reply(transport.sendFile(Protocol.endpoint(base, "v1/jobs"), credential, body, 8 * 1024 * 1024, progress), 202, credential));
   }
   public JSONObject submitExtract(String text) throws IOException, JSONException {
     return submission(json(Protocol.endpoint(base, "v1/extract/video"), "POST", token, MediaProtocol.extractRequest(text), 202));
   }
   public JSONObject submitExtract(File body, Api.ProgressListener progress) throws IOException, JSONException {
     return submission(reply(transport.sendFile(Protocol.endpoint(base, "v1/extract/video"), token,
-        body, 8 * 1024 * 1024, progress), 202));
+        body, 8 * 1024 * 1024, progress), 202, token));
   }
   private JSONObject submission(JSONObject response) throws JSONException {
     String id = response.getString("jobId");
@@ -112,7 +112,7 @@ public final class MediaApi {
         connection.setRequestProperty("Accept-Encoding", "identity");
         if (offset > 0) connection.setRequestProperty("Range", "bytes=" + offset + "-");
         int status = connection.getResponseCode();
-        if (status != 200 && status != 206) throw failure(status);
+        if (status != 200 && status != 206) throw Api.failure(status, Api.readErrorCode(connection, credential));
         long length = connection.getContentLengthLong();
         long expected = length >= 0 ? length : artifactSize;
         long segmentLimit = limit;
@@ -211,24 +211,10 @@ public final class MediaApi {
   private JSONObject json(URI url, String method, String credential, JSONObject body, int expected)
       throws IOException, JSONException {
     return reply(transport.send(url, method, credential,
-        body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8), 8 * 1024 * 1024), expected);
+        body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8), 8 * 1024 * 1024), expected, credential);
   }
-  private static JSONObject reply(Api.Reply reply, int expected) throws IOException, JSONException {
-    if (reply.status() != expected) throw MediaProtocol.isStudioError(reply.errorCode()) || MediaProtocol.isExtractError(reply.errorCode())
-        ? new Api.Failure(reply.status(), MediaProtocol.describeError(reply.errorCode()), reply.errorCode()) : failure(reply.status());
+  private static JSONObject reply(Api.Reply reply, int expected, String credential) throws IOException, JSONException {
+    if (reply.status() != expected) throw Api.failure(reply, credential);
     return new JSONObject(new String(reply.data(), StandardCharsets.UTF_8));
-  }
-  private static Api.Failure failure(int status) {
-    String code = switch (status) {
-      case 401 -> "UNAUTHORIZED";
-      case 403 -> "WRONG_CREDENTIAL";
-      case 404, 410 -> "JOB_NOT_FOUND";
-      case 413 -> "BODY_TOO_LARGE";
-      case 429 -> "JOB_BUFFER_FULL";
-      case 400, 422 -> "INVALID_JOB";
-      case 503 -> "NOT_READY";
-      default -> "FAILED";
-    };
-    return new Api.Failure(status, MediaProtocol.describeError(code));
   }
 }

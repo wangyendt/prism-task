@@ -49,7 +49,8 @@ final class LocalLlmSection {
     a.eyebrow(card, "OPTIONS / 生成设置");
     ui.choices(card, new String[]{"512", "1024", "2048", "4096", "8192", "16384"}, "" + d.maxTokens,
         v -> { d.maxTokens = Integer.parseInt(v); a.renderPreservingScroll(); });
-    ui.check(card, "深度思考", d.thinking, v -> d.thinking = v);
+    ui.check(card, "深度思考", d.thinking, v -> { d.thinking = v; a.renderPreservingScroll(); });
+    if (MediaProtocol.showThinkingWarning(d.model, d.thinking)) a.hint(card, MediaProtocol.THINKING_WARNING, AMBER);
     ui.button(card, d.showSystem ? "收起系统提示词" : "系统提示词 +", () -> {
       d.showSystem = !d.showSystem; a.renderPreservingScroll();
     });

@@ -246,6 +246,10 @@ final class WorkflowHistory {
     JSONObject desc = object(wd, "descriptions");
     for (Iterator<String> it = desc.keys(); it.hasNext();) { String id = it.next(); target.put(id, desc.optString(id)); }
   }
+  static boolean canContinueStage2(PrismApp.Job job) {
+    return "completed".equals(job.status) && "workflow".equals(job.engine) && "剧本规划".equals(job.task)
+        && job.result.opt("text") instanceof String text && !text.isBlank();
+  }
   static boolean isWorkflow(PrismApp.Job j) {
     JSONObject retry = j.retrySpec == null ? new JSONObject() : j.retrySpec;
     return "workflow".equals(j.engine) || object(retry, "workflowDraft").length() != 0 ||
@@ -301,7 +305,8 @@ final class WorkflowHistory {
         return true;
       }
       boolean script = "script".equals(tab) || tab.isBlank() && label.contains("剧本");
-      boolean expansion = (j.usesCodex() || j.usesLlm()) && ("story".equals(kidsTab) || label.contains("故事扩展") || label.contains("扩展剧情"));
+      boolean expansion = (j.usesCodex() || j.usesLlm() || canContinueStage2(j)) &&
+          ("story".equals(kidsTab) || "kids".equals(tab) && "剧本规划".equals(label) || label.contains("故事扩展") || label.contains("扩展剧情"));
       if (script || expansion) {
         JSONObject legacy = legacy(prompt);
         boolean hasCast = wd.has("cast");
@@ -320,10 +325,12 @@ final class WorkflowHistory {
           s.raw = raw; s.parsed = raw.isBlank() ? null : parseGeneratedScript(raw, chars, seconds, outline);
           s.generatedCharacters = List.copyOf(chars); s.generatedDescriptions = Map.copyOf(s.descriptions);
           s.generatedPremise = premise; s.generatedSeconds = seconds;
+          s.lastOutline = canContinueStage2(j) ? new WorkflowDrafts.LastOutline(parseScriptOutline(j.result.optString("text")), d.scriptInput(s)) : null;
         } else {
           d.tab = "kids"; k.tab = "story"; k.premise = premise; k.seconds = seconds; k.shotCount = wd.optInt("count",legacy.optInt("count",0)); k.expandStory = true;
           text(k.text, wd, j, retry, spec, catalog); video(k.video, wd, spec, body); kidsCast(k, chars);
           descriptions(k.descriptions, wd); k.clearShots();
+          k.lastOutline = canContinueStage2(j) ? new WorkflowDrafts.LastOutline(parseScriptOutline(j.result.optString("text")), d.storyInput(k)) : null;
           if (!raw.isBlank()) { k.parsed = parseGeneratedScript(raw, chars, seconds, outline); k.shots.addAll(k.parsed.shots()); }
         }
         return true;
@@ -344,11 +351,11 @@ final class WorkflowHistory {
           String shotPrompt = shot.optString("prompt");
           List<DirectorCharacter> active = activeCast(chars, selected);
           if ("shot".equals(wd.optString("pictureBinding")) && !active.isEmpty()) shotPrompt = remapPictures(shotPrompt, active, chars);
-          shots.add(new DirectorShot(shotPrompt, shot.optInt("frames", 124), selected));
+          shots.add(new DirectorShot(shotPrompt, shot.optInt("frames", 124), selected, shot.optString("transition", "")));
         }
         if (shots.isEmpty()) shots.add(new DirectorShot(prompt, 124, List.of()));
         if (kids) {
-          k.tab = "story"; kidsCast(k, chars); descriptions(k.descriptions, wd); k.clearShots(); k.shots.addAll(shots);
+          k.tab = "story"; kidsCast(k, chars); descriptions(k.descriptions, wd); k.clearShots(); k.lastOutline = null; k.shots.addAll(shots);
           k.premise = wd.optString("premise", prompt); k.seconds = wd.optInt("seconds", Math.max(1, Math.round(totalFrames(shots)/24f))); k.shotCount = wd.optInt("count",0);
           k.expandStory = wd.optBoolean("expand", true);
           if (wd.has("text")) text(k.text, wd, j, retry, spec, catalog);

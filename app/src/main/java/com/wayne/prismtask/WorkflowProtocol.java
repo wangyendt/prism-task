@@ -614,6 +614,7 @@ public final class WorkflowProtocol {
       if (shot.prompt() == null || shot.prompt().isBlank()) throw new IllegalArgumentException("请填写每个镜头的画面描述");
       if (!ids.containsAll(shot.characterIds())) throw new IllegalArgumentException("镜头包含未添加的角色");
       JSONObject item = new JSONObject().put("prompt", safe(bindDirectorPrompt(shot.prompt(), characters, shot.characterIds()))).put("frames", shot.frames());
+      if ("continue".equals(shot.transition()) || "cut".equals(shot.transition())) item.put("transition", shot.transition());
       if (!characters.isEmpty()) item.put("images", new JSONArray(new LinkedHashSet<>(shot.characterIds())));
       scenes.put(item);
     }

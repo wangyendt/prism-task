@@ -5,11 +5,12 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public class TaskFailureTest {
-  @Test public void unsupportedReasoningNamesTheCombination() {
+  @Test public void unsupportedReasoningProvidesActionableAdviceWithoutEchoingSelection() {
     String message = TaskFailure.describe("DIRECT_UNSUPPORTED_REASONING", "gpt-6.1-sol", "ultra");
-    assertTrue(message.contains("gpt-6.1-sol + ultra"));
+    assertFalse(message.contains("gpt-6.1-sol + ultra"));
     assertTrue(message.contains("不支持"));
-    assertTrue(message.contains("日后仍可再次尝试"));
+    assertTrue(message.contains("改回服务默认"));
+    assertTrue(message.contains("（错误码：DIRECT_UNSUPPORTED_REASONING）"));
   }
   @Test public void transientFailuresAreNotClassifiedAsUnsupported() {
     for (String code : new String[]{"DIRECT_RATE_LIMITED", "DIRECT_AUTH_FAILED", "DIRECT_TRANSPORT_ERROR", "DIRECT_SERVER_ERROR"}) {
@@ -27,9 +28,9 @@ public class TaskFailureTest {
     String explanation = "抱歉，本次图片生成请求被系统拦截，未能生成角色参考图。";
     String mapped = TaskFailure.describe("DIRECT_EMPTY_IMAGE", "model", null);
     assertTrue(mapped.contains("版权 IP")); assertTrue(mapped.contains("本地图像模型"));
-    assertEquals("任务处理超时，请缩短内容或稍后重试", TaskFailure.describe("DIRECT_TIMEOUT", "model", null));
-    assertEquals("服务繁忙或触发频率限制，请稍后重试", TaskFailure.describe("RATE_LIMITED", "model", null));
-    assertEquals("凭证无效或已过期，请更新连接设置", TaskFailure.describe("AUTH_ERROR", "model", null));
+    assertTrue(TaskFailure.describe("DIRECT_TIMEOUT", "model", null).contains("任务处理超时"));
+    assertTrue(TaskFailure.describe("RATE_LIMITED", "model", null).contains("频率或额度限制"));
+    assertTrue(TaskFailure.describe("AUTH_ERROR", "model", null).contains("更新对应服务的 Token"));
     JSONObject raw = new JSONObject().put("error", new JSONObject().put("code", "DIRECT_EMPTY_IMAGE")
         .put("details", new JSONObject().put("text", explanation + " private-fixture-token\nTraceback: /private/path.py")));
     JSONObject result = TaskFailure.failureResult(new JSONObject().put("result", raw), "model", null, "private-fixture-token");
@@ -50,6 +51,23 @@ public class TaskFailureTest {
     }
     assertEquals("BUSY", TaskFailure.failureResult(new JSONObject().put("errorCode", "BUSY"), "model", null).getString("errorCode"));
   }
+  @Test public void allJobKindsPreserveSafeUnknownCodesAndDiscardSensitiveCandidates() throws Exception {
+    JSONObject response = new JSONObject().put("error", new JSONObject().put("code", "FUTURE_CODE")
+        .put("details", new JSONObject().put("text", "请重试 https://private.example/log")));
+    for (boolean extract : new boolean[]{false,true}) {
+      JSONObject result = TaskFailure.failureResultForKind(response, extract, "PRIVATE_TOKEN");
+      assertEquals("FUTURE_CODE", result.getString("errorCode"));
+      assertTrue(result.getString("errorMessage").contains("（错误码：FUTURE_CODE）"));
+      assertFalse(result.toString().contains("private.example"));
+    }
+    for (String unsafe : new String[]{"PRIVATE_TOKEN", "A".repeat(65), "https://test", "L"+"20_BAD"}) {
+      JSONObject result = TaskFailure.failureResultForKind(new JSONObject().put("errorCode",unsafe), false, "PRIVATE_TOKEN");
+      assertFalse(result.has("errorCode"));
+      assertFalse(result.toString().contains(unsafe));
+    }
+    assertEquals("说明", TaskFailure.scrubDetail("说明 L"+"20"));
+  }
+
   @Test public void imageSelectionAndWireNeverBlockOrSubstituteUltra() throws Exception {
     assertNull(Protocol.imageSelectionError("gpt-6.1-sol"));
     var body = Protocol.request("paint", "gpt-6.1-sol", "ultra", null, true, "auto", "auto");

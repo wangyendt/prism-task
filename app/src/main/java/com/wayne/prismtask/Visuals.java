@@ -14,7 +14,8 @@ final class Visuals {
       INK = Color.rgb(239, 246, 246),
       MUTED = Color.rgb(157, 177, 188),
       MINT = Color.rgb(141, 226, 213),
-      CORAL = Color.rgb(237, 181, 161);
+      CORAL = Color.rgb(237, 181, 161),
+      AMBER = Color.rgb(244, 193, 104);
 
   /** Native rounded status track; only the fill is invalidated on a timer. */
   static final class JobProgress extends View {

@@ -87,7 +87,7 @@ public final class Api {
     Reply reply =
         transport.sendFile(
             Protocol.endpoint(base, image ? "v1/image" : "v1/text"), token, body, 8 * 1024 * 1024, progress);
-    if (reply.status != 202) throw failure(reply.status);
+    if (reply.status != 202) throw failure(reply, token);
     return submission(new JSONObject(new String(reply.data, StandardCharsets.UTF_8)));
   }
 
@@ -102,8 +102,10 @@ public final class Api {
     return json(Protocol.serviceLink(base, url), "GET", null, 200);
   }
 
-  JSONObject failureResult(JSONObject response, String model, String effort) throws JSONException {
-    return TaskFailure.failureResult(response, model, effort, token);
+  JSONObject failureResult(JSONObject response, String model, String effort, String... secrets) throws JSONException {
+    String[] all = java.util.Arrays.copyOf(secrets, secrets.length + 1);
+    all[secrets.length] = token;
+    return TaskFailure.failureResult(response, model, effort, all);
   }
 
   public void cancel(String url) throws IOException, JSONException {
@@ -116,7 +118,7 @@ public final class Api {
 
   public byte[] artifact(String url, ProgressListener progress) throws IOException {
     Reply reply = transport.download(Protocol.serviceLink(base, url), token, MAX_IMAGES, progress);
-    if (reply.status != 200) throw failure(reply.status);
+    if (reply.status != 200) throw failure(reply, token);
     return reply.data;
   }
 
@@ -129,23 +131,49 @@ public final class Api {
             token,
             body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
             8 * 1024 * 1024);
-    if (reply.status != expected) throw failure(reply.status);
+    if (reply.status != expected) throw failure(reply, token);
     return new JSONObject(new String(reply.data, StandardCharsets.UTF_8));
   }
 
-  private static Failure failure(int status) {
-    String message =
-        switch (status) {
-          case 401 -> "Token 无效或已被吊销，请在连接设置中更新";
-          case 403 -> "该 Token 没有此操作权限，请使用允许 text,image 的设备 Token";
-          case 404, 410 -> "任务或图片已过期，或服务已重启；本地已保存的结果仍可查看";
-          case 413 -> "上传内容过大，请减少参考图片";
-          case 429 -> "服务请求较频繁，请稍后重试";
-          case 503 -> "服务暂不可用，已保留本地目录与选择";
-          case 400 -> "服务拒绝了请求参数，请检查模型、思考等级和图片设置";
-          default -> "服务请求失败（HTTP " + status + "），请检查连接";
-        };
-    return new Failure(status, message);
+  // Keep in sync with desktop-web/server.py ERRORS.
+  static Failure failure(int status, String code) {
+    String message = switch (status) {
+      case 400 -> "请求参数校验未通过，请检查所选模型、帧数、尺寸、提示词与必填素材";
+      case 401 -> "凭证无效或已过期，请前往连接设置更新对应服务的 Token";
+      case 403 -> "凭证权限不匹配（请检查媒体、高级视频工坊或语言模型各自对应的凭证）";
+      case 404 -> "服务端任务或产物不存在（可能已过期被清理），请重新提交任务";
+      case 408 -> "服务请求超时，请缩短内容或减小素材，稍后重新查询";
+      case 410 -> "服务端任务或产物已过期，请重新提交任务";
+      case 413 -> "上传请求体过大，请压缩/裁剪视频或减少参考图片数量后重试";
+      case 422 -> "请求参数校验未通过，请检查所选模型、帧数、尺寸、提示词与必填素材";
+      case 429 -> "触发上游频率或额度限制，请稍候再试";
+      case 500 -> "服务端内部处理异常，请稍后重试或切换其他模型";
+      case 502 -> "网关未收到上游有效响应，请检查服务状态，稍后重新查询或重试";
+      case 503 -> "服务端或上游模型服务暂不可用，请稍后重试";
+      case 504 -> "网关等待上游响应超时，请缩短任务内容或稍后重新查询，避免重复提交";
+      default -> "服务请求失败，请检查连接后重试";
+    };
+    code = TaskFailure.safeCode(code);
+    return new Failure(status, TaskFailure.withCode(MediaProtocol.describeError(code, message)
+        + "（HTTP " + status + "）", code), code);
+  }
+
+  static Failure failure(Reply reply, String token) {
+    String code = TaskFailure.safeCode(reply.errorCode(), token);
+    // Custom transports may supply JSON; never reflect its body or diagnostic text.
+    if (code.isEmpty() && reply.data().length <= 8192) {
+      try { code = TaskFailure.responseCode(new JSONObject(new String(reply.data(), StandardCharsets.UTF_8)), token); }
+      catch (JSONException ignored) {}
+    }
+    return failure(reply.status(), code);
+  }
+
+  static String readErrorCode(HttpURLConnection connection, String token) {
+    try (InputStream in = connection.getErrorStream()) {
+      if (in != null) return TaskFailure.responseCode(
+          new JSONObject(new String(readLimited(in, 8192), StandardCharsets.UTF_8)), token);
+    } catch (IOException | JSONException ignored) {}
+    return "";
   }
 
   public static byte[] readLimited(InputStream input, int limit) throws IOException {
@@ -214,20 +242,9 @@ public final class Api {
           }
         }
         int status = connection.getResponseCode();
-        // Only allowlisted media codes may leave an error response; never reflect its text.
+        // Only validated codes leave an error response; never reflect its text.
         if (status < 200 || status >= 300) {
-          String code = "";
-          if (isMediaErrorStatus(status)) {
-            try (InputStream in = connection.getErrorStream()) {
-              if (in != null) {
-                JSONObject raw = new JSONObject(new String(readLimited(in, 8192), StandardCharsets.UTF_8));
-                JSONObject error = raw.optJSONObject("error");
-                String candidate = error == null ? raw.optString("errorCode",raw.optString("code")) : error.optString("code");
-                if (MediaProtocol.isStudioError(candidate) || MediaProtocol.isExtractError(candidate)) code = candidate;
-              }
-            } catch (IOException | JSONException ignored) {}
-          }
-          return new Reply(status, new byte[0], code);
+          return new Reply(status, new byte[0], readErrorCode(connection, token));
         }
         try (InputStream in = connection.getInputStream()) {
           return new Reply(status, readLimited(in, maxBytes, connection.getContentLengthLong(), download));
@@ -237,9 +254,5 @@ public final class Api {
       }
     }
 
-    private static boolean isMediaErrorStatus(int status) {
-      return status == 400 || status == 403 || status == 413 || status == 422 || status == 429
-          || status == 500 || status == 503 || status == 504;
-    }
   }
 }

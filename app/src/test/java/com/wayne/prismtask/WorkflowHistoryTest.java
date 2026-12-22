@@ -158,7 +158,9 @@ public class WorkflowHistoryTest {
     File photo0 = image(dir, "reference-one.png"), photo1 = image(dir, "reference-two.png"), lib = image(dir, "library.png");
     List<DirectorCharacter> chars = List.of(new DirectorCharacter("hero", "Landiy", photo0, "lib"),
         new DirectorCharacter("friend", "Manping", photo1, "removed-library"));
-    List<DirectorShot> shots = List.of(new DirectorShot("story", 73, List.of("friend")));
+    List<DirectorShot> shots = List.of(new DirectorShot("story", 73, List.of("friend"), "cut"),
+        new DirectorShot("next scene", 73, List.of(), "continue"),
+        new DirectorShot("legacy", 73, List.of()));
     WorkflowDrafts original = new WorkflowDrafts();
     original.kids.premise = "A story"; original.kids.seconds = 5; original.kids.expandStory = false;
     original.kids.text.engine = "llm"; original.kids.text.profile = "local";
@@ -184,8 +186,13 @@ public class WorkflowHistoryTest {
       detached.add(restored.get(1).image());
       assertEquals(List.of("friend"), restoredShots.get(0).characterIds());
       assertEquals("本镜参考人物：<Picture 2>。story", restoredShots.get(0).prompt());
+      assertEquals(List.of("cut", "continue", ""), restoredShots.stream().map(DirectorShot::transition).toList());
       assertEquals("本镜参考人物：<Picture 1>。story", buildDirectorJob(restored, restoredShots, 480, 832, 123L)
           .getJSONArray("shots").getJSONObject(0).getString("prompt"));
+      JSONArray wire = buildDirectorJob(restored, restoredShots, 480, 832, 123L).getJSONArray("shots");
+      assertEquals("cut", wire.getJSONObject(0).getString("transition"));
+      assertEquals("continue", wire.getJSONObject(1).getString("transition"));
+      assertFalse(wire.getJSONObject(2).has("transition"));
       WorkflowDrafts.Video r = kids ? d.kids.video : d.director;
       assertEquals(480, r.width); assertEquals(832, r.height); assertEquals("123", r.seed);
       assertTrue(r.upscaleEnabled); assertEquals("alternate", r.upscaleMode);
@@ -195,6 +202,7 @@ public class WorkflowHistoryTest {
       }
       // Legacy director uses the saved actual request slots, even without draft metadata.
       j.retrySpec.remove("workflowDraft"); assertTrue(restore(d, j, dir));
+      assertEquals(List.of("cut", "continue", ""), restoredShots.stream().map(DirectorShot::transition).toList());
       File legacyImage = (kids ? d.kids.temporary : d.director.characters).get(0).image();
       assertDetached(photo0, legacyImage);
       detached.add(legacyImage);
@@ -281,6 +289,121 @@ public class WorkflowHistoryTest {
     assertTrue(restore(restored, j, dir)); assertEquals("kids", restored.tab); assertTrue(restored.kids.shots.isEmpty());
     assertNull(restored.kids.parsed); assertEquals("儿童规则", restored.kids.text.systemPrompt);
     assertTrue(restored.kids.text.twoStage);
+  }
+
+  @Test public void stage2EligibilityRequiresCompletedWorkflowOutlineWithText() throws Exception {
+    PrismApp.Job j = job("codex", "剧本规划");
+    assertTrue(WorkflowHistory.canContinueStage2(j));
+    for (String status : List.of("running", "queued", "failed", "cancelled", "needs_input")) {
+      j.status = status; assertFalse(WorkflowHistory.canContinueStage2(j));
+    }
+    j.status = "completed";
+    for (String label : List.of("剧本生成", "小朋友扩展剧情", "故事扩展")) {
+      j.task = label; assertFalse(WorkflowHistory.canContinueStage2(j));
+    }
+    j.task = "剧本规划"; j.engine = "codex"; assertFalse(WorkflowHistory.canContinueStage2(j));
+    j.engine = "workflow";
+    for (Object text : List.of("", "  \n ", 42, JSONObject.NULL)) {
+      j.result.put("text", text); assertFalse(WorkflowHistory.canContinueStage2(j));
+    }
+    j.result.remove("text"); assertFalse(WorkflowHistory.canContinueStage2(j));
+  }
+
+  @Test public void restoredOutlineStartsDirectExpansionForBothComposersWithDetachedDraftReferences() throws Exception {
+    String raw = """
+        {"bible":{"setting":"窗户朝东"},"assets":[{"name":"钥匙","type":"prop","prompt":"铜钥匙","shots":[1]}],
+         "acts":[{"goal":"寻宝"}]}
+        """;
+    ScriptOutline expected = parseScriptOutline(raw);
+    for (boolean kids : List.of(false, true)) {
+      File dir = temp.newFolder(), photo = image(dir, "reference-stage1.png");
+      WorkflowDrafts original = new WorkflowDrafts();
+      DirectorCharacter cat = new DirectorCharacter("cat", "猫", photo, null);
+      WorkflowDrafts.TextEngine text = kids ? original.kids.text : original.script.text;
+      text.engine = "llm"; text.profile = "122b-rprmax"; text.twoStage = false; text.systemPrompt = "定制规则";
+      WorkflowHistory.Snapshot snapshot;
+      if (kids) {
+        var k = original.kids; k.premise = "寻宝"; k.seconds = 10; k.shotCount = 2;
+        k.descriptions.put("cat", "橙毛");
+        snapshot = WorkflowHistory.kids(k, List.of(cat));
+      } else {
+        var sc = original.script; sc.premise = "寻宝"; sc.style = "暖光"; sc.seconds = 10; sc.shotCount = 2;
+        sc.characters.add(cat); sc.descriptions.put("cat", "橙毛");
+        snapshot = WorkflowHistory.script(sc);
+      }
+      PrismApp.Job j = job("llm", "剧本规划");
+      j.result.put("text", raw);
+      j.draftReferences.add(photo);
+      j.retrySpec = new JSONObject().put("workflowDraft", snapshot.draft())
+          .put("draftReferences", new JSONObject().put("cast0", ref(photo)));
+      WorkflowDrafts d = new WorkflowDrafts();
+      assertTrue(restore(d, j, dir));
+      assertEquals(kids ? "kids" : "script", d.tab);
+      WorkflowDrafts.ScriptInput input = kids ? d.storyInput(d.kids) : d.scriptInput(d.script);
+      WorkflowDrafts.LastOutline saved = kids ? d.kids.lastOutline : d.script.lastOutline;
+      assertEquals("寻宝", input.premise()); assertEquals(10, input.seconds()); assertEquals(2, input.count());
+      assertEquals(kids ? "温暖的儿童动画" : "暖光", input.style());
+      assertEquals("橙毛", input.descriptions().get("cat"));
+      assertDetached(photo, input.characters().get(0).image());
+      assertNull(kids ? d.kids.parsed : d.script.parsed);
+      assertEquals(expected.raw(), saved.matching(input).raw());
+      WorkflowDrafts.TextEngine restoredText = kids ? d.kids.text : d.script.text;
+      assertEquals("122b-rprmax", restoredText.profile); assertFalse(restoredText.twoStage);
+      WorkflowHistory.Snapshot draft = kids ? WorkflowHistory.kids(d.kids, input.characters()) : WorkflowHistory.script(d.script);
+      String label = kids ? "小朋友扩展剧情" : "剧本生成";
+      for (boolean twoStage : List.of(false, true)) {
+        restoredText.twoStage = twoStage;
+        WorkflowSection.ScriptStage stage = WorkflowSection.firstScriptStage(label, input, restoredText, draft, saved.matching(input));
+        assertFalse(stage.planning()); assertEquals(label, stage.label());
+        assertEquals("阶段 2 / 2 · " + label, stage.progress());
+        assertEquals("定制规则", stage.system());
+        assertTrue(stage.prompt().contains("阶段 2")); assertTrue(stage.prompt().contains("窗户朝东"));
+        assertTrue(stage.prompt().contains("铜钥匙")); assertTrue(stage.prompt().contains("寻宝"));
+        assertEquals(expected.raw(), stage.draft().draft().getJSONObject("outline").getString("raw"));
+        assertEquals(draft.files(), stage.draft().files());
+        ParsedScript result = parseGeneratedScript("{\"shots\":[{\"prompt\":\"<Picture 1>打开门\"}]}", input.characters(), input.seconds(), stage.outline());
+        assertEquals(expected.bibleText(), result.bibleText()); assertEquals(expected.assets(), result.assets());
+      }
+    }
+  }
+
+  @Test public void planSignatureSurvivesModelSwitchButRejectsCoreChangesInEitherComposer() throws Exception {
+    ScriptOutline outline = parseScriptOutline("大纲");
+    DirectorCharacter cat = new DirectorCharacter("cat", "猫", null, null);
+    for (boolean kids : List.of(false, true)) {
+      WorkflowDrafts d = new WorkflowDrafts();
+      d.script.premise = d.kids.premise = "寻宝"; d.script.seconds = d.kids.seconds = 60;
+      d.script.shotCount = d.kids.shotCount = 8;
+      d.script.characters.add(cat); d.kids.temporary.add(cat); d.kids.selectedIds.add(cat.id());
+      java.util.function.Supplier<WorkflowDrafts.ScriptInput> current = kids ? () -> d.storyInput(d.kids) : () -> d.scriptInput(d.script);
+      WorkflowDrafts.TextEngine text = kids ? d.kids.text : d.script.text;
+      text.engine = "llm"; text.profile = "122b-rprmax";
+      WorkflowDrafts.ScriptInput input = current.get();
+      WorkflowHistory.Snapshot draft = kids ? WorkflowHistory.kids(d.kids, input.characters()) : WorkflowHistory.script(d.script);
+      String label = kids ? "小朋友扩展剧情" : "剧本生成";
+      assertTrue(WorkflowSection.firstScriptStage(label, input, text, draft, null).planning());
+      // Stage 1 succeeded; Stage 2 failed, so its retained plan remains available.
+      WorkflowDrafts.LastOutline saved = new WorkflowDrafts.LastOutline(outline, input);
+      if (kids) d.kids.lastOutline = saved; else d.script.lastOutline = saved;
+      text.profile = "122b-abliterix"; text.thinking = true;
+      assertSame(outline, WorkflowDrafts.matchingOutline(saved, current.get()));
+      text.engine = "codex"; text.codex.model = "known";
+      assertSame(outline, WorkflowDrafts.matchingOutline(saved, current.get()));
+      assertFalse(WorkflowSection.firstScriptStage(label, current.get(), text, draft, saved.matching(current.get())).planning());
+      if (kids) {
+        d.kids.premise = ""; assertNull(saved.matching(current.get())); d.kids.premise = "寻宝";
+        d.kids.seconds = 180; assertNull(saved.matching(current.get())); d.kids.seconds = 60;
+        d.kids.shotCount = 20; assertNull(saved.matching(current.get())); d.kids.shotCount = 8;
+        d.kids.selectedIds.clear(); assertNull(saved.matching(current.get()));
+      } else {
+        d.script.premise = ""; assertNull(saved.matching(current.get())); d.script.premise = "寻宝";
+        d.script.seconds = 180; assertNull(saved.matching(current.get())); d.script.seconds = 60;
+        d.script.shotCount = 20; assertNull(saved.matching(current.get())); d.script.shotCount = 8;
+        d.script.style = "冷光"; assertNull(saved.matching(current.get())); d.script.style = "";
+        d.script.target = "kids"; assertNull(saved.matching(current.get())); d.script.target = "director";
+        d.script.characters.clear(); assertNull(saved.matching(current.get()));
+      }
+    }
   }
 
   @Test public void oldTextSnapshotResetsNewFieldsAndLlmSystemSurvivesHistory() throws Exception {
