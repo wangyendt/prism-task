@@ -235,4 +235,64 @@ public class WorkflowHistoryTest {
       assertEquals(k.sheetStyle, r.sheetStyle);
     }
   }
+
+  @Test public void groundedStageHistoryRestoresOverrideAttachmentsAndOutlineMetadata() throws Exception {
+    File dir = temp.newFolder(), photo = image(dir, "reference-grounded.jpg");
+    WorkflowDrafts original = new WorkflowDrafts();
+    WorkflowDrafts.Script s = original.script;
+    s.premise = "寻宝"; s.seconds = 60; s.shotCount = 8;
+    s.text.systemPrompt = " 自定义分镜规则 "; s.text.twoStage = false; s.text.codex.model = "known";
+    s.characters.add(new DirectorCharacter("cat", "猫", photo, null));
+    s.characters.add(new DirectorCharacter("missing", "无图角色", null, null));
+    s.descriptions.put("cat", "橙色毛发");
+    String name = scriptReferenceName(1, "猫");
+    WorkflowHistory.Snapshot initial = WorkflowHistory.script(s);
+    assertEquals(Set.of("cast0"), initial.files().keySet());
+    WorkflowHistory.Snapshot grounded = WorkflowHistory.grounded(initial, List.of(new PrismApp.InputImage(photo, name, "image/jpeg", 3)));
+    assertTrue(grounded.files().isEmpty());
+    assertEquals(name, grounded.draft().getJSONArray("cast").getJSONObject(0).getString("slot"));
+    assertFalse(grounded.draft().getJSONArray("cast").getJSONObject(1).has("slot"));
+    assertFalse(grounded.draft().getJSONArray("cast").getJSONObject(0).has("draftSlot"));
+    ScriptOutline outline = parseScriptOutline("{\"bible\":{\"setting\":\"木屋\"},\"assets\":[{\"name\":\"木屋\",\"type\":\"scene\",\"prompt\":\"暖光木屋\"}],\"acts\":[{\"goal\":\"寻宝\"}]}");
+    WorkflowHistory.Snapshot finalDraft = WorkflowHistory.withOutline(grounded, outline);
+    PrismApp.Job j = job("codex", "剧本生成");
+    j.references.add(photo);
+    j.retrySpec = new JSONObject().put("type", "codex").put("mode", "text").put("model", "known")
+        .put("instructions", "自定义分镜规则").put("references", new JSONArray().put(ref(photo).put("name", name)))
+        .put("workflowDraft", finalDraft.draft());
+    j.result.put("text", "{\"title\":\"分镜\",\"shots\":[{\"prompt\":\"<Picture 1>开门\",\"frames\":73,\"transition\":\"continue\"}],\"notes\":\"保持暖光\"}");
+    WorkflowDrafts restored = new WorkflowDrafts();
+    assertTrue(restore(restored, j, dir));
+    assertEquals(" 自定义分镜规则 ", restored.script.text.systemPrompt);
+    assertFalse(restored.script.text.twoStage); assertTrue(restored.script.text.showSystem);
+    assertDetached(photo, restored.script.characters.get(0).image());
+    assertNull(restored.script.characters.get(1).image());
+    assertEquals("橙色毛发", restored.script.generatedDescriptions.get("cat"));
+    assertEquals(outline.bibleText(), restored.script.parsed.bibleText()); assertEquals(outline.assets(), restored.script.parsed.assets());
+    assertEquals("保持暖光", restored.script.parsed.notes()); assertEquals("continue", restored.script.parsed.shots().get(0).transition());
+    j.status = "failed"; assertTrue(PrismApp.canRetry(j, dir));
+
+    j.status = "completed"; j.task = "剧本规划";
+    j.retrySpec.put("workflowDraft", grounded.draft()); j.result.put("text", outline.raw());
+    assertTrue(restore(restored, j, dir)); assertEquals("script", restored.tab); assertNull(restored.script.parsed);
+    WorkflowDrafts.Kids k = original.kids;
+    k.premise = "story"; k.seconds = 60; k.shotCount = 8; k.text.systemPrompt = "儿童规则"; k.text.twoStage = true;
+    j.retrySpec.put("workflowDraft", WorkflowHistory.kids(k, List.of()).draft());
+    assertTrue(restore(restored, j, dir)); assertEquals("kids", restored.tab); assertTrue(restored.kids.shots.isEmpty());
+    assertNull(restored.kids.parsed); assertEquals("儿童规则", restored.kids.text.systemPrompt);
+    assertTrue(restored.kids.text.twoStage);
+  }
+
+  @Test public void oldTextSnapshotResetsNewFieldsAndLlmSystemSurvivesHistory() throws Exception {
+    WorkflowDrafts d = new WorkflowDrafts();
+    d.script.text.systemPrompt = "previous"; d.script.text.twoStage = false;
+    PrismApp.Job j = job("llm", "剧本生成");
+    JSONObject spec = new JSONObject().put("profile", "local").put("system_prompt", "本地专业规则");
+    j.retrySpec = new JSONObject().put("body", new JSONObject().put("job", spec))
+        .put("workflowDraft", new JSONObject().put("tab", "script").put("text", new JSONObject().put("engine", "llm")));
+    assertTrue(restore(d, j, temp.newFolder()));
+    assertTrue(d.script.text.twoStage); assertEquals("本地专业规则", d.script.text.systemPrompt);
+    spec.remove("system_prompt");
+    assertTrue(restore(d, j, temp.newFolder())); assertEquals("", d.script.text.systemPrompt); assertTrue(d.script.text.twoStage);
+  }
 }

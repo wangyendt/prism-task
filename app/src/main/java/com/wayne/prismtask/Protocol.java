@@ -131,8 +131,23 @@ public final class Protocol {
       String size,
       String quality)
       throws JSONException {
+    return request(prompt, model, effort, images, image, size, quality, null);
+  }
+
+  public static String normalizedInstructions(String value) {
+    String instructions = value == null ? "" : value.strip();
+    if (instructions.codePointCount(0, instructions.length()) > 20000)
+      throw new IllegalArgumentException("系统提示词最多 20000 字");
+    return instructions;
+  }
+
+  public static JSONObject request(
+      String prompt, String model, String effort, JSONArray images, boolean image,
+      String size, String quality, String instructions) throws JSONException {
     JSONObject json =
         new JSONObject().put("backend", "direct").put("prompt", prompt).put("model", model);
+    String system = normalizedInstructions(instructions);
+    if (!system.isBlank()) json.put("instructions", system);
     if (effort != null && !effort.isBlank()) json.put("reasoning", effort);
     if (images != null && images.length() > 0) json.put("images", images);
     if (image) json.put("count", 1).put("size", size).put("quality", quality);

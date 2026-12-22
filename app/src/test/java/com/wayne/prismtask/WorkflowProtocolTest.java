@@ -239,4 +239,167 @@ public class WorkflowProtocolTest {
     assertEquals("Chase and <Picture 1> wave.", remapPictures("<Picture 1> and <Picture 2> wave.",
         characters, List.of(rainbow)));
   }
+
+  @Test public void workflowSystemsMatchDesktopAndExposeTaskSpecificDefaults() throws Exception {
+    Map<String,String> systems = Map.of("DIRECTOR_SCRIPT_SYSTEM", directorScriptSystemPrompt(),
+        "KIDS_SCRIPT_SYSTEM", kidsScriptSystemPrompt(), "IP_ROSTER_SYSTEM", ipRosterSystemPrompt(),
+        "SCRIPT_OUTLINE_SYSTEM", scriptOutlineSystemPrompt());
+    assertEquals(directorScriptSystemPrompt(), defaultWorkflowSystemPrompt("director"));
+    assertEquals(kidsScriptSystemPrompt(), defaultWorkflowSystemPrompt("kids"));
+    assertEquals(ipRosterSystemPrompt(), defaultWorkflowSystemPrompt("ip"));
+    assertEquals(scriptOutlineSystemPrompt(), defaultWorkflowSystemPrompt("outline"));
+    assertTrue(directorScriptSystemPrompt().contains("物理逻辑"));
+    assertTrue(kidsScriptSystemPrompt().contains("危险模仿"));
+    assertTrue(ipRosterSystemPrompt().contains("不虚构"));
+    assertTrue(scriptOutlineSystemPrompt().contains("key_beats"));
+    for (String system : List.of(directorScriptSystemPrompt(), kidsScriptSystemPrompt(), scriptOutlineSystemPrompt())) {
+      for (String term : List.of("自适应节奏", "长时长仅有一两句创意", "过渡微节拍", "空间移动", "家具互动", "情绪递进", "自然落地的结尾",
+          "短时长包含密集情节", "合并过渡节拍", "任意两镜不得复用相同句子", "新视觉推进", "牛仔裤或外套", "脱下/调整步骤",
+          "绝不脱去用户明确要求保留的衣物", "全景、中远景或中景", "headroom", "连续极端局部特写", "切头"))
+        assertTrue(term, system.contains(term));
+    }
+    Path desktop = Paths.get("desktop-web/static/app.js");
+    if (!Files.exists(desktop)) desktop = Paths.get("../desktop-web/static/app.js");
+    if (Files.isRegularFile(desktop)) {
+      String js = Files.readString(desktop);
+      for (var entry : systems.entrySet()) {
+        String marker = "const " + entry.getKey() + " = `";
+        int start = js.indexOf(marker);
+        assertTrue(entry.getKey(), start >= 0);
+        start += marker.length();
+        assertEquals(entry.getKey(), js.substring(start, js.indexOf("`;", start)), entry.getValue());
+      }
+      String prompt = buildScriptFromOutlinePrompt("寻宝", characters, 60, 8, "", false, parseScriptOutline("大纲"));
+      String stage2 = prompt.lines().filter(line -> line.startsWith("阶段 2：")).findFirst().orElseThrow();
+      assertTrue("Stage-2 directive parity", js.contains(stage2));
+    }
+  }
+
+  @Test public void longScriptThresholdsAndTokenFloor() {
+    assertFalse(shouldUseTwoStage(59, 7)); assertTrue(shouldUseTwoStage(60, 1));
+    assertFalse(shouldUseTwoStage(5, 7)); assertTrue(shouldUseTwoStage(5, 8));
+    assertTrue(shouldUseTwoStage(60, 0)); assertTrue(shouldUseTwoStage(30, 16));
+    assertEquals(0, minimumScriptMaxTokens(59, 7)); assertEquals(8192, minimumScriptMaxTokens(60, 1));
+    assertEquals(8192, minimumScriptMaxTokens(5, 8)); assertEquals(8192, minimumScriptMaxTokens(149, 15));
+    assertEquals(16384, minimumScriptMaxTokens(150, 1)); assertEquals(16384, minimumScriptMaxTokens(5, 16));
+    WorkflowDrafts.TextEngine engine = new WorkflowDrafts.TextEngine();
+    assertTrue(engine.twoStage); assertEquals("", engine.systemPrompt);
+    assertEquals(directorScriptSystemPrompt(), engine.effectiveSystem("director"));
+    engine.systemPrompt = "  自定义规则 "; engine.twoStage = false;
+    engine.raiseScriptTokens(150, 1); engine.raiseScriptTokens(5, 1);
+    assertEquals(16384, engine.maxTokens); assertEquals("自定义规则", engine.effectiveSystem("kids"));
+    WorkflowDrafts.TextEngine copy = engine.copy();
+    assertFalse(copy.twoStage); assertEquals(engine.systemPrompt, copy.systemPrompt);
+    engine.systemPrompt = "changed"; assertEquals("自定义规则", copy.effectiveSystem("ip"));
+  }
+
+  @Test public void promptBuildersUseAppearanceContinuityAndPerShotTimeBudgets() {
+    Map<String,String> desc = Map.of("chase", "蓝色制服", "dash", "彩色鬃毛");
+    String director = buildDirectorScriptPrompt("寻宝", characters, 60, 8, "手绘", desc);
+    String kids = buildKidsExpansionPrompt("寻宝", characters, 60, 8, "手绘", desc);
+    String outline = buildScriptOutlinePrompt("寻宝", characters, 60, 8, "手绘", true, desc);
+    for (String prompt : List.of(director, kids, outline)) {
+      for (String term : List.of("<Picture 1> Chase；外观：蓝色制服", "<Picture 2> Rainbow Dash；外观：彩色鬃毛",
+          "镜 8：", "秒", "8 个镜头", "至多 6 张", "寻宝", "手绘"))
+        assertTrue(term, prompt.contains(term));
+      assertFalse(prompt.contains("简洁"));
+      assertTrue(prompt.contains("槽位的 <Picture k> 为唯一规范身份"));
+      assertTrue(prompt.contains("不混用两个名字"));
+    }
+    assertTrue(director.contains("0–2 秒") && director.contains("2–5 秒") && director.contains("下一镜"));
+    assertTrue(director.contains("\"transition\":\"continue\""));
+    assertTrue(outline.contains("shot_range") && outline.contains("key_beats"));
+    assertFalse(ipRosterPrompt("Pony", "", 6).contains("简洁"));
+    assertEquals("<Picture 3> Rainbow Dash", scriptReferenceName(3, "Rainbow Dash"));
+  }
+
+  @Test public void richOutlineAndScriptMetadataCarryForwardWithLegacyFallback() throws Exception {
+    String outlineJson = """
+        {"title":"规划","bible":{"setting":"左窗右门","lighting_palette":"暖光","wardrobe_arc":["蓝衣","绿衣"],"continuity_rules":["道具在右手"]},
+        "assets":[{"name":"房间","type":"scene","prompt":"木窗、蓝门","shots":[1,2,2,-1,"3"]},{"name":"无效"}],
+        "acts":[{"shot_range":[1,2],"start_state":"关门","end_state":"开门","key_beats":[{"shot":1,"beat":"寻找钥匙"}]}]}
+        """;
+    ScriptOutline outline = parseScriptOutline("前言 {bad}\n```json\n"+outlineJson+"\n```");
+    assertTrue(outline.structured());
+    assertEquals("左窗右门", new JSONObject(outline.bibleText()).getString("setting"));
+    assertEquals(List.of(new ScriptAsset("房间", "scene", "木窗、蓝门", List.of(1,2))), outline.assets());
+    String expand = buildScriptFromOutlinePrompt("寻宝", characters, 60, 8, "手绘", false, outline);
+    assertTrue(expand.contains("阶段 2") && expand.contains("寻找钥匙") && expand.contains("左窗右门"));
+    assertTrue(expand.contains("保留核心故事、锁定的 bible 和 assets"));
+    assertTrue(expand.contains("主动审查并重写大纲中的重复节拍、无依据的空间回退，去重并补齐遗漏的服装与物理过渡步骤"));
+    assertFalse(expand.contains("保留其 bible、assets 和所有关键节拍"));
+    ParsedScript result = parseGeneratedScript("""
+        {"title":"分镜","notes":["不要跨轴","保持暖光"],"shots":[{"prompt":"Chase开门","frames":158,"transition":"continue"},
+        {"prompt":"<Picture 2>转身","frames":73,"transition":"cut"},{"prompt":"门","transition":"invalid"}]}
+        """, characters, 10, outline);
+    assertTrue(result.structured());
+    assertEquals(outline.bibleText(), result.bibleText()); assertEquals(outline.assets(), result.assets());
+    assertEquals("不要跨轴\n保持暖光", result.notes());
+    assertEquals("<Picture 1>开门", result.shots().get(0).prompt());
+    assertEquals(List.of("continue","cut",""), result.shots().stream().map(DirectorShot::transition).toList());
+    ParsedScript explicit = parseGeneratedScript("{\"bible\":{\"setting\":\"新房间\"},\"assets\":[],\"shots\":[{\"prompt\":\"门\"}]}", characters, 5, outline);
+    assertEquals("新房间", new JSONObject(explicit.bibleText()).getString("setting")); assertTrue(explicit.assets().isEmpty());
+    ScriptOutline raw = parseScriptOutline("部分大纲 {格式出错");
+    assertFalse(raw.structured());
+    assertTrue(buildScriptFromOutlinePrompt("寻宝", characters, 60, 8, "", false, raw).contains(raw.raw()));
+    ParsedScript fallback = parseGeneratedScript("镜头1：门\n镜头2：窗", List.of(), 5, outline);
+    assertFalse(fallback.structured()); assertEquals(2, fallback.shots().size()); assertEquals(outline.assets(), fallback.assets());
+    ParsedScript legacy = parseGeneratedScript("{\"title\":\"旧作\",\"notes\":\"旧备注\",\"shots\":[{\"prompt\":\"旧镜头\",\"frames\":39}]}", List.of(), 5);
+    assertEquals(new DirectorShot("旧镜头", 39, List.of()), legacy.shots().get(0));
+    assertEquals("旧备注", legacy.notes()); assertEquals("", legacy.bibleText()); assertTrue(legacy.assets().isEmpty());
+    assertEquals("", new ParsedScript("legacy", List.of(), false).notes());
+  }
+
+  @Test public void frameCappingPreservesTransitionAndDirectorWireRemainsUnchanged() throws Exception {
+    JSONArray items = new JSONArray();
+    for (int i = 0; i < 120; i++) items.put(new JSONObject().put("prompt", "scene").put("frames", 243).put("transition", "cut"));
+    ParsedScript script = parseGeneratedScript(new JSONObject().put("shots", items).toString(), List.of(), 600);
+    assertTrue(script.shots().stream().allMatch(shot -> "cut".equals(shot.transition())));
+    assertTrue(totalFrames(script.shots()) <= MAX_DIRECTOR_FRAMES);
+    JSONObject wire = buildDirectorJob(List.of(), script.shots(), 832, 480, null);
+    assertFalse(wire.getJSONArray("shots").getJSONObject(0).has("transition"));
+  }
+
+  private static List<DirectorShot> shots(String... prompts) {
+    return Arrays.stream(prompts).map(p -> new DirectorShot(p, 73, List.of())).toList();
+  }
+
+  @Test public void duplicateDetectorCatchesRepeatingCyclesAndNormalizedNearMatches() throws Exception {
+    String a = "中景：<Picture 1> 推开书房的木窗，阳光照亮桌上的青色花瓶，镜头缓慢推近。";
+    String b = "近景：<Picture 2> 将铜钥匙递给同伴，两人沿走廊走到蓝色大门前。";
+    String c = "特写：<Picture 1> 双手摊开地图，指向河流与山峰之间的蜿蜒小路。";
+    String distinct = "远景：火车驶过荒原，白云从山顶掠过，飞鸟向南方远去。";
+    assertEquals(List.of(new DuplicateShotPair(1,4), new DuplicateShotPair(2,5), new DuplicateShotPair(3,6)),
+        findDuplicateShots(shots(a,b,c,a,b,c)));
+    assertEquals(List.of(new DuplicateShotPair(1,2)), findDuplicateShots(shots(a,
+        a.replace("中景","全景").replace("<Picture 1>","<picture 3>").replaceAll("[，。]", " "))));
+    assertEquals(List.of(new DuplicateShotPair(1,2)), findDuplicateShots(shots(a,a.replace("青色","蓝色"))));
+    assertTrue(findDuplicateShots(shots(a,b,c,distinct,"近景：开门","特写：开门","")).isEmpty());
+    assertTrue(findDuplicateShots(List.of()).isEmpty());
+    assertEquals("", duplicateShotMessage(shots(a,b)));
+    assertTrue(duplicateShotMessage(shots(a,a)).contains("镜 1 / 2"));
+    assertEquals(8, findDuplicateShots(Collections.nCopies(120, new DirectorShot(a,73,List.of()))).size());
+    // Optional private feedback regression input: never include real history in public source.
+    String fixturePath = System.getenv("PRISM_DUPLICATE_SHOT_FIXTURE");
+    if (fixturePath != null && !fixturePath.isBlank()) {
+      JSONArray fixture = new JSONObject(Files.readString(Paths.get(fixturePath))).getJSONArray("shots");
+      List<DirectorShot> actual = new ArrayList<>();
+      for (int i = 0; i < fixture.length(); i++) actual.add(new DirectorShot(fixture.getJSONObject(i).getString("prompt"),73,List.of()));
+      assertEquals(List.of(new DuplicateShotPair(20,28), new DuplicateShotPair(20,31), new DuplicateShotPair(21,27),
+          new DuplicateShotPair(21,30), new DuplicateShotPair(27,30), new DuplicateShotPair(28,31), new DuplicateShotPair(29,32)),
+          findDuplicateShots(actual));
+    }
+  }
+
+  @Test public void premiseCastNameChipsSkipBlankNamesAndInsertAtSelectionOrEnd() {
+    assertTrue(castNames(List.of()).isEmpty());
+    assertTrue(castNames(List.of(new DirectorCharacter("empty","  ",null,null))).isEmpty());
+    assertEquals(List.of("Chase", "小猫"), castNames(List.of(chase,
+        new DirectorCharacter("blank","",null,null), new DirectorCharacter("cat"," 小猫 ",null,null))));
+    assertEquals(new CastNameInsertion(1,1,"小猫"), castNameInsertion("前后","小猫",true,1,1));
+    assertEquals(new CastNameInsertion(1,3,"小狗"), castNameInsertion("前小猫后","小狗",true,1,3));
+    assertEquals(new CastNameInsertion(2,2," 小猫"), castNameInsertion("前后","小猫",false,1,1));
+    assertEquals(new CastNameInsertion(3,3,"小猫"), castNameInsertion("前后 ","小猫",false,0,0));
+    assertEquals(new CastNameInsertion(0,0,"小猫"), castNameInsertion("","小猫",false,-1,-1));
+  }
 }

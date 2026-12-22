@@ -13,6 +13,12 @@ final class WorkflowDrafts {
   final Kids kids = new Kids();
   final Script script = new Script();
   boolean preparing, working, libraryBusy;
+  // App-owned so a recreated activity can still stop the remaining stages.
+  ScriptRun scriptRun;
+  static final class ScriptRun {
+    String stage = "正在准备参考素材";
+    boolean stopped;
+  }
   List<String> groups = List.of();
   List<DirectorCharacter> libraryCharacters = List.of();
   List<CharacterLibrary.Character> libraryEntries = List.of();
@@ -50,10 +56,23 @@ final class WorkflowDrafts {
   }
 
   static final class TextEngine {
-    String engine = "codex", profile = "";
+    String engine = "codex", profile = "", systemPrompt = "";
     final Codex codex = new Codex();
     int maxTokens = 2048;
-    boolean thinking, restoredModel;
+    boolean thinking, restoredModel, twoStage = true, showSystem;
+    TextEngine copy() {
+      TextEngine t = new TextEngine();
+      t.engine = engine; t.profile = profile; t.systemPrompt = systemPrompt; t.twoStage = twoStage;
+      t.maxTokens = maxTokens; t.thinking = thinking; t.restoredModel = restoredModel;
+      t.codex.model = codex.model; t.codex.effort = codex.effort; t.codex.manual = codex.manual;
+      return t;
+    }
+    String effectiveSystem(String kind) {
+      return systemPrompt.isBlank() ? defaultWorkflowSystemPrompt(kind) : systemPrompt.strip();
+    }
+    void raiseScriptTokens(int seconds, int count) {
+      maxTokens = Math.max(maxTokens, minimumScriptMaxTokens(seconds, count));
+    }
   }
 
   static final class Kids {
@@ -79,11 +98,14 @@ final class WorkflowDrafts {
     final Set<String> selectedIds = new LinkedHashSet<>();
     // Imported script characters can be temporary, independent of the library.
     final List<DirectorCharacter> temporary = new ArrayList<>();
+    final Map<String,String> descriptions = new LinkedHashMap<>();
     String premise = "";
     int seconds = 10, shotCount;
     boolean expandStory = true;
     final TextEngine text = new TextEngine();
     final List<DirectorShot> shots = new ArrayList<>();
+    ParsedScript parsed;
+    void clearShots() { shots.clear(); parsed = null; }
     final Video video = new Video();
   }
 
@@ -100,6 +122,7 @@ final class WorkflowDrafts {
     final List<DirectorCharacter> characters = new ArrayList<>();
     final Map<String,String> descriptions = new LinkedHashMap<>();
     List<DirectorCharacter> generatedCharacters = List.of();
+    Map<String,String> generatedDescriptions = Map.of();
     String generatedPremise = "";
     int generatedSeconds = 10;
     final TextEngine text = new TextEngine();

@@ -26,7 +26,8 @@ final class WorkflowHistory {
   }
   private static JSONObject text(WorkflowDrafts.TextEngine t) throws JSONException {
     return new JSONObject().put("engine", t.engine).put("model", "codex".equals(t.engine) ? t.codex.model : t.profile)
-        .put("manual", t.codex.manual).put("effort", t.codex.effort).put("maxTokens", t.maxTokens).put("thinking", t.thinking);
+        .put("manual", t.codex.manual).put("effort", t.codex.effort).put("maxTokens", t.maxTokens).put("thinking", t.thinking)
+        .put("systemPrompt", t.systemPrompt).put("twoStage", t.twoStage);
   }
   private static JSONObject video(JSONObject d, WorkflowDrafts.Video v) throws JSONException {
     return d.put("width", v.width).put("height", v.height).put("seed", v.seed)
@@ -34,7 +35,8 @@ final class WorkflowHistory {
   }
   private static JSONObject story(WorkflowDrafts.Kids k) throws JSONException {
     return video(new JSONObject().put("tab", "kids").put("kidsTab", "story").put("premise", k.premise)
-        .put("seconds", k.seconds).put("count",k.shotCount).put("expand", k.expandStory).put("text", text(k.text)), k.video);
+        .put("seconds", k.seconds).put("count",k.shotCount).put("expand", k.expandStory).put("text", text(k.text))
+        .put("descriptions", new JSONObject(k.descriptions)), k.video);
   }
   private static Snapshot cast(JSONObject draft, List<DirectorCharacter> chars, boolean director) throws JSONException {
     Map<String, MediaPayload.Slot> files = new LinkedHashMap<>();
@@ -53,12 +55,37 @@ final class WorkflowHistory {
     return new Snapshot(draft.put("cast", list), Map.copyOf(files));
   }
   static Snapshot script(WorkflowDrafts.Script s) throws JSONException {
+    return script(s, s.descriptions);
+  }
+  static Snapshot script(WorkflowDrafts.Script s, Map<String,String> descriptions) throws JSONException {
     return cast(new JSONObject().put("tab", "script").put("target", s.target).put("premise", s.premise)
         .put("style", s.style).put("seconds", s.seconds).put("count", s.shotCount).put("text", text(s.text))
-        .put("descriptions", new JSONObject(s.descriptions)), s.characters, false);
+        .put("descriptions", new JSONObject(descriptions)), s.characters, false);
   }
   static Snapshot kids(WorkflowDrafts.Kids k, List<DirectorCharacter> chars) throws JSONException {
-    return cast(story(k), chars, false);
+    return kids(k, chars, k.descriptions);
+  }
+  static Snapshot kids(WorkflowDrafts.Kids k, List<DirectorCharacter> chars, Map<String,String> descriptions) throws JSONException {
+    return cast(story(k).put("descriptions", new JSONObject(descriptions)), chars, false);
+  }
+  /** Reuse saved Codex attachment references rather than persisting the same image twice. */
+  static Snapshot grounded(Snapshot snapshot, List<PrismApp.InputImage> images) throws JSONException {
+    JSONObject draft = new JSONObject(snapshot.draft().toString());
+    Map<String,MediaPayload.Slot> files = new LinkedHashMap<>(snapshot.files());
+    JSONArray cast = draft.optJSONArray("cast");
+    if (cast != null) for (int i = 0; i < cast.length(); i++) {
+      JSONObject item = cast.optJSONObject(i);
+      if (item == null) continue;
+      String name = scriptReferenceName(i + 1, item.optString("name"));
+      if (images.stream().noneMatch(image -> image.name().equals(name))) continue;
+      files.remove(item.optString("draftSlot"));
+      item.remove("draftSlot"); item.put("slot", name);
+    }
+    return new Snapshot(draft, Map.copyOf(files));
+  }
+  static Snapshot withOutline(Snapshot snapshot, ScriptOutline outline) throws JSONException {
+    return new Snapshot(new JSONObject(snapshot.draft().toString())
+        .put("outline", new JSONObject().put("raw", outline.raw())), snapshot.files());
   }
   static Snapshot director(WorkflowDrafts drafts, List<DirectorCharacter> chars, WorkflowDrafts.Video v) throws JSONException {
     return cast((v == drafts.kids.video ? story(drafts.kids) : video(new JSONObject().put("tab", "director"), v)).put("pictureBinding", "shot"), chars, true);
@@ -87,7 +114,7 @@ final class WorkflowHistory {
   static JSONObject legacy(String prompt) throws JSONException {
     JSONArray cast = new JSONArray();
     Matcher names = Pattern.compile("^\\s*<Picture\\s+(\\d+)>\\s+([^\\r\\n]+)$", Pattern.MULTILINE | Pattern.CASE_INSENSITIVE).matcher(prompt);
-    while (names.find()) cast.put(new JSONObject().put("id", "legacy-cast-" + names.group(1)).put("name", names.group(2).trim()));
+    while (names.find()) cast.put(new JSONObject().put("id", "legacy-cast-" + names.group(1)).put("name", names.group(2).trim().split("；外观：", 2)[0]));
     return new JSONObject().put("target", prompt.contains("扩写适合儿童观看") ? "kids" : "director")
         .put("premise", match(prompt, "(?:^|\\n)故事创意[：:][ \\t]*([\\s\\S]*?)(?=\\n(?:风格|参考角色|仅输出)|\\z)", prompt))
         .put("style", match(prompt, "(?:^|\\n)风格[：:][ \\t]*([\\s\\S]*?)(?=\\n(?:参考角色|仅输出)|\\z)", ""))
@@ -109,6 +136,10 @@ final class WorkflowHistory {
     t.maxTokens = wd.optInt("maxTokens", spec.optInt("max_tokens", 2048));
     t.restoredModel = true;
     t.thinking = wd.optBoolean("thinking", spec.optBoolean("enable_thinking"));
+    t.systemPrompt = wd.optString("systemPrompt", wd.optString("system",
+        retry.optString("instructions", spec.optString("system_prompt", ""))));
+    t.twoStage = wd.optBoolean("twoStage", true);
+    t.showSystem = !t.systemPrompt.isBlank();
   }
   private static void video(WorkflowDrafts.Video v, JSONObject wd, JSONObject spec, JSONObject body) {
     JSONObject upscale = object(body, "upscale");
@@ -189,8 +220,15 @@ final class WorkflowHistory {
         }
       }
       if (image == null) {
-        if (item.has("slot"))
-          image = staged.references().get(object(object(retry, "fileSlots"), item.optString("slot")).optString("filename"));
+        if (item.has("slot")) {
+          String slot = item.optString("slot");
+          image = staged.references().get(object(object(retry, "fileSlots"), slot).optString("filename"));
+          if (image == null) for (JSONObject ref : objects(retry.optJSONArray("references"))) {
+            if (slot.equals(ref.optString("name"))) {
+              image = staged.references().get(ref.optString("filename")); break;
+            }
+          }
+        }
         if (image == null && extra.has("draftSlot"))
           image = staged.draftReferences().get(object(object(retry, "draftReferences"), extra.optString("draftSlot")).optString("filename"));
       }
@@ -202,6 +240,11 @@ final class WorkflowHistory {
   private static void kidsCast(WorkflowDrafts.Kids k, List<DirectorCharacter> cast) {
     k.temporary.clear(); k.temporary.addAll(cast); k.selectedIds.clear();
     for (DirectorCharacter c : cast) k.selectedIds.add(c.id());
+  }
+  private static void descriptions(Map<String,String> target, JSONObject wd) {
+    target.clear();
+    JSONObject desc = object(wd, "descriptions");
+    for (Iterator<String> it = desc.keys(); it.hasNext();) { String id = it.next(); target.put(id, desc.optString(id)); }
   }
   static boolean isWorkflow(PrismApp.Job j) {
     JSONObject retry = j.retrySpec == null ? new JSONObject() : j.retrySpec;
@@ -257,7 +300,7 @@ final class WorkflowHistory {
         k.upscaleMode = wd.optString("imageUpscaleMode", upscale.optString("mode", "restore"));
         return true;
       }
-      boolean script = "script".equals(tab) || label.contains("剧本");
+      boolean script = "script".equals(tab) || tab.isBlank() && label.contains("剧本");
       boolean expansion = (j.usesCodex() || j.usesLlm()) && ("story".equals(kidsTab) || label.contains("故事扩展") || label.contains("扩展剧情"));
       if (script || expansion) {
         JSONObject legacy = legacy(prompt);
@@ -265,21 +308,23 @@ final class WorkflowHistory {
         List<DirectorCharacter> chars = restoreCast(d, retry, hasCast ? wd.optJSONArray("cast") : legacy.optJSONArray("cast"), null, staged, !hasCast);
         String premise = wd.optString("premise", legacy.optString("premise"));
         int seconds = wd.optInt("seconds", legacy.optInt("seconds", 10));
-        String raw = "completed".equals(j.status) ? j.result.optString("text") : "";
+        String raw = "completed".equals(j.status) && !"剧本规划".equals(label) ? j.result.optString("text") : "";
+        JSONObject savedOutline = wd.optJSONObject("outline");
+        ScriptOutline outline = savedOutline == null ? null : parseScriptOutline(savedOutline.optString("raw"));
         if (script) {
           d.tab = "script"; WorkflowDrafts.Script s = d.script;
           s.target = wd.optString("target", legacy.optString("target")); s.premise = premise;
           s.style = wd.optString("style", legacy.optString("style")); s.seconds = seconds;
           s.shotCount = wd.optInt("count", legacy.optInt("count")); text(s.text, wd, j, retry, spec, catalog);
-          s.characters.clear(); s.characters.addAll(chars); s.descriptions.clear();
-          JSONObject desc = object(wd, "descriptions");
-          for (Iterator<String> it = desc.keys(); it.hasNext();) { String id = it.next(); s.descriptions.put(id, desc.optString(id)); }
-          s.raw = raw; s.parsed = raw.isBlank() ? null : parseGeneratedScript(raw, chars, seconds);
-          s.generatedCharacters = List.copyOf(chars); s.generatedPremise = premise; s.generatedSeconds = seconds;
+          s.characters.clear(); s.characters.addAll(chars); descriptions(s.descriptions, wd);
+          s.raw = raw; s.parsed = raw.isBlank() ? null : parseGeneratedScript(raw, chars, seconds, outline);
+          s.generatedCharacters = List.copyOf(chars); s.generatedDescriptions = Map.copyOf(s.descriptions);
+          s.generatedPremise = premise; s.generatedSeconds = seconds;
         } else {
           d.tab = "kids"; k.tab = "story"; k.premise = premise; k.seconds = seconds; k.shotCount = wd.optInt("count",legacy.optInt("count",0)); k.expandStory = true;
           text(k.text, wd, j, retry, spec, catalog); video(k.video, wd, spec, body); kidsCast(k, chars);
-          k.shots.clear(); if (!raw.isBlank()) k.shots.addAll(parseGeneratedScript(raw, chars, seconds).shots());
+          descriptions(k.descriptions, wd); k.clearShots();
+          if (!raw.isBlank()) { k.parsed = parseGeneratedScript(raw, chars, seconds, outline); k.shots.addAll(k.parsed.shots()); }
         }
         return true;
       }
@@ -303,13 +348,14 @@ final class WorkflowHistory {
         }
         if (shots.isEmpty()) shots.add(new DirectorShot(prompt, 124, List.of()));
         if (kids) {
-          k.tab = "story"; kidsCast(k, chars); k.shots.clear(); k.shots.addAll(shots);
+          k.tab = "story"; kidsCast(k, chars); descriptions(k.descriptions, wd); k.clearShots(); k.shots.addAll(shots);
           k.premise = wd.optString("premise", prompt); k.seconds = wd.optInt("seconds", Math.max(1, Math.round(totalFrames(shots)/24f))); k.shotCount = wd.optInt("count",0);
           k.expandStory = wd.optBoolean("expand", true);
           if (wd.has("text")) text(k.text, wd, j, retry, spec, catalog);
           else {
             k.text.engine = "codex"; k.text.profile = ""; k.text.codex.model = ""; k.text.codex.effort = null;
             k.text.codex.manual = false; k.text.maxTokens = 2048; k.text.thinking = false; k.text.restoredModel = false;
+            k.text.systemPrompt = ""; k.text.twoStage = true; k.text.showSystem = false;
           }
           video(k.video, wd, spec, body);
         } else {

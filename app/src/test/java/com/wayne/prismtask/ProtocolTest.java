@@ -195,6 +195,36 @@ public class ProtocolTest {
     assertFalse(request.has("quality"));
   }
 
+  @Test public void optionalInstructionsTrimAndPreserveBackwardCompatibility() throws Exception {
+    JSONArray images = new JSONArray().put(new JSONObject().put("name", "<Picture 1> Cat"));
+    for (boolean image : List.of(false, true)) {
+      JSONObject old = Protocol.request("story", "model", "high", images, image, "auto", "high");
+      JSONObject none = Protocol.request("story", "model", "high", images, image, "auto", "high", null);
+      assertEquals(old.toString(), none.toString());
+      assertFalse(old.has("instructions"));
+      assertFalse(Protocol.request("story", "model", null, null, image, "auto", "auto", " \n\t ").has("instructions"));
+      JSONObject next = Protocol.request("story", "model", "high", images, image, "auto", "high", "  场景连续。\n仅 JSON。  ");
+      assertEquals("场景连续。\n仅 JSON。", next.getString("instructions"));
+      assertEquals("<Picture 1> Cat", next.getJSONArray("images").getJSONObject(0).getString("name"));
+      assertEquals(image, next.has("count"));
+    }
+    String limit = "镜".repeat(20000);
+    assertEquals(limit, Protocol.request("story", "model", null, null, false, "auto", "auto", " "+limit+" ").getString("instructions"));
+    assertThrows(IllegalArgumentException.class,
+        () -> Protocol.request("story", "model", null, null, false, "auto", "auto", limit+"镜"));
+  }
+
+  @Test public void replaySnapshotKeepsPromptAndImagesWhileRedactingCredentials() throws Exception {
+    JSONObject input = new JSONObject().put("instructions", "系统提示词")
+        .put("references", new JSONArray().put(new JSONObject().put("name", "<Picture 1> Cat")))
+        .put("workflowDraft", new JSONObject().put("text", new JSONObject().put("systemPrompt", "private-fixture-token").put("twoStage", false)));
+    JSONObject snapshot = MediaProtocol.replaySnapshot(input, List.of("private-fixture-token"));
+    assertEquals("系统提示词", snapshot.getString("instructions"));
+    assertEquals("<Picture 1> Cat", snapshot.getJSONArray("references").getJSONObject(0).getString("name"));
+    assertFalse(snapshot.toString().contains("private-fixture-token"));
+    assertFalse(snapshot.getJSONObject("workflowDraft").getJSONObject("text").getBoolean("twoStage"));
+  }
+
   @Test
   public void terminalStates() {
     for (String s : List.of("completed", "failed", "cancelled", "needs_input"))

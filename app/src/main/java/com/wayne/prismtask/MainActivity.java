@@ -629,6 +629,12 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
     gap(composer, 8);
     ui.voice(composer,input);
     gap(composer,8);
+    ui.button(composer, app.showInstructions ? "收起系统提示词 / instructions" : "系统提示词 / instructions +", () -> {
+      app.showInstructions = !app.showInstructions; renderPreservingScroll();
+    });
+    if (app.showInstructions) ui.edit(composer, UiKit.safe(app.instructions), "系统提示词（可选）", true,
+        v -> app.instructions = v).setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(20000)});
+    gap(composer,8);
     attachments(composer);
     if (app.mode.equals("image")) {
       gap(composer, 18);
@@ -1593,6 +1599,7 @@ public final class MainActivity extends ComponentActivity implements PrismApp.Li
       app.mode = retry.optString("mode", j.mode); app.prompt = retry.optString("prompt", j.prompt);
       app.model = retry.optString("model", j.model); app.manual = WorkflowHistory.manual(app.catalog, app.model); app.effort = retry.optString("effort", j.effort);
       app.size = retry.optString("size", app.size); app.quality = retry.optString("quality", app.quality);
+      app.instructions = retry.optString("instructions", ""); app.showInstructions = !app.instructions.isBlank();
       app.restoreCodexInputs(j, restored -> {
         if (isDestroyed()) return;
         if (restored > 0) toast("已自动回填原素材与参数，确认后即可重新提交");

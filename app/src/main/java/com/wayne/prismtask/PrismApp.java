@@ -50,11 +50,12 @@ public final class PrismApp extends Application {
       model = "",
       effort,
       prompt = "",
+      instructions = "",
       mode = "text",
       quality = "auto",
       size = "1024x1024";
   public String notice = "", connectionError = "";
-  public boolean manual, preview, refreshing, submitting, importing, localCatalog;
+  public boolean manual, preview, refreshing, submitting, importing, localCatalog, showInstructions;
   public Protocol.Catalog catalog;
   long lastRefresh;
   volatile Job active;
@@ -504,6 +505,8 @@ public final class PrismApp extends Application {
       error("提示词过长，请缩短至 10 万字符以内");
       return;
     }
+    try { Protocol.normalizedInstructions(instructions); }
+    catch (IllegalArgumentException e) { error(e.getMessage()); return; }
     if (mode.equals("vision") && inputs.isEmpty()) {
       error("识图需要至少一张参考图片");
       return;
@@ -527,7 +530,7 @@ public final class PrismApp extends Application {
     job.status = "submitting";
     List<InputImage> images = List.copyOf(inputs);
     String imageSize = size, imageQuality = quality;
-    submitCodex(job, images, imageSize, imageQuality, null);
+    submitCodex(job, images, imageSize, imageQuality, null, null, instructions);
   }
 
   private void submitCodex(Job job, List<InputImage> images, String imageSize, String imageQuality,
@@ -536,6 +539,14 @@ public final class PrismApp extends Application {
   }
   private void submitCodex(Job job, List<InputImage> images, String imageSize, String imageQuality,
       ExtractCallback callback, WorkflowHistory.Snapshot workflow) {
+    submitCodex(job, images, imageSize, imageQuality, callback, workflow, null);
+  }
+  private void submitCodex(Job job, List<InputImage> images, String imageSize, String imageQuality,
+      ExtractCallback callback, WorkflowHistory.Snapshot workflow, String instructions) {
+    try { Protocol.normalizedInstructions(instructions); }
+    catch (IllegalArgumentException e) {
+      error(e.getMessage()); if (callback != null) callback.finished(null, e.getMessage()); return;
+    }
     beginUpload(job);
     io.execute(
         () -> {
@@ -551,7 +562,8 @@ public final class PrismApp extends Application {
                     null,
                     job.mode.equals("image"),
                     imageSize,
-                    imageQuality);
+                    imageQuality,
+                    instructions);
             List<Payload.Image> uploads = new ArrayList<>();
             JSONArray refs = new JSONArray();
             for (InputImage image : images) {
@@ -564,6 +576,7 @@ public final class PrismApp extends Application {
                 .put("mode", job.mode).put("prompt", job.prompt).put("model", job.model)
                 .put("effort", job.effort).put("size", imageSize).put("quality", imageQuality)
                 .put("references", refs);
+            if (body.has("instructions")) retry.put("instructions", body.getString("instructions"));
             saveWorkflowDraft(job, retry, workflow);
             job.retrySpec = MediaProtocol.replaySnapshot(retry, currentSecrets());
             Payload.write(payload, body, uploads);
@@ -835,7 +848,7 @@ public final class PrismApp extends Application {
             File f = retryFile(old, ref);
             images.add(new InputImage(f, ref.getString("name"), ref.getString("mime"), (int) f.length()));
           }
-          submitCodex(job, images, Protocol.nullable(spec, "size"), Protocol.nullable(spec, "quality"), null, retryWorkflow(old));
+          submitCodex(job, images, Protocol.nullable(spec, "size"), Protocol.nullable(spec, "quality"), null, retryWorkflow(old), Protocol.nullable(spec, "instructions"));
         }
         case "media" -> {
           String kind = spec.getString("kind");
@@ -1379,7 +1392,14 @@ public final class PrismApp extends Application {
    * On failure they receive null; the original job and error remain in history. */
   public void submitWorkflowCodexText(String subTaskLabel, String prompt, String modelId, String effort,
       WorkflowHistory.Snapshot workflow, java.util.function.Consumer<Job> onComplete) {
-    submitWorkflowCodex(subTaskLabel, prompt, modelId, effort, "text", null, null, List.of(), workflow, onComplete);
+    submitWorkflowCodexText(subTaskLabel, prompt, modelId, effort, null, List.of(), workflow, onComplete);
+  }
+
+  public void submitWorkflowCodexText(String subTaskLabel, String prompt, String modelId, String effort,
+      String instructions, List<InputImage> images, WorkflowHistory.Snapshot workflow,
+      java.util.function.Consumer<Job> onComplete) {
+    submitWorkflowCodex(subTaskLabel, prompt, modelId, effort, "text", null, null,
+        images == null ? List.of() : List.copyOf(images), workflow, onComplete, instructions);
   }
 
   public void submitWorkflowCodexImage(String subTaskLabel, String prompt, String modelId, String effort,
@@ -1443,6 +1463,11 @@ public final class PrismApp extends Application {
 
   private void submitWorkflowCodex(String label, String prompt, String modelId, String effort, String mode,
       String size, String quality, List<InputImage> images, WorkflowHistory.Snapshot workflow, java.util.function.Consumer<Job> complete) {
+    submitWorkflowCodex(label, prompt, modelId, effort, mode, size, quality, images, workflow, complete, null);
+  }
+  private void submitWorkflowCodex(String label, String prompt, String modelId, String effort, String mode,
+      String size, String quality, List<InputImage> images, WorkflowHistory.Snapshot workflow,
+      java.util.function.Consumer<Job> complete, String instructions) {
     if (preview || loadingHistory || submitting || workflowCompleting() || active != null ||
         !hasToken() || modelId == null || modelId.isBlank() || prompt == null || prompt.isBlank() || prompt.length() > 100000) {
       error("请检查连接、模型和提示词，并等待当前任务结束");
@@ -1453,7 +1478,7 @@ public final class PrismApp extends Application {
     job.engine = "workflow"; job.kind = "codex"; job.task = label; job.credentialSlot = "codex";
     job.base = base; job.mode = mode; job.prompt = prompt; job.model = modelId; job.effort = effort;
     job.created = System.currentTimeMillis(); job.status = "submitting";
-    submitCodex(job, images, size, quality, workflowCallback(complete), workflow);
+    submitCodex(job, images, size, quality, workflowCallback(complete), workflow, instructions);
   }
 
   private ExtractCallback workflowCallback(java.util.function.Consumer<Job> complete) {

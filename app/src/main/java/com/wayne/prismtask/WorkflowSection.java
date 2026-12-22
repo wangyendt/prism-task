@@ -8,6 +8,7 @@ import android.widget.*;
 import java.io.*;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import org.json.*;
 
@@ -31,8 +32,45 @@ final class WorkflowSection {
   private void gap(LinearLayout c) { a.gap(c, 10); }
   private void prompt(LinearLayout c, String hint, Supplier<String> get, Consumer<String> set) {
     EditText edit = ui.edit(c, UiKit.safe(get.get()), hint, true, set);
+    promptVoice(c, edit, get, set);
+  }
+  private void promptVoice(LinearLayout c, EditText edit, Supplier<String> get, Consumer<String> set) {
     gap(c);
     ui.button(c, "🎙 语音转文字", () -> a.voice.open(edit, new WorkflowDrafts.Dictation(get, set)));
+  }
+  private Runnable premisePrompt(LinearLayout c, String hint, Supplier<String> get, Consumer<String> set,
+      List<DirectorCharacter> characters) {
+    EditText edit = ui.edit(c, UiKit.safe(get.get()), hint, true, set);
+    Runnable refreshNames = () -> {};
+    if (!characters.isEmpty()) {
+      HorizontalScrollView strip = new HorizontalScrollView(a);
+      strip.setHorizontalScrollBarEnabled(false);
+      LinearLayout names = a.horizontal();
+      strip.addView(names);
+      c.addView(strip, new LinearLayout.LayoutParams(-1, -2));
+      refreshNames = () -> {
+        names.removeAllViews();
+        List<String> labels = castNames(characters);
+        strip.setVisibility(labels.isEmpty() ? android.view.View.GONE : android.view.View.VISIBLE);
+        for (String name : labels) {
+          TextView chip = a.pill("+ " + name, false, () -> {
+            CastNameInsertion insertion = castNameInsertion(edit.getText().toString(), name,
+                edit.hasFocus(), edit.getSelectionStart(), edit.getSelectionEnd());
+            edit.getText().replace(insertion.start(), insertion.end(), insertion.text());
+            edit.setSelection(insertion.start() + insertion.text().length());
+          });
+          chip.setMinimumHeight(a.dp(34));
+          chip.setPadding(a.dp(10), a.dp(5), a.dp(10), a.dp(5));
+          chip.setSingleLine(true);
+          LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
+          if (names.getChildCount() > 0) params.leftMargin = a.dp(6);
+          names.addView(chip, params);
+        }
+      };
+      refreshNames.run();
+    }
+    promptVoice(c, edit, get, set);
+    return refreshNames;
   }
   private void btn(LinearLayout c, String label, Runnable action) { gap(c); ui.button(c, label, action); }
   private void submit(String label, Runnable action) {
@@ -51,6 +89,11 @@ final class WorkflowSection {
         new String[]{"导演模式","小朋友模式","剧本生成"}, d().tab, this::switchTo);
     if (app().preview) a.hint(a.content, "界面预览：请连接服务并退出预览后生成。", CORAL);
     if (busy()) a.hint(a.content, "正在准备素材或处理工作流，请稍候。", MINT);
+    WorkflowDrafts.ScriptRun run = d().scriptRun;
+    if (run != null) {
+      a.hint(a.content, run.stopped ? "已停止后续生成，等待当前任务结束…" : run.stage + " · 可在任务页查看进度或取消当前任务", MINT);
+      if (!run.stopped) btn(a.content, "停止后续生成", () -> { run.stopped = true; refresh(); });
+    }
     // Fresh Director drafts do not need the Kids library. Keep resolving links
     // when restoring or transferring an existing library-backed cast.
     boolean needsLibrary = switch (d().tab) {
@@ -118,27 +161,49 @@ final class WorkflowSection {
       model.model = v.trim(); model.manual = true; model.effort = null; refresh();
     });
   }
-  private void textEngine(LinearLayout c, WorkflowDrafts.TextEngine text) {
+  private void textEngine(LinearLayout c, WorkflowDrafts.TextEngine text, String kind) {
     ui.segmented(c, new String[]{"codex","llm"}, new String[]{"CodexTask","本地模型"},
         text.engine, v -> { text.engine = v; refresh(); });
     gap(c);
-    if ("codex".equals(text.engine)) { codex(c, text.codex); return; }
-    List<MediaProtocol.LlmModel> ready = app().llmCatalog == null ? List.of() :
-        app().llmCatalog.models().stream().filter(m -> m.ready() && m.runnable()).toList();
-    if (!text.restoredModel || text.profile.isBlank()) text.profile = MediaProtocol.selectLlmModel(app().llmCatalog, text.profile);
-    if (!text.profile.isBlank() && ready.stream().noneMatch(m -> m.id().equals(text.profile))) a.hint(c, "原模型尚未就绪：" + UiKit.safe(text.profile), CORAL);
-    if (ready.isEmpty()) a.hint(c, "尚无已就绪模型，请配置本地模型连接并刷新。", CORAL);
+    if ("codex".equals(text.engine)) codex(c, text.codex);
     else {
-      choose(c, ready.stream().map(MediaProtocol.LlmModel::id).toArray(String[]::new),
-          ready.stream().map(m -> UiKit.safe(m.id()) + " · " + MediaProtocol.gpuLabel(m)).toArray(String[]::new), text.profile, v -> text.profile = v);
+      List<MediaProtocol.LlmModel> ready = app().llmCatalog == null ? List.of() :
+          app().llmCatalog.models().stream().filter(m -> m.ready() && m.runnable()).toList();
+      if (!text.restoredModel || text.profile.isBlank()) text.profile = MediaProtocol.selectLlmModel(app().llmCatalog, text.profile);
+      if (!text.profile.isBlank() && ready.stream().noneMatch(m -> m.id().equals(text.profile))) a.hint(c, "原模型尚未就绪：" + UiKit.safe(text.profile), CORAL);
+      if (ready.isEmpty()) a.hint(c, "尚无已就绪模型，请配置本地模型连接并刷新。", CORAL);
+      else {
+        choose(c, ready.stream().map(MediaProtocol.LlmModel::id).toArray(String[]::new),
+            ready.stream().map(m -> UiKit.safe(m.id()) + " · " + MediaProtocol.gpuLabel(m)).toArray(String[]::new), text.profile, v -> text.profile = v);
+      }
+      btn(c, app().refreshingLlm ? "正在刷新…" : "刷新本地模型", () -> app().refreshLlmModels(true));
+      gap(c);
+      a.eyebrow(c, "MAX TOKENS / 生成长度");
+      choices(c, new String[]{"512","1024","2048","4096","8192","16384"}, "" + text.maxTokens, v -> text.maxTokens = Integer.parseInt(v));
+      ui.check(c, "深度思考", text.thinking, v -> text.thinking = v);
     }
-    btn(c, app().refreshingLlm ? "正在刷新…" : "刷新本地模型", () -> app().refreshLlmModels(true));
-    gap(c);
-    a.eyebrow(c, "MAX TOKENS / 生成长度");
-    choices(c, new String[]{"512","1024","2048","4096","8192","16384"}, "" + text.maxTokens, v -> text.maxTokens = Integer.parseInt(v));
-    ui.check(c, "深度思考", text.thinking, v -> text.thinking = v);
+    btn(c, text.showSystem ? "收起系统提示词" : "系统提示词（默认使用内置专业版）+", () -> {
+      text.showSystem = !text.showSystem; refresh();
+    });
+    if (text.showSystem) {
+      ui.edit(c, UiKit.safe(text.systemPrompt), "自定义系统提示词（留空使用内置专业版）", true,
+          v -> text.systemPrompt = v).setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(20000)});
+      btn(c, "预览当前系统提示词", () -> UiKit.showModal(new AlertDialog.Builder(a)
+          .setTitle("当前系统提示词").setMessage(UiKit.safe(text.effectiveSystem(kind))).setPositiveButton("关闭", null)));
+      btn(c, "恢复内置默认", () -> { text.systemPrompt = ""; refresh(); });
+      if (!"ip".equals(kind)) a.hint(c, "两阶段模式的规划使用内置大纲提示词；自定义提示词作用于最终分镜。", MUTED);
+    }
+  }
+  private void twoStageControls(LinearLayout c, WorkflowDrafts.TextEngine text, int seconds, int count) {
+    ui.check(c, "长剧本两阶段连贯规划（先圣经大纲再分镜）", text.twoStage, v -> { text.twoStage = v; refresh(); });
+    boolean longScript = shouldUseTwoStage(seconds, count);
+    a.hint(c, "当前共 " + planShotFrames(seconds, count).size() + " 镜 · " +
+        (longScript && text.twoStage ? "将先规划全局圣经与分幕大纲，再展开逐镜分镜" :
+            longScript ? "直接生成逐镜分镜" : "短剧本直接生成（≥60 秒或 ≥8 镜时自动两阶段）"), MUTED);
   }
   private boolean validText(WorkflowDrafts.TextEngine text) {
+    try { Protocol.normalizedInstructions(text.systemPrompt); }
+    catch (IllegalArgumentException e) { warn(e.getMessage()); return false; }
     if ("codex".equals(text.engine)) {
       String invalid = Protocol.selectionError(app().catalog, text.codex.model, text.codex.effort, text.codex.manual);
       if (invalid != null) { warn(invalid); return false; }
@@ -156,17 +221,152 @@ final class WorkflowSection {
     }
     return true;
   }
-  private void generateText(String label, String prompt, WorkflowDrafts.TextEngine config, WorkflowHistory.Snapshot draft, Consumer<PrismApp.Job> done) {
+  /** Keep both text engines on the same task-specific system prompt. Only Codex accepts images. */
+  private void submitText(String label, String prompt, String system, WorkflowDrafts.TextEngine config,
+      WorkflowHistory.Snapshot draft, List<PrismApp.InputImage> images, Consumer<PrismApp.Job> done) {
+    if ("codex".equals(config.engine))
+      app().submitWorkflowCodexText(label, prompt, config.codex.model, config.codex.effort, system, images, draft, done);
+    else app().submitWorkflowLocalLlm(label, config.profile, prompt, config.maxTokens, system, config.thinking, draft, done);
+  }
+  private static boolean validTextResult(PrismApp.Job job) {
+    return job != null && "completed".equals(job.status) && !job.result.optString("text").isBlank();
+  }
+  private void generateText(String label, String prompt, String kind, WorkflowDrafts.TextEngine config,
+      WorkflowHistory.Snapshot draft, Consumer<PrismApp.Job> done) {
+    WorkflowDrafts.TextEngine snapshot = config.copy();
     d().working = true; refresh();
-    Consumer<PrismApp.Job> completion = job -> {
+    submitText(label, prompt, snapshot.effectiveSystem(kind), snapshot, draft, List.of(), job -> {
       d().working = false;
-      if (job == null) warn("文字生成未完成，可在任务页查看状态");
+      if (!validTextResult(job)) warn("文字生成未完成，可在任务页查看状态");
       else done.accept(job);
       refresh();
-    };
-    if ("codex".equals(config.engine)) app().submitWorkflowCodexText(label, prompt, config.codex.model, config.codex.effort, draft, completion);
-    else app().submitWorkflowLocalLlm(label, config.profile, prompt, config.maxTokens,
-        "仅返回用户要求的 JSON，不添加其他格式或说明。", config.thinking, draft, completion);
+    });
+  }
+
+  /** A frozen composer input keeps the reference numbering and prose stable across both jobs. */
+  private record ScriptInput(String premise, String style, boolean kids, int seconds, int count,
+      List<DirectorCharacter> characters, Map<String,String> descriptions) {
+    ScriptInput { characters = List.copyOf(characters); descriptions = Map.copyOf(descriptions); }
+    String kind() { return kids ? "kids" : "director"; }
+    String prompt(ScriptOutline outline) {
+      if (outline != null) return buildScriptFromOutlinePrompt(premise, characters, seconds, count, style, kids, descriptions, outline);
+      return kids ? buildKidsExpansionPrompt(premise, characters, seconds, count, style, descriptions)
+          : buildDirectorScriptPrompt(premise, characters, seconds, count, style, descriptions);
+    }
+    String outlinePrompt() {
+      return buildScriptOutlinePrompt(premise, characters, seconds, count, style, kids, descriptions);
+    }
+  }
+  private Map<String,String> appearanceDescriptions(List<DirectorCharacter> characters, Map<String,String> custom) {
+    Map<String,String> descriptions = new LinkedHashMap<>();
+    for (DirectorCharacter c : characters) {
+      String value = custom.getOrDefault(c.id(), "");
+      if (value.isBlank() && c.libraryId() != null)
+        value = d().libraryEntries.stream().filter(item -> item.id().equals(c.libraryId()))
+            .map(CharacterLibrary.Character::prompt).filter(Objects::nonNull).findFirst().orElse("");
+      if (!value.isBlank()) descriptions.put(c.id(), value);
+    }
+    return descriptions;
+  }
+  private ScriptInput scriptInput(WorkflowDrafts.Script s) {
+    return new ScriptInput(s.premise, s.style, "kids".equals(s.target), s.seconds, s.shotCount,
+        s.characters, appearanceDescriptions(s.characters, s.descriptions));
+  }
+  private ScriptInput storyInput(WorkflowDrafts.Kids k) {
+    List<DirectorCharacter> chars = storyCharacters(k);
+    return new ScriptInput(k.premise, "温暖的儿童动画", true, k.seconds, k.shotCount,
+        chars, appearanceDescriptions(chars, k.descriptions));
+  }
+  private void finishScriptRun(WorkflowDrafts.ScriptRun run, List<File> temp, String message) {
+    temp.forEach(File::delete);
+    if (d().scriptRun != run) return;
+    d().scriptRun = null; d().working = false;
+    if (message != null) warn(message);
+    refresh();
+  }
+  private boolean continueScriptRun(WorkflowDrafts.ScriptRun run, List<File> temp, Supplier<Boolean> current) {
+    if (run.stopped || d().scriptRun != run) {
+      finishScriptRun(run, temp, "已停止后续生成，当前任务结果保留在历史中"); return false;
+    }
+    if (!current.get()) {
+      finishScriptRun(run, temp, "创作草稿已修改，本次结果保留在任务历史中"); return false;
+    }
+    return true;
+  }
+  private void generateScriptWorkflow(String label, ScriptInput input, WorkflowDrafts.TextEngine text,
+      WorkflowHistory.Snapshot originalDraft, Supplier<Boolean> current, BiConsumer<String,ParsedScript> completed) {
+    if (input.characters().size() > 8 || input.characters().stream().anyMatch(c -> c.name().isBlank())) {
+      warn("请填写参考角色名称，最多八个参考槽位"); return;
+    }
+    WorkflowDrafts.TextEngine config = text.copy();
+    WorkflowDrafts.ScriptRun run = new WorkflowDrafts.ScriptRun();
+    d().scriptRun = run; d().working = true; refresh();
+    // Prepare once, and reuse the same prepared files for both stages. Local LLM
+    // never receives attachments; its draft-only originals are retained locally.
+    if (!"codex".equals(config.engine) || input.characters().stream().noneMatch(c -> c.image() != null)) {
+      startScriptStages(label, input, config, originalDraft, current, completed, run, List.of(), List.of()); return;
+    }
+    PrismApp app = app();
+    String endpoint = app.base;
+    app.io.execute(() -> {
+      List<File> temp = new ArrayList<>();
+      List<PrismApp.InputImage> images = new ArrayList<>();
+      try {
+        for (int i = 0; i < input.characters().size(); i++) {
+          DirectorCharacter c = input.characters().get(i);
+          if (c.image() == null) continue;
+          File dest = File.createTempFile("script-reference-", ".jpg", app.getCacheDir()); temp.add(dest);
+          MediaProcessor.prepareImageForMedia(app, c.image(), MediaProcessor.MEDIA_PIXELS, MediaProcessor.MEDIA_EDGE, dest);
+          if (dest.length() > 5L * 1024 * 1024)
+            MediaProcessor.prepareImageForMedia(app, c.image(), 1_000_000, 1536, dest);
+          if (dest.length() <= 0 || dest.length() > 5L * 1024 * 1024) throw new IOException("参考图片尺寸超限");
+          images.add(new PrismApp.InputImage(dest, scriptReferenceName(i + 1, c.name()), "image/jpeg", (int)dest.length()));
+        }
+        WorkflowHistory.Snapshot draft = WorkflowHistory.grounded(originalDraft, images);
+        app.main.post(() -> {
+          if (!Objects.equals(endpoint, app.base)) {
+            finishScriptRun(run, temp, "连接设置已变化，请重新提交"); return;
+          }
+          startScriptStages(label, input, config, draft, current, completed, run, temp, images);
+        });
+      } catch (Exception e) {
+        app.main.post(() -> finishScriptRun(run, temp, "角色参考图片准备失败，请检查图片与存储空间"));
+      }
+    });
+  }
+  private void startScriptStages(String label, ScriptInput input, WorkflowDrafts.TextEngine config,
+      WorkflowHistory.Snapshot draft, Supplier<Boolean> current, BiConsumer<String,ParsedScript> completed,
+      WorkflowDrafts.ScriptRun run, List<File> temp, List<PrismApp.InputImage> images) {
+    if (!continueScriptRun(run, temp, current)) return;
+    if (!config.twoStage || !shouldUseTwoStage(input.seconds(), input.count())) {
+      expandScriptStage(label, input, config, draft, current, completed, run, temp, images, null); return;
+    }
+    run.stage = "阶段 1 / 2 · 剧本规划"; refresh();
+    submitText("剧本规划", input.outlinePrompt(), scriptOutlineSystemPrompt(), config, draft, images, job -> {
+      if (!continueScriptRun(run, temp, current)) return;
+      if (!validTextResult(job)) { finishScriptRun(run, temp, "剧本规划未完成，可在任务页查看状态"); return; }
+      ScriptOutline outline = parseScriptOutline(job.result.optString("text"));
+      try {
+        expandScriptStage(label, input, config, WorkflowHistory.withOutline(draft, outline),
+            current, completed, run, temp, images, outline);
+      } catch (JSONException e) { finishScriptRun(run, temp, "剧本规划草稿整理失败"); }
+    });
+  }
+  private void expandScriptStage(String label, ScriptInput input, WorkflowDrafts.TextEngine config,
+      WorkflowHistory.Snapshot draft, Supplier<Boolean> current, BiConsumer<String,ParsedScript> completed,
+      WorkflowDrafts.ScriptRun run, List<File> temp, List<PrismApp.InputImage> images, ScriptOutline outline) {
+    if (!continueScriptRun(run, temp, current)) return;
+    run.stage = outline == null ? label : "阶段 2 / 2 · " + label; refresh();
+    submitText(label, input.prompt(outline), config.effectiveSystem(input.kind()), config, draft, images, job -> {
+      if (!continueScriptRun(run, temp, current)) return;
+      if (!validTextResult(job)) { finishScriptRun(run, temp, label + "未完成，可在任务页查看状态"); return; }
+      String raw = WorkflowProtocol.safe(job.result.optString("text"));
+      ParsedScript parsed = parseGeneratedScript(raw, input.characters(), input.seconds(), outline);
+      if (parsed.shots().isEmpty()) { finishScriptRun(run, temp, "未生成有效分镜，请查看任务结果"); return; }
+      // Release the workflow lock before auto-chaining into Kids video.
+      finishScriptRun(run, temp, null);
+      completed.accept(raw, parsed); refresh();
+    });
   }
   private void duration(LinearLayout c, int seconds, Consumer<Integer> set) {
     a.eyebrow(c, "DURATION / 目标时长");
@@ -228,11 +428,11 @@ final class WorkflowSection {
     WorkflowDrafts.Director director = d().director;
     LinearLayout chars = card("CAST / 角色列表 · 0–8 位");
     a.hint(chars, "无参考角色时使用纯文生视频；有参考图时可逐镜选择出场角色。", MUTED);
-    characterCards(chars, director.characters, director.shots, true);
+    characterCards(chars, director.characters, director.shots, true, () -> {});
     btn(chars, "批量导入角色图片", () -> addImageCharacter(director.characters, false));
     btn(chars, "实时拍照", () -> addImageCharacter(director.characters, true));
     LinearLayout scenes = card("STORYBOARD / 分镜剧本编辑 · 1–120 镜");
-    shotCards(scenes, director.shots, director.characters);
+    shotCards(scenes, director.shots, director.characters, () -> {});
     btn(scenes, "＋ 添加镜头", () -> addShot(director.shots));
     btn(scenes, "去剧本生成自动编写", () -> {
       d().script.target = "director";
@@ -252,7 +452,8 @@ final class WorkflowSection {
       submitVideo("导演视频", director.characters, director.shots, director, seed);
     });
   }
-  private void characterCards(LinearLayout c, List<DirectorCharacter> characters, List<DirectorShot> shots, boolean editImage) {
+  private void characterCards(LinearLayout c, List<DirectorCharacter> characters, List<DirectorShot> shots, boolean editImage,
+      Runnable onNameChange) {
     for (int i = 0; i < characters.size(); i++) {
       DirectorCharacter character = characters.get(i);
       int index = i;
@@ -263,6 +464,7 @@ final class WorkflowSection {
       ui.edit(c, UiKit.safe(character.name()), "角色名称", false, v -> {
         DirectorCharacter current = characters.get(index);
         characters.set(index, new DirectorCharacter(current.id(), v, current.image(), current.libraryId()));
+        onNameChange.run();
       });
       if (editImage) btn(c, "替换图片", () -> imageSource(file -> {
         int current = indexOf(characters, character.id());
@@ -278,7 +480,7 @@ final class WorkflowSection {
         if (shots != null) for (int j = 0; j < shots.size(); j++) {
           DirectorShot s = shots.get(j);
           List<String> ids = s.characterIds().stream().filter(id -> !id.equals(character.id())).toList();
-          shots.set(j, new DirectorShot(remapPictures(s.prompt(), before, characters), s.frames(), ids));
+          shots.set(j, new DirectorShot(remapPictures(s.prompt(), before, characters), s.frames(), ids, s.transition()));
         }
         refresh();
       });
@@ -312,7 +514,8 @@ final class WorkflowSection {
     for (int i = 0; i < shots.size(); i++) if (shots.get(i) == target) return i;
     return -1;
   }
-  private void shotCards(LinearLayout c, List<DirectorShot> shots, List<DirectorCharacter> characters) {
+  private void shotCards(LinearLayout c, List<DirectorShot> shots, List<DirectorCharacter> characters,
+      Runnable onPromptChange) {
     int total = totalFrames(shots);
     TextView summary = a.text(String.format(Locale.ROOT, "共 %d 镜 · %,d / 14,400 帧（约 %d 分 %d 秒）",
         shots.size(), total, total / 1440, total / 24 % 60), 14, total > MAX_DIRECTOR_FRAMES ? CORAL : MINT, true);
@@ -320,7 +523,7 @@ final class WorkflowSection {
     for (int i = 0; i < shots.size(); i++) {
       int index = i;
       DirectorShot shot = shots.get(i);
-      gap(c); a.eyebrow(c, "SHOT " + (i + 1) + " / 镜头 " + (i + 1));
+      gap(c); a.eyebrow(c, "SHOT " + (i + 1) + " / 镜头 " + (i + 1) + transitionLabel(shot));
       // Keep the target bound to the current shot even if recording outlives this view.
       DirectorShot[] edited = {shot};
       TextView binding = a.text("", 12, 0xffffcf80, false);
@@ -336,16 +539,17 @@ final class WorkflowSection {
         int position = shotIndex(shots, edited[0]);
         if (position < 0) return;
         DirectorShot current = shots.get(position);
-        edited[0] = new DirectorShot(v, current.frames(), current.characterIds());
+        edited[0] = new DirectorShot(v, current.frames(), current.characterIds(), current.transition());
         shots.set(position, edited[0]);
         updateBinding.run();
+        onPromptChange.run();
       });
       List<String> frames = new ArrayList<>(List.of("39","56","73","90","124","175","243"));
       if (!frames.contains("" + shot.frames())) frames.add("" + shot.frames());
       gap(c);
       choices(c, frames.toArray(String[]::new), "" + shot.frames(), v -> {
         DirectorShot current = shots.get(index);
-        edited[0] = new DirectorShot(current.prompt(), Integer.parseInt(v), current.characterIds());
+        edited[0] = new DirectorShot(current.prompt(), Integer.parseInt(v), current.characterIds(), current.transition());
         shots.set(index, edited[0]);
       });
       if (!characters.isEmpty()) {
@@ -360,7 +564,7 @@ final class WorkflowSection {
             DirectorShot current = shots.get(index);
             Set<String> ids = new LinkedHashSet<>(current.characterIds());
             if (!ids.add(ch.id())) ids.remove(ch.id());
-            edited[0] = new DirectorShot(current.prompt(), current.frames(), List.copyOf(ids));
+            edited[0] = new DirectorShot(current.prompt(), current.frames(), List.copyOf(ids), current.transition());
             shots.set(index, edited[0]);
             refresh();
           });
@@ -381,7 +585,7 @@ final class WorkflowSection {
             Set<String> ids = new LinkedHashSet<>(current.characterIds()); ids.add(ch.id());
             String existing = current.prompt();
             edited[0] = new DirectorShot(existing + (existing.isEmpty() || Character.isWhitespace(existing.charAt(existing.length() - 1)) ? "" : " ") + tag,
-                current.frames(), List.copyOf(ids));
+                current.frames(), List.copyOf(ids), current.transition());
             shots.set(index, edited[0]); refresh();
           });
           LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
@@ -490,7 +694,7 @@ final class WorkflowSection {
         for (DirectorCharacter ch : d().kids.temporary) available.add(ch.id());
         if (d().kids.selectedIds.retainAll(available)) {
           // Selection changes invalidate the model's reference numbering.
-          d().kids.shots.clear();
+          d().kids.clearShots();
         }
         if (d().kids.group.isBlank()) d().kids.group = g.isEmpty() ? "" : g.get(0);
         if (d().kids.ipName.isBlank()) d().kids.ipName = d().kids.group;
@@ -579,7 +783,7 @@ final class WorkflowSection {
     gap(discovery); a.eyebrow(discovery, "生图形态");
     choose(discovery, new String[]{"single","turnaround","expressions"}, new String[]{"标准全身设定图","多角度三视图","多角度 + 多表情图鉴（推荐）"},
         k.sheetStyle, v -> k.sheetStyle = v);
-    gap(discovery); a.eyebrow(discovery, "角色发现引擎"); textEngine(discovery, k.discoverText);
+    gap(discovery); a.eyebrow(discovery, "角色发现引擎"); textEngine(discovery, k.discoverText, "ip");
     a.hint(discovery, "自动整理仅生成可编辑清单；一键批量生图使用下方图像引擎与超清设置。", MUTED);
     btn(discovery, "自动整理主要角色", () -> discoverIp(k, false));
     ui.submit(discovery, "一键整理并批量生图", () -> discoverIp(k, true), busy());
@@ -716,7 +920,7 @@ final class WorkflowSection {
     k.roster.add(new IpCandidate(UUID.randomUUID().toString(), "", "", "")); refresh();
   }
   private void discoverIp(WorkflowDrafts.Kids k, boolean auto) {
-    if (!canStart()) return;
+    if (!canStart() || !validText(k.discoverText)) return;
     String group = k.ipName.trim(), notes = k.ipNotes;
     if (group.isBlank()) { warn("请输入 IP 名称"); return; }
     WorkflowDrafts.ImageSettings settings = k.imageSettings();
@@ -724,7 +928,7 @@ final class WorkflowSection {
     WorkflowHistory.Snapshot draft;
     try { draft = WorkflowHistory.discovery(k); }
     catch (JSONException e) { warn("角色发现参数有误"); return; }
-    generateText("IP 角色发现", ipRosterPrompt(group, notes, k.ipCount), k.discoverText, draft, result -> {
+    generateText("IP 角色发现", ipRosterPrompt(group, notes, k.ipCount), "ip", k.discoverText, draft, result -> {
       IpRoster roster = parseIpRoster(result.result.optString("text"));
       if (roster.characters().isEmpty()) { warn("未发现有效角色，请调整要求后重试"); return; }
       k.ipName = group; k.rosterIp = group; k.rosterStyle = roster.style(); k.roster.clear(); k.roster.addAll(roster.characters());
@@ -879,7 +1083,7 @@ final class WorkflowSection {
         storyChoice(cast, k, ch.id(), ch.name(), ch.image());
         btn(cast, "补充 / 替换参考图", () -> imageSource(file -> {
           int index = indexOf(k.temporary, ch.id());
-          if (index >= 0) k.temporary.set(index, new DirectorCharacter(ch.id(), ch.name(), file, null));
+          if (index >= 0) { k.temporary.set(index, new DirectorCharacter(ch.id(), ch.name(), file, null)); k.clearShots(); }
           refresh();
         }));
       }
@@ -887,20 +1091,30 @@ final class WorkflowSection {
     if (d().libraryEntries.isEmpty() && k.temporary.isEmpty()) a.hint(cast, "可先在角色素材库中创建角色。", MUTED);
     a.hint(cast, "已选择 " + storyCharacters(k).size() + " 位角色", MINT);
     LinearLayout idea = card("STORY / 故事创意与时长");
-    prompt(idea, "例：汪汪队和小马宝莉一起去恐龙岛冒险，发现迷路的小三角龙…",
-        () -> k.premise, v -> k.premise = v);
+    premisePrompt(idea, "例：汪汪队和小马宝莉一起去恐龙岛冒险，发现迷路的小三角龙…",
+        () -> k.premise, v -> k.premise = v, storyCharacters(k));
     if (!k.shots.isEmpty()) a.hint(idea, "修改创意后，请重新生成扩展剧情以更新已有分镜。", MUTED);
-    gap(idea); duration(idea, k.seconds, v -> { if (k.seconds != v) { k.seconds = v; k.shots.clear(); if (v > 30) k.text.maxTokens = Math.max(k.text.maxTokens, v >= 180 ? 16384 : 8192); } });
-    shotCount(idea,k.shotCount,v->{if(k.shotCount!=v){k.shotCount=v;k.shots.clear();}});
+    gap(idea); duration(idea, k.seconds, v -> { if (k.seconds != v) { k.seconds = v; k.clearShots(); k.text.raiseScriptTokens(v, k.shotCount); } });
+    shotCount(idea,k.shotCount,v->{if(k.shotCount!=v){k.shotCount=v;k.clearShots();k.text.raiseScriptTokens(k.seconds,v);}});
     ui.check(idea, "自动扩展剧情", k.expandStory, v -> { k.expandStory = v; refresh(); });
     if (k.expandStory) {
       LinearLayout text = card("EXPAND / 剧情扩展引擎");
-      textEngine(text, k.text);
+      textEngine(text, k.text, "kids");
+      twoStageControls(text, k.text, k.seconds, k.shotCount);
       btn(text, "生成扩展剧情", () -> expand(k, false));
     }
     if (!k.shots.isEmpty()) {
       LinearLayout preview = card("PREVIEW / 可编辑分镜");
-      shotCards(preview, k.shots, storyCharacters(k));
+      TextView warning = a.text("", 12, CORAL, false);
+      warning.setLineSpacing(a.dp(5), 1);
+      Runnable refreshWarning = () -> {
+        String message = duplicateShotMessage(k.shots);
+        warning.setText(message);
+        warning.setVisibility(message.isEmpty() ? android.view.View.GONE : android.view.View.VISIBLE);
+      };
+      preview.addView(warning); refreshWarning.run();
+      if (k.parsed != null) scriptMetadata(preview, k.parsed);
+      shotCards(preview, k.shots, storyCharacters(k), refreshWarning);
       btn(preview, "＋ 添加镜头", () -> addShot(k.shots));
     }
     LinearLayout output = card("VIDEO / 视频设置与超清");
@@ -926,7 +1140,7 @@ final class WorkflowSection {
     ui.check(check, UiKit.safe(name), k.selectedIds.contains(id), selected -> {
       if (selected && k.selectedIds.size() >= 8) { warn("最多八位角色"); refresh(); return; }
       if (selected) k.selectedIds.add(id); else k.selectedIds.remove(id);
-      k.shots.clear(); refresh();
+      k.clearShots(); refresh();
     });
     c.addView(row);
   }
@@ -947,21 +1161,20 @@ final class WorkflowSection {
   private void expand(WorkflowDrafts.Kids k, boolean chain) {
     if (!canStart() || !validText(k.text)) return;
     if (k.premise.isBlank()) { warn("请先填写故事创意"); return; }
-    String premise = k.premise;
-    int seconds = k.seconds, count = k.shotCount;
-    List<DirectorCharacter> characters = storyCharacters(k);
+    k.text.raiseScriptTokens(k.seconds, k.shotCount);
+    ScriptInput input = storyInput(k);
+    List<DirectorShot> previousShots = List.copyOf(k.shots);
+    boolean expand = k.expandStory;
     WorkflowHistory.Snapshot draft;
-    try { draft = WorkflowHistory.kids(k, characters); } catch (JSONException e) { warn("故事草稿参数有误"); return; }
-    generateText("故事扩展", buildKidsExpansionPrompt(premise, characters, seconds, count, "温暖、明快的儿童动画"), k.text, draft, job -> {
-      ParsedScript parsed = parseGeneratedScript(job.result.optString("text", ""), characters, seconds);
-      if (parsed.shots().isEmpty()) { warn("未生成有效剧本，请查看原始任务结果"); return; }
-      if (!premise.equals(k.premise) || seconds != k.seconds || count != k.shotCount || !characters.equals(storyCharacters(k))) {
-        warn("故事草稿已更改；本次扩展结果保留在任务页"); return;
-      }
-      replace(k.shots, parsed.shots());
-      if (chain && k.expandStory) submitKidsVideo(k, characters, k.shots);
-      else warn("扩展剧本已填入，可编辑分镜或导入导演模式");
-    });
+    try { draft = WorkflowHistory.kids(k, input.characters(), input.descriptions()); }
+    catch (JSONException e) { warn("故事草稿参数有误"); return; }
+    generateScriptWorkflow("故事扩展", input, k.text, draft,
+        () -> input.equals(storyInput(k)) && previousShots.equals(k.shots) && expand == k.expandStory,
+        (raw, parsed) -> {
+          k.parsed = parsed; replace(k.shots, parsed.shots());
+          if (chain && k.expandStory) submitKidsVideo(k, input.characters(), k.shots);
+          else warn("扩展剧本已填入，可编辑分镜或导入导演模式");
+        });
   }
   private void script() {
     WorkflowDrafts.Script s = d().script;
@@ -969,7 +1182,8 @@ final class WorkflowSection {
     ui.segmented(mode, new String[]{"director","kids"}, new String[]{"通用导演剧本","小朋友扩展剧情"},
         s.target, v -> { s.target = v; refresh(); });
     LinearLayout cast = card("CAST / 出场角色");
-    characterCards(cast, s.characters, null, true);
+    Runnable[] refreshNames = {() -> {}};
+    characterCards(cast, s.characters, null, true, () -> refreshNames[0].run());
     for (DirectorCharacter ch : s.characters) if (ch.libraryId() == null) {
       gap(cast);
       ui.edit(cast, UiKit.safe(s.descriptions.getOrDefault(ch.id(), "")), UiKit.safe(ch.name()) + " · 外观描述", false,
@@ -986,45 +1200,82 @@ final class WorkflowSection {
       });
     });
     LinearLayout idea = card("IDEA / 创意、风格与节奏");
-    prompt(idea, "故事梗概 / 希望发生的情节", () -> s.premise, v -> s.premise = v);
+    refreshNames[0] = premisePrompt(idea, "故事梗概 / 希望发生的情节", () -> s.premise, v -> s.premise = v, s.characters);
     gap(idea); ui.edit(idea, UiKit.safe(s.style), "风格备注（可选）", true, v -> s.style = v);
-    gap(idea); duration(idea, s.seconds, v -> { s.seconds = v; if (v > 30) s.text.maxTokens = Math.max(s.text.maxTokens, v >= 180 ? 16384 : 8192); });
-    gap(idea); shotCount(idea,s.shotCount,v -> s.shotCount=v);
+    gap(idea); duration(idea, s.seconds, v -> { s.seconds = v; s.text.raiseScriptTokens(v, s.shotCount); });
+    gap(idea); shotCount(idea,s.shotCount,v -> { s.shotCount=v; s.text.raiseScriptTokens(s.seconds,v); });
+    twoStageControls(idea, s.text, s.seconds, s.shotCount);
     LinearLayout engine = card("ENGINE / 文字生成引擎");
-    textEngine(engine, s.text);
+    textEngine(engine, s.text, s.target);
     submit("生成详细剧本", () -> generateScript(s));
     if (s.parsed != null) scriptResult(s);
   }
   private void generateScript(WorkflowDrafts.Script s) {
     if (!canStart() || !validText(s.text)) return;
     if (s.premise.isBlank()) { warn("请填写故事创意"); return; }
-    List<DirectorCharacter> characters = List.copyOf(s.characters);
-    int seconds = s.seconds;
-    String premise = s.premise;
-    StringBuilder notes = new StringBuilder(s.style);
-    for (DirectorCharacter ch : characters) if (s.descriptions.containsKey(ch.id()))
-      notes.append("\n").append(ch.name()).append("：").append(s.descriptions.get(ch.id()));
-    String prompt = "kids".equals(s.target)
-        ? scriptPrompt("扩写适合儿童观看的温暖、生动、友善的动画故事，鼓励合作与友谊。", s.premise, characters, seconds, s.shotCount, notes.toString())
-        : buildDirectorScriptPrompt(s.premise, characters, seconds, s.shotCount, notes.toString());
+    s.text.raiseScriptTokens(s.seconds, s.shotCount);
+    ScriptInput input = scriptInput(s);
+    ParsedScript previous = s.parsed;
     WorkflowHistory.Snapshot draft;
-    try { draft = WorkflowHistory.script(s); } catch (JSONException e) { warn("剧本草稿参数有误"); return; }
-    generateText("剧本生成", prompt, s.text, draft, job -> {
-      s.raw = WorkflowProtocol.safe(job.result.optString("text", ""));
-      s.parsed = parseGeneratedScript(s.raw, characters, seconds);
-      s.generatedCharacters = characters;
-      s.generatedPremise = premise; s.generatedSeconds = seconds;
-      if (s.parsed.shots().isEmpty()) warn("未生成有效分镜，请查看原始文本");
-    });
+    try { draft = WorkflowHistory.script(s, input.descriptions()); }
+    catch (JSONException e) { warn("剧本草稿参数有误"); return; }
+    generateScriptWorkflow("剧本生成", input, s.text, draft,
+        () -> input.equals(scriptInput(s)) && s.parsed == previous,
+        (raw, parsed) -> {
+          s.raw = raw; s.parsed = parsed;
+          s.generatedCharacters = input.characters(); s.generatedDescriptions = input.descriptions();
+          s.generatedPremise = input.premise(); s.generatedSeconds = input.seconds();
+          warn("剧本已生成");
+        });
+  }
+  private static String transitionLabel(DirectorShot shot) {
+    return switch (shot.transition()) { case "continue" -> " · 连续"; case "cut" -> " · 切镜"; default -> ""; };
+  }
+  private void scriptMetadata(LinearLayout result, ParsedScript parsed) {
+    if (!parsed.bibleText().isBlank()) {
+      gap(result); a.eyebrow(result, "全局连续性圣经");
+      Map<String,String> labels = Map.of("setting", "场景布局", "lighting_palette", "光影色调",
+          "wardrobe_arc", "服装演变", "continuity_rules", "连续性约束");
+      try {
+        JSONObject bible = new JSONObject(parsed.bibleText());
+        for (Iterator<String> it = bible.keys(); it.hasNext();) {
+          String key = it.next();
+          a.hint(result, labels.getOrDefault(key, key), MINT);
+          result.addView(a.text(UiKit.safe(bible.optString(key)), 15, INK, false));
+        }
+      } catch (JSONException e) { result.addView(a.text(UiKit.safe(parsed.bibleText()), 15, INK, false)); }
+    }
+    if (!parsed.notes().isBlank()) {
+      gap(result); a.eyebrow(result, "剧本备注");
+      result.addView(a.text(UiKit.safe(parsed.notes()), 15, INK, false));
+    }
+    if (!parsed.assets().isEmpty()) {
+      gap(result); a.eyebrow(result, "建议补充的视觉参考图");
+      a.hint(result, "参考角色与场景、道具、造型共用最多 8 个槽位。", MUTED);
+      for (ScriptAsset asset : parsed.assets()) {
+        String type = switch (asset.type()) { case "scene" -> "场景"; case "prop" -> "道具"; case "wardrobe" -> "造型"; default -> asset.type(); };
+        gap(result); a.eyebrow(result, UiKit.safe(asset.name() + (type.isBlank() ? "" : " · " + type)));
+        result.addView(a.text(UiKit.safe(asset.prompt()), 15, INK, false));
+        if (!asset.shots().isEmpty()) a.hint(result, "适用镜头：" + asset.shots(), MUTED);
+        btn(result, "复制提示词", () -> {
+          ClipboardManager copy = (ClipboardManager)a.getSystemService(Context.CLIPBOARD_SERVICE);
+          copy.setPrimaryClip(ClipData.newPlainText("Prism 参考图", UiKit.safe(asset.prompt())));
+          a.toast("已复制参考图提示词");
+        });
+      }
+    }
   }
   private void scriptResult(WorkflowDrafts.Script s) {
     LinearLayout result = card("RESULT / 生成剧本");
     result.addView(a.text(s.parsed.title(), 22, INK, true));
     a.hint(result, (s.parsed.structured() ? "已解析结构化分镜" : "已按文本整理，请核对分镜") + " · "
         + totalFrames(s.parsed.shots()) + " 帧", MINT);
+    String warning = duplicateShotMessage(s.parsed.shots());
+    if (!warning.isEmpty()) a.hint(result, warning, CORAL);
+    scriptMetadata(result, s.parsed);
     for (int i = 0; i < s.parsed.shots().size(); i++) {
       DirectorShot shot = s.parsed.shots().get(i);
-      gap(result); a.eyebrow(result, "镜头 " + (i + 1) + " · " + shot.frames() + " 帧");
+      gap(result); a.eyebrow(result, "镜头 " + (i + 1) + " · " + shot.frames() + " 帧" + transitionLabel(shot));
       result.addView(a.text(shot.prompt(), 15, INK, false));
       List<String> names = s.generatedCharacters.stream().filter(c -> shot.characterIds().contains(c.id())).map(DirectorCharacter::name).toList();
       a.hint(result, "出场：" + (names.isEmpty() ? "无参考角色" : String.join(" / ", names)), MUTED);
@@ -1043,7 +1294,8 @@ final class WorkflowSection {
         WorkflowDrafts.Kids k = d().kids;
         replace(k.temporary, s.generatedCharacters); k.selectedIds.clear();
         for (DirectorCharacter ch : s.generatedCharacters) k.selectedIds.add(ch.id());
-        replace(k.shots, s.parsed.shots()); k.premise = s.generatedPremise; k.seconds = s.generatedSeconds; k.shotCount = s.parsed.shots().size();
+        replace(k.shots, s.parsed.shots()); k.parsed = s.parsed;
+        k.descriptions.clear(); k.descriptions.putAll(s.generatedDescriptions); k.premise = s.generatedPremise; k.seconds = s.generatedSeconds; k.shotCount = s.parsed.shots().size();
         k.expandStory = true; k.tab = "story"; switchTo("kids");
       });
     }
