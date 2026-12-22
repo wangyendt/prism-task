@@ -2348,10 +2348,48 @@ test('IP discovery sends built-in or overridden system prompt to selected text e
   }
 }));
 
+test('script asset image prompts remove portrait clauses and picture markers',()=>{
+  const scene='空镜场景摄影，画面中完全无人、无人物、无动物（empty scene, no people, no person, no characters）：';
+  const sceneEnd='。清晰环境实景，无人物入画，无文字水印。';
+  const prop='纯静物道具独立展示，完全无人、无手、无人物（isolated object only, no people, no hands）：';
+  const propEnd='。干净中性背景，无文字水印。';
+  const build=(type,prompt)=>run('buildScriptAssetImagePrompt('+JSON.stringify(type)+','+JSON.stringify(prompt)+')');
+  assert.equal(build('scene','温馨卧室一角，米色墙面，木地板，柔和的暖色灯光，背景虚化，适合人物居中构图'),
+    scene+'温馨卧室一角，米色墙面，木地板，柔和的暖色灯光'+sceneEnd);
+  assert.equal(build('prop','复古深木色扶手椅，坐垫柔软，作为 <Picture 1> 的主要落座支撑点'),prop+'复古深木色扶手椅，坐垫柔软'+propEnd);
+  assert.equal(build('scene',' ，、木桌 <picture\t2>，人物居中构图；供 <Picture 3> 使用。蓝窗，\n 柔和   暖光，，。 '),scene+'木桌，蓝窗，柔和 暖光'+sceneEnd);
+  assert.equal(build('prop','铜钥匙，供角色使用。'),prop+'铜钥匙'+propEnd);
+  assert.equal(build('wardrobe','蓝色布衣，<Picture 1>适合人物居中构图。'),'纯服装/造型参考展示，无文字水印：蓝色布衣，适合人物居中构图。');
+  assert.equal(build('other','  <Picture 4>铜钥匙。 '),'铜钥匙，无文字水印。');
+  assert.equal(build(null,null),'无文字水印。');
+  assert.doesNotMatch(build('scene','，背景虚化。'),/：。/);
+});
+
+test('all script contexts and systems forbid portrait language in scene and prop assets with Android parity',()=>{
+  const rule='两类资产 prompt 严禁出现「人物」「角色」「背景虚化」「适合人物居中」或 <Picture k>';
+  const systems=['DIRECTOR_SCRIPT_SYSTEM','KIDS_SCRIPT_SYSTEM','SCRIPT_OUTLINE_SYSTEM'];
+  const prompts=[...systems.map(name=>run(name)),run('scriptPrompt("寻宝",[],10,2,"",false)'),run('scriptPrompt("寻宝",[],10,2,"",true)'),
+    run('scriptOutlinePrompt("寻宝",[],10,2,"",false)'),run('scriptExpandFromOutlinePrompt("寻宝",[],10,2,"",false,parseScriptOutline("大纲"))')];
+  for(const prompt of prompts){
+    assert.ok(prompt.includes(rule));assert.ok(prompt.includes('scene 的 prompt 只描述空镜环境'));assert.ok(prompt.includes('prop 只描述独立静物'));
+  }
+  const javaPath=path.join(__dirname,'..','app','src','main','java','com','wayne','prismtask','WorkflowProtocol.java');
+  if(fs.existsSync(javaPath)){
+    const java=fs.readFileSync(javaPath,'utf8').replaceAll('\r\n','\n');
+    for(const name of systems){
+      const marker=name+' = """\n',start=java.indexOf(marker)+marker.length,end=java.indexOf('\n      """.stripTrailing();',start);
+      assert.ok(start>marker.length&&end>start);
+      assert.equal(java.slice(start,end).split('\n').map(line=>line.replace(/^      /,'')).join('\n'),run(name));
+    }
+    const assetRule=prompts[3].split('\n').find(line=>line.includes(rule)).split('assets 中 type 为 scene')[1];
+    assert.ok(java.includes('assets 中 type 为 scene'+assetRule+'").toString()'));
+  }
+});
+
 test('asset cards generate references with either image engine and bind the generated slot into h3md_ref',()=>withPhaseHarness(async({calls,configure,respond})=>{
   configure('script');
   run(`Object.assign(script,{title:'分镜',structured:true,bible:{setting:'木房间',lighting_palette:'暖光',wardrobe_arc:'蓝衣',continuity_rules:['不跨轴']},notes:'注意道具',
-    assets:[{type:'scene',name:'房间',prompt:'暖光木房间',shots:[2]},{type:'prop',name:'钥匙',prompt:'铜钥匙',shots:[1]}],
+    assets:[{type:'scene',name:'房间',prompt:'暖光木房间，背景虚化，适合人物居中构图',shots:[2]},{type:'prop',name:'钥匙',prompt:'铜钥匙，供 <Picture 1> 使用',shots:[1]}],
     shots:[{prompt:'<Picture 1>找钥匙',frames:73,characterIds:['cat'],transition:'continue'},{prompt:'空镜',frames:73,characterIds:[],transition:'cut'}]})`);
   const pane=run('scriptView()');
   assert.match(pane.text(),/场景布局.*光影色调.*服装演变.*连续性约束/);
@@ -2363,11 +2401,15 @@ test('asset cards generate references with either image engine and bind the gene
   await run('generateScriptAsset(script.assets[0])');
   assert.equal(calls.at(-1).route,'media/submit');assert.equal(calls.at(-1).body.job.capability,'text_to_image');
   assert.equal(calls.at(-1).body.job.profile,'flux');
+  assert.equal(calls.at(-1).body.job.prompt,run('buildScriptAssetImagePrompt(script.assets[0].type,script.assets[0].prompt)'));
+  assert.equal(run('script.assets[0].prompt'),'暖光木房间，背景虚化，适合人物居中构图');
   assert.equal(run('script.cast.length'),2);assert.match(run('script.shots[1].prompt'),/<Picture 2>/);
   assert.doesNotMatch(run('script.shots[0].prompt'),/<Picture 2>/);
   run("Object.assign(assetImageSettings,{engine:'codex',model:'known',manual:true})");
   await run('generateScriptAsset(script.assets[1])');
   assert.equal(calls.at(-1).route,'codex/submit');assert.equal(calls.at(-1).body.mode,'image');
+  assert.equal(calls.at(-1).body.prompt,run('buildScriptAssetImagePrompt(script.assets[1].type,script.assets[1].prompt)'));
+  assert.equal(run('script.assets[1].prompt'),'铜钥匙，供 <Picture 1> 使用');
   assert.equal(run('script.cast.length'),3);assert.match(run('script.shots[0].prompt'),/<Picture 3>/);
   await assert.rejects(run('generateScriptAsset(script.assets[1])'),/已加入/);
   run('toDirector(script.cast,script.shots)');
@@ -2955,6 +2997,6 @@ test('Kids link opens the IP directory; script and suggested asset outputs bookm
   run(`page='workflows';workflowTab='kids';kids.tab='library';render()`);const workspace=byId('workspace');assert.match(workspace.text(),/IP 角色工坊/);
   await clickCaption(workspace,'前往统一素材库 →');assert.equal(run('page'),'library');assert.equal(run('libraryUI.folderId'),'root');
   run(`script.cast=[];script.title='森林剧本';script.raw='剧本正文';script.shots=[{prompt:'走进森林',frames:73,characterIds:[]}];script.assets=[{name:'森林图',type:'scene',prompt:'森林全景'}];page='workflows';workflowTab='script';render()`);
-  await clickCaption(workspace,'☆ 收藏提示词');await clickCaption(dialog,'收藏到素材库');assert.equal(calls.at(-1).body.text,'森林全景');assert.equal(calls.at(-1).body.source.role,'output');
+  await clickCaption(workspace,'☆ 收藏提示词');await clickCaption(dialog,'收藏到素材库');assert.equal(calls.at(-1).body.text,run('buildScriptAssetImagePrompt("scene","森林全景")'));assert.equal(calls.at(-1).body.source.role,'output');
   await clickCaption(workspace,'☆ 收藏剧本');await clickCaption(dialog,'收藏到素材库');assert.equal(calls.at(-1).body.text,'剧本正文');assert.equal(calls.at(-1).body.title,'森林剧本');
 }));
