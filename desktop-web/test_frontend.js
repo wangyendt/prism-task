@@ -1799,6 +1799,34 @@ test('professional workflow prompts include continuity, duration budgets, appear
   assert.equal(run("libraryCast({id:'a',name:'猫',prompt:'毛色',url:'/img',mime:'image/png'}).prompt"),'毛色');
 });
 
+test('Director, outline and Stage 2 require centered framing and precise wardrobe continuity',()=>{
+  const rules=['单人主体或核心角色默认位于画面中央区域','道具、台灯、家具仅为次要背景元素',
+    '不得占据半幅画面或把主体挤到左右边缘','连续镜头中摄像机轻柔横摇或平移跟随主体',
+    '保持主体居中、完整头部与充足头部空间','不切头、不在画面边缘裁切主体',
+    '每次换装或脱下衣物必须逐步呈现并实际完成','外衣、裙装不得在镜头之间无故消失',
+    '每一后续镜头必须逐件明确重述准确的颜色、面料/材质和衣物款式',
+    '身穿黑色蕾丝胸罩与配套黑色蕾丝内裤，外衣与裙装已脱下置于身侧',
+    '不得缩写成「仅余内衣」或省略服装细节','不凭空增加换装或脱衣情节，儿童故事保持安全适龄'];
+  const director=run('defaultWorkflowSystemPrompt("director")'),outline=run('defaultWorkflowSystemPrompt("outline")');
+  const expand=run('scriptExpandFromOutlinePrompt("成年角色换装后继续剧情",[],60,8,"",false,parseScriptOutline("大纲"))');
+  for(const prompt of [director,outline,expand])for(const rule of rules)assert.ok(prompt.includes(rule),rule);
+  assert.doesNotMatch(run('defaultWorkflowSystemPrompt("kids")'),/黑色蕾丝胸罩/);
+  // Also enforce exact text parity when the Android source is available.
+  const javaPath=path.join(__dirname,'..','app','src','main','java','com','wayne','prismtask','WorkflowProtocol.java');
+  if(fs.existsSync(javaPath)){
+    const java=fs.readFileSync(javaPath,'utf8').replaceAll('\r\n','\n');
+    for(const [name,prompt] of [['DIRECTOR_SCRIPT_SYSTEM',director],['SCRIPT_OUTLINE_SYSTEM',outline]]){
+      const start=java.indexOf(name+' = """\n')+(name+' = """\n').length;
+      const end=java.indexOf('\n      """.stripTrailing();',start);
+      assert.ok(start>name.length&&end>start);
+      assert.equal(java.slice(start,end).split('\n').map(line=>line.replace(/^      /,'')).join('\n'),prompt);
+    }
+    const start=java.indexOf('"\\n阶段 2：')+3,end=java.indexOf('\\n"',start);
+    assert.ok(start>3&&end>start);
+    assert.equal(expand.split('\n').find(line=>line.startsWith('阶段 2：')),java.slice(start,end));
+  }
+});
+
 test('duplicate detector catches repeated shot cycles, near duplicates and normalized equality but ignores short/distinct prompts',()=>{
   const a='中景：<Picture 1> 推开书房的木窗，阳光照亮桌上的青色花瓶，镜头缓慢推近。';
   const b='近景：<Picture 2> 将铜钥匙递给同伴，两人沿走廊走到蓝色大门前。';
