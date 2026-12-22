@@ -906,6 +906,8 @@ class Store:
                 retry = dict(type="codex", mode=body["mode"], prompt=payload["prompt"], model=payload["model"],
                              effort=payload.get("reasoning"), size=payload.get("size", "1024x1024"),
                              quality=payload.get("quality", "auto"), references=references, **common)
+                if "instructions" in payload:
+                    retry["instructions"] = payload["instructions"]
             elif kind == "extract":
                 retry = dict(type="extract", text=payload["text"], **common)
             else:
@@ -981,6 +983,12 @@ class Store:
         payload = dict(backend="direct", prompt=nonblank(body.get("prompt"), "请输入提示词"),
                        model=nonblank(body.get("model"), "请选择模型或输入模型 ID"))
         require(len(payload["prompt"]) <= 100000, "提示词过长")
+        if "instructions" in body:
+            require(isinstance(body["instructions"], str), "系统提示词格式无效")
+            instructions = body["instructions"].strip()
+            require(len(instructions) <= 20000, "系统提示词最多 20000 字")
+            if instructions:
+                payload["instructions"] = instructions
         if body.get("effort"):
             payload["reasoning"] = nonblank(body["effort"])
         if mode == "image":

@@ -294,6 +294,65 @@ class Integration(unittest.TestCase):
                         "effort":"high","size":"1024x1536","quality":"high",
                         "images":[{"name":"ref.png","mimeType":"image/png","dataBase64":b64(PNG)}], **extra})
 
+    def test_codex_instructions_trim_forward_and_exact_replay(self):
+        self.configure()
+        instructions = "保持场景连续性。\n只输出 JSON。"
+        for mode in ("text", "vision", "image"):
+            with self.subTest(mode=mode):
+                job = self.codex(mode, instructions="  "+instructions+"\n ")
+                url, _, _, wire, _ = self.gateway.calls[-1]
+                self.assertTrue(url.endswith("/v1/image" if mode == "image" else "/v1/text"))
+                self.assertEqual(instructions, wire["instructions"])
+                self.assertEqual(instructions, job["retry"]["instructions"])
+                self.assertEqual(b64(PNG), wire["images"][0]["dataBase64"])
+                self.api("jobs/"+job["localId"]+"/cancel", {})
+                saved = server.Store(self.home, transport=self.gateway).find(job["localId"])
+                self.assertEqual(instructions, saved["retry"]["instructions"])
+                retry = self.api("jobs/"+job["localId"]+"/retry", {})
+                self.assertEqual(instructions, retry["retry"]["instructions"])
+                self.assertEqual(wire, self.gateway.calls[-1][3])
+
+    def test_codex_instructions_optional_and_validated(self):
+        self.configure()
+        base = {"mode":"text", "model":"model-id", "prompt":"story"}
+        for extra in ({}, {"instructions":""}, {"instructions":"  \n\t "}):
+            job = self.api("codex/submit", {**base, **extra})
+            self.assertNotIn("instructions", self.gateway.calls[-1][3])
+            self.assertNotIn("instructions", job["retry"])
+        limit = "镜"*20000
+        job = self.api("codex/submit", {**base, "instructions":"  "+limit+"  "})
+        self.assertEqual(limit, job["retry"]["instructions"])
+        self.assertEqual(limit, self.gateway.calls[-1][3]["instructions"])
+        count = len(self.gateway.calls)
+        for value in (None, False, 123, [], {}, limit+"镜"):
+            with self.subTest(value=type(value).__name__):
+                error = self.api("codex/submit", {**base, "instructions":value}, status=400)
+                self.assertIn("系统提示词", error["error"])
+        self.assertEqual(count, len(self.gateway.calls))
+
+    def test_workflow_system_prompts_are_redacted_in_history_and_llm_retry(self):
+        self.configure()
+        system = "专业导演提示词"
+        draft = {"tab":"script", "text":{"engine":"llm", "system":system, "twoStage":True}}
+        job = self.api("media/submit", {"kind":"llm",
+            "job":{"profile":"local-model", "prompt":"故事", "max_tokens":8192, "system_prompt":system},
+            "workflowDraft":draft, "draftFiles":{"cast0":{"mime":"image/png","data":b64(PNG)}}})
+        wire = self.gateway.calls[-1][3]
+        self.assertEqual(system, wire["job"]["system_prompt"])
+        self.assertNotIn("files", wire)
+        self.assertNotIn("draftFiles", wire)
+        self.api("jobs/"+job["localId"]+"/cancel", {})
+        retry = self.api("jobs/"+job["localId"]+"/retry", {})
+        self.assertEqual(wire, self.gateway.calls[-1][3])
+        self.assertEqual(draft, retry["retry"]["workflowDraft"])
+        # Configured credentials echoed in free-form instructions must not persist.
+        private = "codex-fixture-private"
+        codex = self.codex("text", instructions="规则 "+private,
+                           workflowDraft={"text":{"system":private}})
+        self.assertNotIn(private, json.dumps(codex))
+        self.assertNotIn(private, (self.home/"jobs.json").read_text(encoding="utf-8"))
+        self.assertNotIn(private, json.dumps(self.api("state")))
+
     def test_workflow_draft_local_references_and_exact_retry(self):
         self.configure()
         draft = {"tab":"script", "premise":"A story", "text":{"engine":"llm", "model":"local-model", "token":"discard"},
