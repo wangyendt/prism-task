@@ -583,7 +583,7 @@ class Store:
         self.asr = LocalAsrManager(self.home, resolve_ffmpeg)
         self.streaming = StreamingSessionManager(self.home, self.asr)
         self.polish = LocalPolishManager(self.home)
-        for directory in ("artifacts", "references", "characters", "voices"):
+        for directory in ("artifacts", "references", "characters", "voices", "library"):
             (self.home / directory).mkdir(mode=0o700, exist_ok=True)
         for part in (self.home / "artifacts").glob(".download-*.part"):
             part.unlink(missing_ok=True)
@@ -609,6 +609,9 @@ class Store:
                     pass
         self.characters = read_json(self.home / "characters.json", {"groups": [], "items": []})
         self.voices = read_json(self.home / "voices.json", [])
+        self.library = read_json(self.home / "library.json",
+                                 dict(version=1, migratedLegacy=False, folders=[], items=[]))
+        self.migrate_legacy_library()
         self.catalogs = read_json(self.home / "catalogs.json",
                                   dict(codexCatalog=None, mediaCatalog=None, llmCatalog=None))
         self.trim()
@@ -647,7 +650,7 @@ class Store:
     def state(self):
         config = {k: self.config[k] for k in DEFAULTS if k not in TOKENS}
         config.update({"has"+k[0].upper()+k[1:]: bool(self.config[k]) for k in TOKENS})
-        size = sum(p.stat().st_size for d in ("artifacts", "references", "characters", "voices")
+        size = sum(p.stat().st_size for d in ("artifacts", "references", "characters", "voices", "library")
                    for p in (self.home/d).iterdir() if p.is_file())
         ffmpeg, source = resolve_ffmpeg(with_source=True)
         characters = dict(self.characters, items=[
@@ -655,6 +658,7 @@ class Store:
                  and not (self.home/"characters"/item["filename"]).is_symlink())
             for item in self.characters["items"]])
         return self.scrub(dict(config=config, jobs=[self.public_job(j) for j in self.jobs], characters=characters, voices=self.voices,
+                               library=self.public_library(),
                                storageBytes=size, ffmpegAvailable=bool(ffmpeg), ffmpegSource=source,
                                asr=self.asr_status(), polish=self.polish.status(), **self.catalogs))
 
@@ -1556,7 +1560,290 @@ class Store:
         source = media_name(source)
         artifact = next((a for job in self.jobs for a in job.get("artifacts", []) if a["filename"] == source), None)
         require(artifact is not None, "本地产物不存在", 404)
-        return artifact, (self.home/"artifacts"/source).read_bytes()
+        return artifact, self.local_media_file("artifacts", source).read_bytes()
+
+    def reference_file(self, source):
+        if isinstance(source, dict):
+            source = source.get("filename", source.get("url"))
+        require(isinstance(source, str), "请选择本地参考素材")
+        name = media_name(source.removeprefix("/media/references/"))
+        ref = next((r for job in self.jobs
+                    for r in job.get("references", []) + job.get("draftReferences", [])
+                    if r.get("filename") == name), None)
+        require(ref is not None, "本地参考素材不存在", 404)
+        return ref, self.local_media_file("references", name).read_bytes()
+
+    def local_media_file(self, directory, name):
+        path = self.home/directory/media_name(name)
+        require(path.parent.resolve() == path.parent and not path.is_symlink() and path.is_file(),
+                "文件不存在", 404)
+        return path
+
+    def public_library_item(self, item):
+        available = item["type"] == "text"
+        if not available:
+            try:
+                self.local_media_file("library", item.get("filename"))
+                available = True
+            except Error:
+                pass
+        return dict(item, available=available)
+
+    def public_library(self):
+        return dict(self.library, items=[self.public_library_item(i) for i in self.library["items"]])
+
+    def save_library(self, library, media=None):
+        """Publish metadata only after the new file exists; retire old files after commit."""
+        previous = {i["filename"] for i in self.library["items"] if i.get("filename")}
+        current = {i["filename"] for i in library["items"] if i.get("filename")}
+        directory = self.home/"library"
+        require(directory.resolve() == directory, "素材库路径无效")
+        path = None
+        try:
+            if media is not None:
+                filename, raw = media
+                path = directory/media_name(filename)
+                atomic(path, raw)
+            self.save("library", library)
+        except Exception:
+            if path is not None:
+                path.unlink(missing_ok=True)
+            raise
+        self.library = library
+        for filename in previous - current:
+            (directory/media_name(filename)).unlink(missing_ok=True)
+
+    @staticmethod
+    def library_folder_id(library, folder_id):
+        require(folder_id is None or isinstance(folder_id, str) and
+                any(f["id"] == folder_id for f in library["folders"]), "素材库目录不存在")
+        return folder_id
+
+    @staticmethod
+    def library_name_taken(library, name, parent_id, exclude=None):
+        return any(f["parentId"] == parent_id and f["id"] != exclude and
+                   f["name"].strip().casefold() == name.casefold() for f in library["folders"])
+
+    @staticmethod
+    def new_library_folder(name, parent_id):
+        now = int(time.time()*1000)
+        return dict(id=uuid.uuid4().hex, name=name, parentId=parent_id, created=now, updated=now)
+
+    @staticmethod
+    def validate_library_tree(library):
+        parents = {f["id"]: f["parentId"] for f in library["folders"]}
+        for folder_id in parents:
+            seen = set()
+            while folder_id is not None:
+                require(folder_id in parents and folder_id not in seen, "目录不能移动到自身或子目录")
+                seen.add(folder_id)
+                require(len(seen) <= 8, "素材库目录最多 8 层")
+                folder_id = parents[folder_id]
+
+    def library_folder(self, body, folder_id=None, delete=False):
+        library = copy.deepcopy(self.library)
+        folders = library["folders"]
+        folder = next((f for f in folders if f["id"] == folder_id), None)
+        require(folder_id is None or folder is not None, "素材库目录不存在", 404)
+        now = int(time.time()*1000)
+        if delete:
+            mode = body.get("mode", "move_to_parent")
+            require(mode in ("move_to_parent", "delete_all", "reject_nonempty"), "目录删除方式无效")
+            children = [f for f in folders if f["parentId"] == folder_id]
+            items = [i for i in library["items"] if i["folderId"] == folder_id]
+            if mode == "reject_nonempty":
+                require(not children and not items, "目录非空")
+            if mode == "delete_all":
+                descendants, pending = {folder_id}, list(children)
+                while pending:
+                    child = pending.pop()
+                    descendants.add(child["id"])
+                    pending.extend(f for f in folders if f["parentId"] == child["id"])
+                library["folders"] = [f for f in folders if f["id"] not in descendants]
+                library["items"] = [i for i in library["items"] if i["folderId"] not in descendants]
+            else:
+                folders.remove(folder)
+                parent_id = folder["parentId"]
+                for child in children:
+                    name, base, sequence = child["name"], child["name"], 2
+                    while self.library_name_taken(library, name, parent_id, child["id"]):
+                        suffix = f" ({sequence})"
+                        name = base[:80-len(suffix)].rstrip() + suffix
+                        sequence += 1
+                    child.update(name=name, parentId=parent_id, updated=now)
+                for item in items:
+                    item.update(folderId=parent_id, updated=now)
+            self.save_library(library)
+            return dict(ok=True, library=self.public_library())
+
+        name = nonblank(body.get("name", folder["name"] if folder else None), "请输入目录名称")
+        require(len(name) <= 80, "目录名称最多 80 字")
+        parent_id = self.library_folder_id(library, body.get("parentId", folder["parentId"] if folder else None))
+        require(not self.library_name_taken(library, name, parent_id, folder_id), "同级目录名称已存在")
+        if folder is None:
+            folder = self.new_library_folder(name, parent_id)
+            folders.append(folder)
+        else:
+            folder.update(name=name, parentId=parent_id, updated=now)
+        self.validate_library_tree(library)
+        self.save_library(library)
+        return dict(folder=folder, library=self.public_library())
+
+    @staticmethod
+    def library_tags(tags):
+        require(isinstance(tags, list) and len(tags) <= 20, "最多 20 个标签")
+        result = []
+        for tag in tags:
+            require(isinstance(tag, str) and len(tag.strip()) <= 40, "标签最多 40 字")
+            tag = tag.strip()
+            if tag and tag not in result:
+                result.append(tag)
+        return result
+
+    def library_source(self, source):
+        require(isinstance(source, dict), "素材来源格式无效")
+        result = dict(module="", role="import", taskLabel="", jobId="")
+        for key in result:
+            if key in source:
+                require(isinstance(source[key], str), "素材来源格式无效")
+                result[key] = source[key]
+        require(result["role"] in ("input", "output", "import"), "素材来源类型无效")
+        return self.replay_snapshot(result)
+
+    @staticmethod
+    def library_media_metadata(item, mime, size):
+        filename = item["id"]+"-"+uuid.uuid4().hex+MIME_EXT[mime]
+        item.update(filename=filename, mime=mime, size=size, url="/media/library/"+filename)
+        return filename
+
+    def library_item(self, body, item_id=None, delete=False):
+        library = copy.deepcopy(self.library)
+        items = library["items"]
+        old = next((i for i in items if i["id"] == item_id), None)
+        require(item_id is None or old is not None, "素材不存在", 404)
+        if delete:
+            items.remove(old)
+            self.save_library(library)
+            return dict(ok=True, library=self.public_library())
+
+        kind = body.get("type", old["type"] if old else None)
+        require(kind in ("text", "image", "video", "audio") and (not old or kind == old["type"]), "素材类型无效")
+        now = int(time.time()*1000)
+        item = dict(old or dict(id=uuid.uuid4().hex, type=kind, title="", folderId=None,
+                                favorite=True, text="", tags=[], size=0, created=now))
+        item["updated"] = now
+        item["folderId"] = self.library_folder_id(library, body.get("folderId", item["folderId"]))
+        if "favorite" in body:
+            require(type(body["favorite"]) is bool, "收藏标记无效")
+            item["favorite"] = body["favorite"]
+        if not old or "text" in body:
+            value = body.get("text", "")
+            require(isinstance(value, str) and len(value) <= (200000 if kind == "text" else 20000)
+                    and (kind != "text" or value.strip()), "素材正文为空或超过长度限制")
+            item["text"] = value
+        if "tags" in body:
+            item["tags"] = self.library_tags(body["tags"])
+        if not old:
+            item["source"] = self.library_source(body.get("source", {}))
+        title = body.get("title", item["title"])
+        require(isinstance(title, str), "素材标题无效")
+        payloads = [key for key in ("fromArtifact", "fromReference", "dataBase64") if key in body]
+        require(len(payloads) <= 1 and ("mime" not in body or payloads), "请选择一种素材来源")
+        media, source_name = None, ""
+        if kind == "text":
+            require(not payloads, "文本素材无需媒体文件")
+        elif payloads:
+            key = payloads[0]
+            if key == "dataBase64":
+                mime = body.get("mime")
+                require(isinstance(mime, str) and mime in MIME_EXT and mime.startswith(kind+"/"),
+                        "素材格式与类型不匹配")
+                raw = decoded(body[key], mime)
+            else:
+                meta, raw = (self.artifact if key == "fromArtifact" else self.reference_file)(body[key])
+                mime = meta.get("mime")
+                source_name = meta.get("name") or meta["filename"]
+            require(isinstance(mime, str) and mime in MIME_EXT and mime.startswith(kind+"/"), "素材格式与类型不匹配")
+            require(bool(raw), "素材文件为空")
+            media = (self.library_media_metadata(item, mime, len(raw)), raw)
+        else:
+            require(old is not None, "请添加媒体文件")
+        if kind == "text":
+            default_title = item["text"].strip()[:32]
+        else:
+            default_title = source_name or kind
+        item["title"] = title.strip() or default_title
+        if old:
+            items[items.index(old)] = item
+        else:
+            items.append(item)
+        self.save_library(library, media)
+        return dict(item=self.public_library_item(item), library=self.public_library())
+
+    def ensure_legacy_library_folder(self, library, name, parent_id=None):
+        # Legacy group names had no length restriction; don't reject those old records.
+        name = name.strip()[:80].rstrip()
+        existing = next((f for f in library["folders"] if f["parentId"] == parent_id and
+                         f["name"].strip().casefold() == name.casefold()), None)
+        if existing is None:
+            existing = self.new_library_folder(name, parent_id)
+            library["folders"].append(existing)
+        return existing["id"]
+
+    def mirror_legacy_item(self, legacy, directory):
+        library = copy.deepcopy(self.library)
+        items = library["items"]
+        character = directory == "characters"
+        legacy_key = "legacyCharacterId" if character else "legacyVoiceId"
+        old = next((i for i in items if i.get(legacy_key) == legacy["id"]), None)
+        now = int(time.time()*1000)
+        item = dict(old or dict(id=uuid.uuid4().hex, favorite=True, created=legacy.get("created", now)))
+        folder_id = self.ensure_legacy_library_folder(library, "角色 IP" if character else "音色素材")
+        if character:
+            folder_id = self.ensure_legacy_library_folder(library, legacy["group"], folder_id)
+        item.update(type="image" if character else "audio", title=legacy["name"], folderId=folder_id,
+                    text=legacy.get("prompt" if character else "transcript", ""), updated=now,
+                    tags=["角色", legacy["group"]] if character else ["音色"],
+                    source=dict(module="kids" if character else "media", role="import",
+                                taskLabel="IP 角色" if character else "参考音色"))
+        item[legacy_key] = legacy["id"]
+        mime = legacy["mime"]
+        media = None
+        try:
+            raw = self.local_media_file(directory, legacy["filename"]).read_bytes()
+        except Error:
+            # Keep a metadata record for a missing legacy file, and preserve any
+            # previously saved independent library copy.
+            if not old:
+                self.library_media_metadata(item, mime, legacy.get("size", 0))
+        else:
+            same = (old and old.get("mime") == mime and old.get("size") == len(raw)
+                    and self.public_library_item(old)["available"]
+                    and self.local_media_file("library", old["filename"]).read_bytes() == raw)
+            if not same:
+                media = (self.library_media_metadata(item, mime, len(raw)), raw)
+        if old:
+            items[items.index(old)] = item
+        else:
+            items.append(item)
+        self.save_library(library, media)
+
+    def migrate_legacy_library(self):
+        if self.library.get("migratedLegacy"):
+            return
+        library = copy.deepcopy(self.library)
+        if self.characters["groups"]:
+            root = self.ensure_legacy_library_folder(library, "角色 IP")
+            for group in self.characters["groups"]:
+                self.ensure_legacy_library_folder(library, group, root)
+            self.save_library(library)
+        for item in self.characters["items"]:
+            self.mirror_legacy_item(item, "characters")
+        for item in self.voices:
+            self.mirror_legacy_item(item, "voices")
+        # Individual mirrors are committed atomically and keyed by legacy ID,
+        # so a restart before this marker is saved cannot duplicate assets.
+        self.save_library(dict(self.library, migratedLegacy=True))
 
     def upscale_chain(self, job, body):
         mode = body.get("mode", "restore")
@@ -1604,6 +1891,7 @@ class Store:
         self.voices = next_items
         if old and old["filename"] != item["filename"]:
             (self.home/"voices"/media_name(old["filename"])).unlink(missing_ok=True)
+        self.mirror_legacy_item(item, "voices")
         return item
 
     def character_group(self, body, delete=False):
@@ -1653,6 +1941,7 @@ class Store:
         self.save("characters", self.characters)
         if old and old["filename"] != item["filename"]:
             (self.home/"characters"/old["filename"]).unlink(missing_ok=True)
+        self.mirror_legacy_item(item, "characters")
         return item
 
     def trim_video(self, body):
@@ -1869,6 +2158,16 @@ class Store:
         match = re.fullmatch(r"/api/characters/items/([a-f0-9]{32})", path)
         if match and method in {"PUT", "DELETE"}:
             return self.character_item(body, match[1], method == "DELETE")
+        if path == "/api/library/folders" and method == "POST":
+            return self.library_folder(body)
+        match = re.fullmatch(r"/api/library/folders/([a-f0-9]{32})", path)
+        if match and method in {"PUT", "DELETE"}:
+            return self.library_folder(body, match[1], method == "DELETE")
+        if path == "/api/library/items" and method == "POST":
+            return self.library_item(body)
+        match = re.fullmatch(r"/api/library/items/([a-f0-9]{32})", path)
+        if match and method in {"PUT", "DELETE"}:
+            return self.library_item(body, match[1], method == "DELETE")
         raise Error("接口不存在", 404)
 
 
@@ -2003,13 +2302,18 @@ class Handler(BaseHTTPRequestHandler):
                                 and not path.endswith("/poll") else 200)
                 return
             require(self.command in {"GET","HEAD"}, "接口不存在", 404)
-            m = re.fullmatch(r"/media/(artifacts|references|characters|voices)/([^/]+)", path)
+            m = re.fullmatch(r"/media/(artifacts|references|characters|voices|library)/([^/]+)", path)
             if m:
                 name = media_name(m[2])
                 p = store.home/m[1]/name
                 mime = next((k for k, v in MIME_EXT.items() if v == p.suffix.lower()), None)
                 # The extension is server-generated. For ambiguous webm files look up metadata.
-                if p.suffix == ".webm":
+                if m[1] == "library":
+                    with store.lock:
+                        p = store.local_media_file("library", name)
+                        mime = next((i.get("mime") for i in store.library["items"] if i.get("filename") == name), None)
+                    require(mime in MIME_EXT and MIME_EXT[mime] == p.suffix.lower(), "文件格式无效", 404)
+                elif p.suffix == ".webm":
                     for j in store.jobs:
                         for a in j.get("artifacts", [])+j.get("references", []):
                             if a.get("filename") == name:

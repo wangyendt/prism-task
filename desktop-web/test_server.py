@@ -1119,7 +1119,7 @@ class Integration(unittest.TestCase):
         self.assertEqual("audio/mpeg", self.request(item["url"])[1]["Content-Type"])
         self.assertEqual(206, self.request(item["url"], headers={"Range":"bytes=0-3"})[0])
         self.assertEqual([item], self.api("state")["voices"])
-        self.assertEqual(len(AUDIO), self.api("state")["storageBytes"])
+        self.assertEqual(2*len(AUDIO), self.api("state")["storageBytes"])
         self.assertEqual([item], server.Store(self.home, self.gateway).voices)
         route = "voices/"+item["id"]
         edited = self.api(route, dict(name="新名称", transcript="新原文"), method="PUT")
@@ -1140,7 +1140,7 @@ class Integration(unittest.TestCase):
         after = self.api("jobs/clear", {})
         self.assertEqual([replacement], after["voices"])
         self.assertEqual([], after["jobs"])
-        self.assertEqual(len(b"new audio"), after["storageBytes"])
+        self.assertEqual(2*len(b"new audio"), after["storageBytes"])
         self.assertEqual(404, self.request("/media/voices/..")[0])
         self.api(route, {}, method="DELETE")
         self.assertEqual([], self.api("state")["voices"])
@@ -1326,6 +1326,291 @@ class Integration(unittest.TestCase):
         self.api("characters/items/"+item["id"],{},method="DELETE")
         self.api("characters/groups",{"name":"海洋"},method="DELETE")
         self.assertEqual({"groups":[],"items":[]},self.api("state")["characters"])
+
+    def library_folder(self, name, parent=None):
+        return self.api("library/folders", dict(name=name, parentId=parent))["folder"]
+
+    def library_item(self, **body):
+        return self.api("library/items", body)["item"]
+
+    def test_library_folder_tree_create_rename_move_and_persist(self):
+        initial = self.api("state")["library"]
+        self.assertEqual(dict(version=1, migratedLegacy=True, folders=[], items=[]), initial)
+        root = self.library_folder("  Assets  ")
+        other = self.library_folder("Other")
+        child = self.library_folder("Images", root["id"])
+        self.assertRegex(root["id"], r"^[a-f0-9]{32}$")
+        self.assertEqual("Assets", root["name"])
+        self.assertIsNone(root["parentId"])
+        self.assertEqual(root["id"], child["parentId"])
+        self.library_folder("Images", other["id"])
+        route = "library/folders/"+child["id"]
+        self.api(route, dict(parentId=other["id"]), method="PUT", status=400)
+        result = self.api(route, dict(name=" Drawings ", parentId=other["id"]), method="PUT")
+        moved = result["folder"]
+        self.assertEqual((child["id"], "Drawings", other["id"], child["created"]),
+                         (moved["id"], moved["name"], moved["parentId"], moved["created"]))
+        self.assertGreaterEqual(moved["updated"], child["updated"])
+        self.assertEqual(result["library"], self.api("state")["library"])
+        self.assertEqual(result["library"], server.Store(self.home, self.gateway).public_library())
+        self.api(route, dict(parentId=None), method="PUT")
+        for body in ({"name":" assets "}, {"name":" "}, {"name":"x"*81}, {"name":3},
+                     {"name":"valid", "parentId":"f"*32}, {"name":"valid", "parentId":[]}):
+            self.api("library/folders", body, status=400)
+        self.api("library/folders/"+"f"*32, {"name":"missing"}, method="PUT", status=404)
+
+    def test_library_folder_depth_and_cycle_guards_cover_moved_subtrees(self):
+        chain = [self.library_folder("depth 1")]
+        for depth in range(2, 9):
+            chain.append(self.library_folder("depth "+str(depth), chain[-1]["id"]))
+        self.api("library/folders", dict(name="depth 9", parentId=chain[-1]["id"]), status=400)
+        root, middle, leaf = chain[0], chain[3], chain[-1]
+        for folder, parent in ((root, root), (root, leaf), (middle, leaf)):
+            self.api("library/folders/"+folder["id"], dict(parentId=parent["id"]), method="PUT", status=400)
+        extra = self.library_folder("extra")
+        self.api("library/folders/"+root["id"], dict(parentId=extra["id"]), method="PUT", status=400)
+        # Moving a subtree must validate descendants, not just the moved node.
+        self.api("library/folders/"+middle["id"], dict(parentId=extra["id"]), method="PUT")
+        self.api("library/folders/"+extra["id"], dict(parentId=chain[2]["id"]), method="PUT", status=400)
+        self.assertEqual(9, len(self.api("state")["library"]["folders"]))
+
+    def test_library_folder_delete_modes_and_sibling_collision(self):
+        root = self.library_folder("root")
+        victim = self.library_folder("victim", root["id"])
+        existing = self.library_folder("Gallery", root["id"])
+        self.library_folder("gallery (2)", root["id"])
+        nested = self.library_folder("gallery", victim["id"])
+        deep = self.library_folder("deep", nested["id"])
+        direct = self.library_item(type="text", text="direct", folderId=victim["id"])
+        media = self.library_item(type="image", mime="image/png", dataBase64=b64(PNG), folderId=deep["id"])
+        route = "library/folders/"+victim["id"]
+        self.api(route, dict(mode="reject_nonempty"), method="DELETE", status=400)
+        self.api(route, dict(mode="invalid"), method="DELETE", status=400)
+        after = self.api(route, method="DELETE")["library"]  # default move_to_parent
+        folders = {f["id"]:f for f in after["folders"]}
+        self.assertNotIn(victim["id"], folders)
+        self.assertEqual("gallery (3)", folders[nested["id"]]["name"])
+        self.assertEqual(root["id"], folders[nested["id"]]["parentId"])
+        self.assertEqual(nested["id"], folders[deep["id"]]["parentId"])
+        self.assertEqual(root["id"], next(i for i in after["items"] if i["id"] == direct["id"])["folderId"])
+        self.assertEqual(PNG, self.request(media["url"])[2])
+        self.api("library/folders/"+existing["id"], dict(mode="reject_nonempty"), method="DELETE")
+        after = self.api("library/folders/"+nested["id"], dict(mode="delete_all"), method="DELETE")["library"]
+        self.assertEqual([direct["id"]], [i["id"] for i in after["items"]])
+        self.assertNotIn(deep["id"], [f["id"] for f in after["folders"]])
+        self.assertFalse((self.home/"library"/media["filename"]).exists())
+        self.assertEqual(404, self.request(media["url"])[0])
+        after = self.api("library/folders/"+root["id"], dict(mode="move_to_parent"), method="DELETE")["library"]
+        self.assertIsNone(after["items"][0]["folderId"])
+        self.assertIsNone(after["folders"][0]["parentId"])
+
+    def test_library_text_crud_and_validation(self):
+        folder = self.library_folder("Notes")
+        text = "  "+"长文本"*20+"\n"
+        source = dict(module="codex", role="output", taskLabel="创作", jobId="local-job")
+        item = self.library_item(type="text", text=text, tags=[" tag ", "tag", "标签", " "], source=source)
+        self.assertEqual(text, item["text"])
+        self.assertEqual(text.strip()[:32], item["title"])
+        self.assertEqual(["tag", "标签"], item["tags"])
+        self.assertEqual(source, item["source"])
+        self.assertTrue(item["favorite"])
+        self.assertTrue(item["available"])
+        self.assertNotIn("filename", item)
+        self.assertEqual(0, self.api("state")["storageBytes"])
+        route = "library/items/"+item["id"]
+        result = self.api(route, dict(title=" revised ", text="updated", favorite=False,
+                                      tags=["new"], folderId=folder["id"]), method="PUT")
+        edited = result["item"]
+        self.assertEqual(("revised", "updated", False, ["new"], folder["id"], item["created"]),
+                         (edited["title"], edited["text"], edited["favorite"], edited["tags"], edited["folderId"], edited["created"]))
+        self.assertEqual([edited], result["library"]["items"])
+        for changes in (dict(text=" "), dict(text="x"*200001), dict(text=3), dict(title=[]),
+                        dict(type="image"), dict(favorite="false"), dict(tags=[1]), dict(tags=["x"*41]),
+                        dict(tags=[str(i) for i in range(21)]), dict(folderId="missing"),
+                        dict(dataBase64=b64(PNG), mime="image/png")):
+            self.api(route, changes, method="PUT", status=400)
+        self.assertEqual([edited], self.api("state")["library"]["items"])
+        self.api("library/items", dict(type="text"), status=400)
+        self.api("library/items", dict(type="text", text="hi", source={"role":"unknown"}), status=400)
+        self.api("library/items", dict(type="document", text="hi"), status=400)
+        self.api(route, dict(folderId=None), method="PUT")
+        self.assertEqual([], self.api(route, method="DELETE")["library"]["items"])
+        self.api(route, {}, method="PUT", status=404)
+        self.api(route, method="DELETE", status=404)
+
+    def test_library_media_base64_range_availability_and_replacement(self):
+        items = []
+        for kind, mime, raw in (("image", "image/png", PNG), ("video", "video/webm", VIDEO),
+                                ("audio", "audio/webm", AUDIO)):
+            item = self.library_item(type=kind, mime=mime, dataBase64=b64(raw), text="note", favorite=False)
+            items.append(item)
+            self.assertEqual((mime, len(raw), True), (item["mime"], item["size"], item["available"]))
+            self.assertEqual(raw, (self.home/"library"/item["filename"]).read_bytes())
+            status, headers, body = self.request(item["url"], headers={"Range":"bytes=1-3"})
+            self.assertEqual((206, mime, raw[1:4]), (status, headers["Content-Type"], body))
+            self.assertEqual(f"bytes 1-3/{len(raw)}", headers["Content-Range"])
+            self.assertEqual("bytes", headers["Accept-Ranges"])
+            status, headers, body = self.request(item["url"], method="HEAD")
+            self.assertEqual((200, mime, str(len(raw)), b""), (status, headers["Content-Type"], headers["Content-Length"], body))
+            self.assertEqual(416, self.request(item["url"], headers={"Range":"bytes=999-"})[0])
+        self.assertEqual(sum(i["size"] for i in items), self.api("state")["storageBytes"])
+        old = items[0]
+        route = "library/items/"+old["id"]
+        updated = self.api(route, dict(title="picture", mime="image/jpeg", dataBase64=b64(b"new image")), method="PUT")["item"]
+        self.assertEqual(old["id"], updated["id"])
+        self.assertNotEqual(old["filename"], updated["filename"])
+        self.assertEqual(b"new image", self.request(updated["url"])[2])
+        self.assertEqual(404, self.request(old["url"])[0])
+        (self.home/"library"/updated["filename"]).unlink()
+        self.assertFalse(next(i for i in self.api("state")["library"]["items"] if i["id"] == old["id"])["available"])
+        self.api(route, method="DELETE")
+        for item in items[1:]:
+            self.api("library/items/"+item["id"], method="DELETE")
+            self.assertFalse((self.home/"library"/item["filename"]).exists())
+        self.assertEqual(0, self.api("state")["storageBytes"])
+        self.assertEqual([], list((self.home/"library").iterdir()))
+
+    def test_library_media_imports_from_artifacts_and_job_references(self):
+        self.configure()
+        job = self.codex(workflowDraft={"tab":"kids"}, draftFiles={"cast0":{"mime":"image/png", "data":b64(PNG)}})
+        self.gateway.complete(job, "image/png", PNG)
+        job = self.api("jobs/"+job["localId"]+"/poll", {})
+        library = [self.library_item(type="image", fromArtifact=job["artifacts"][0]["filename"]),
+                   self.library_item(type="image", fromReference=job["references"][0]["url"]),
+                   self.library_item(type="image", fromReference=job["draftReferences"][0]["filename"])]
+        video = self.api("media/submit", dict(kind="media", job=dict(capability="text_to_video", profile="h3", prompt="scene", frames=73)))
+        self.gateway.complete(video, "video/mp4", VIDEO)
+        video = self.api("jobs/"+video["localId"]+"/poll", {})
+        library.append(self.library_item(type="video", fromArtifact=video["artifacts"][0]["url"]))
+        video_input = self.api("media/submit", dict(kind="media", job=dict(capability="video_upscale", profile="restore"),
+                                                     files={"video":dict(mime="video/mp4", data=b64(VIDEO))}))
+        library.append(self.library_item(type="video", fromReference=video_input["references"][0]["url"]))
+        audio = self.api("media/submit", dict(kind="studio", job=dict(task="audio.clone", prompt="hi", consent=True),
+                                               files={"audio":dict(mime="audio/wav", data=b64(AUDIO))}))
+        library.append(self.library_item(type="audio", fromReference=audio["references"][0]["filename"]))
+        self.gateway.complete(audio, "audio/wav", AUDIO)
+        audio = self.api("jobs/"+audio["localId"]+"/poll", {})
+        library.append(self.library_item(type="audio", fromArtifact=audio["artifacts"][0]))
+        store = self.server.store
+        ref, data = store.reference_file(job["draftReferences"][0]["url"])
+        self.assertEqual(job["draftReferences"][0]["filename"], ref["filename"])
+        self.assertEqual(PNG, data)
+        # Both copy methods work for replacements as well as creates.
+        route = "library/items/"+library[0]["id"]
+        library[0] = self.api(route, dict(fromReference=job["references"][0]), method="PUT")["item"]
+        route = "library/items/"+library[-1]["id"]
+        library[-1] = self.api(route, dict(fromArtifact=audio["artifacts"][0]["filename"]), method="PUT")["item"]
+        result = self.api("jobs/clear", {})
+        self.assertEqual([], result["jobs"])
+        self.assertEqual(library, result["library"]["items"])
+        self.assertEqual(sum(i["size"] for i in library), result["storageBytes"])
+        self.assertEqual([], list((self.home/"references").iterdir()))
+        self.assertEqual([], list((self.home/"artifacts").iterdir()))
+        for item, raw in zip(library, (PNG, PNG, PNG, VIDEO, VIDEO, AUDIO, AUDIO)):
+            self.assertEqual(raw, self.request(item["url"])[2])
+        self.api("library/items", dict(type="image", fromReference=job["references"][0]["filename"]), status=404)
+
+    def test_library_rejects_invalid_media_and_unowned_files(self):
+        for body in (dict(type="image"), dict(type="image", mime="image/png"),
+                     dict(type="image", mime="image/png", dataBase64="not base64!"),
+                     dict(type="audio", mime="image/png", dataBase64=b64(PNG)),
+                     dict(type="image", mime="image/svg+xml", dataBase64=b64(PNG)),
+                     dict(type="image", fromArtifact="no.png", fromReference="no.png"),
+                     dict(type="video", text="x"*20001, mime="video/mp4", dataBase64=b64(VIDEO))):
+            self.api("library/items", body, status=400)
+        for directory, key in (("artifacts", "fromArtifact"), ("references", "fromReference")):
+            (self.home/directory/"unowned.png").write_bytes(PNG)
+            for filename in ("unowned.png", "../config.json", "/media/"+directory+"/%2e%2e"):
+                self.api("library/items", dict(type="image", **{key:filename}), status=404)
+        self.configure()
+        job = self.codex()
+        ref = job["references"][0]
+        self.api("library/items", dict(type="audio", fromReference=ref["filename"]), status=400)
+        (self.home/"references"/ref["filename"]).unlink()
+        self.api("library/items", dict(type="image", fromReference=ref["filename"]), status=404)
+        for path in ("/media/library/../config.json", "/media/library/%2e%2e", "/media/library/missing.png"):
+            self.assertEqual(404, self.request(path)[0])
+        self.assertEqual([], self.api("state")["library"]["items"])
+        self.assertEqual([], list((self.home/"library").iterdir()))
+
+    def test_library_failed_metadata_save_keeps_existing_media(self):
+        store = self.server.store
+        item = self.library_item(type="image", mime="image/png", dataBase64=b64(PNG))
+        route = "/api/library/items/"+item["id"]
+        with store.lock, patch.object(store, "save", side_effect=OSError("fixture failure")):
+            with self.assertRaises(OSError):
+                store.dispatch("PUT", route, dict(mime="image/jpeg", dataBase64=b64(b"replacement")))
+            with self.assertRaises(OSError):
+                store.dispatch("DELETE", route, {})
+        self.assertEqual([item], self.api("state")["library"]["items"])
+        self.assertEqual([item["filename"]], [p.name for p in (self.home/"library").iterdir()])
+        self.assertEqual(PNG, self.request(item["url"])[2])
+
+    def test_library_legacy_migration_is_idempotent_and_handles_missing_media(self):
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home)
+            for directory, name, raw in (("characters", "character.png", PNG), ("voices", "voice.wav", AUDIO)):
+                (home/directory).mkdir()
+                (home/directory/name).write_bytes(raw)
+            char = dict(id="a"*32, name="小鹿", group="森林", prompt="棕色", filename="character.png", mime="image/png")
+            voice = dict(id="b"*32, name="参考", transcript="原文", filename="voice.wav", mime="audio/wav", size=len(AUDIO), created=1)
+            missing = dict(char, id="c"*32, name="missing", filename="deleted.png")
+            (home/"characters.json").write_bytes(server.pack_json(dict(groups=["森林", "空分组"], items=[char, missing])))
+            (home/"voices.json").write_bytes(server.pack_json([voice]))
+            store = server.Store(home, self.gateway)
+            library = store.public_library()
+            self.assertTrue(library["migratedLegacy"])
+            folders = {f["name"]:f for f in library["folders"]}
+            self.assertEqual({"角色 IP", "森林", "空分组", "音色素材"}, set(folders))
+            self.assertEqual(folders["角色 IP"]["id"], folders["森林"]["parentId"])
+            characters = {i["legacyCharacterId"]:i for i in library["items"] if "legacyCharacterId" in i}
+            saved = characters[char["id"]]
+            self.assertEqual(("image", "小鹿", "棕色", ["角色", "森林"], folders["森林"]["id"]),
+                             (saved["type"], saved["title"], saved["text"], saved["tags"], saved["folderId"]))
+            self.assertEqual(PNG, (home/"library"/saved["filename"]).read_bytes())
+            self.assertEqual(dict(module="kids", role="import", taskLabel="IP 角色"), saved["source"])
+            self.assertFalse(characters[missing["id"]]["available"])
+            saved_voice = next(i for i in library["items"] if i.get("legacyVoiceId") == voice["id"])
+            self.assertEqual(("audio", "参考", "原文", ["音色"], 1),
+                             (saved_voice["type"], saved_voice["title"], saved_voice["text"], saved_voice["tags"], saved_voice["created"]))
+            self.assertEqual(AUDIO, (home/"library"/saved_voice["filename"]).read_bytes())
+            self.assertEqual(dict(module="media", role="import", taskLabel="参考音色"), saved_voice["source"])
+            self.assertEqual(library, server.Store(home, self.gateway).public_library())
+            # Simulate an interruption immediately before the migration marker was saved.
+            store.save("library", dict(store.library, migratedLegacy=False))
+            retried = server.Store(home, self.gateway).public_library()
+            self.assertEqual([i["id"] for i in library["items"]], [i["id"] for i in retried["items"]])
+            self.assertEqual(library["folders"], retried["folders"])
+            self.assertEqual(2, len(list((home/"library").iterdir())))
+
+    def test_library_legacy_sync_updates_in_place_and_delete_is_independent(self):
+        self.api("characters/groups", {"name":"A"})
+        self.api("characters/groups", {"name":"B"})
+        character = self.api("characters/items", dict(name="old", group="A", prompt="description", mime="image/png", dataBase64=b64(PNG)))
+        voice = self.api("voices", dict(name="voice", transcript="hello", mime="audio/wav", dataBase64=b64(AUDIO)))
+        initial = self.api("state")["library"]
+        self.assertEqual(2, len(initial["items"]))
+        mirror_char, mirror_voice = initial["items"]
+        self.api("library/items/"+mirror_char["id"], dict(favorite=False), method="PUT")
+        self.api("characters/items/"+character["id"], dict(name="new", group="B", prompt="new prompt",
+                                                          mime="image/jpeg", dataBase64=b64(b"new picture")), method="PUT")
+        self.api("voices/"+voice["id"], dict(name="new voice", transcript="new text", mime="audio/webm",
+                                            dataBase64=b64(b"new audio")), method="PUT")
+        updated = self.api("state")["library"]
+        self.assertEqual(2, len(updated["items"]))
+        char, audio = updated["items"]
+        self.assertEqual((mirror_char["id"], character["id"], "new", "new prompt", False),
+                         (char["id"], char["legacyCharacterId"], char["title"], char["text"], char["favorite"]))
+        self.assertEqual("B", next(f["name"] for f in updated["folders"] if f["id"] == char["folderId"]))
+        self.assertEqual((mirror_voice["id"], voice["id"], "new voice", "new text"),
+                         (audio["id"], audio["legacyVoiceId"], audio["title"], audio["text"]))
+        for old, new, raw in ((mirror_char, char, b"new picture"), (mirror_voice, audio, b"new audio")):
+            self.assertEqual(404, self.request(old["url"])[0])
+            self.assertEqual(raw, self.request(new["url"])[2])
+        self.api("characters/items/"+character["id"], method="DELETE")
+        self.api("voices/"+voice["id"], method="DELETE")
+        self.assertEqual(updated, self.api("state")["library"])
+        self.assertEqual(updated, server.Store(self.home, self.gateway).public_library())
 
     def test_ip_group_creation_is_idempotent_and_discovery_history_persists(self):
         self.configure()

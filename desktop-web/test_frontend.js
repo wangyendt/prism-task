@@ -86,6 +86,7 @@ test('all top-level pages, engines and media task composers render', async()=>{
     "mediaTask='video.studio';for(const mode of ['swap','refine','wan_refine','upscale']){draft(mediaTask).mode=mode;render();}",
     "page='workflows';for(const t of ['director','kids','script']){workflowTab=t;render();}",
     "page='workflows';workflowTab='kids';kids.tab='story';render();",
+    "page='library';render();",
     "page='history';render();",
     "page='settings';render();"
   ]) assert.doesNotThrow(()=>run(code),code);
@@ -220,6 +221,11 @@ test('native download uses the save bridge; browser download stays a link',async
     await link.listeners.click(event);
     assert.equal(prevented,true);
     assert.deepEqual(calls,[['/media/artifacts/example.mp4','example.mp4']]);
+    for(const folder of ['voices','library']){
+      const saved=run(`download({url:'/media/${folder}/fixture.wav',filename:'fixture.wav'})`);
+      await saved.listeners.click(event);
+      assert.deepEqual(calls.at(-1),[`/media/${folder}/fixture.wav`,'fixture.wav']);
+    }
     assert.match(run('settingsView().text()'),/打开本机数据目录/);
   }finally{delete context.window.pywebview;}
 });
@@ -649,7 +655,7 @@ const cls=(node,name)=>matchingNodes(node,n=>(n.className||'').split(/\s+/).incl
 const caption=(node,name)=>matchingNodes(node,n=>n.textContent===name);
 const fixtureAsset=(name,mime='image/png')=>({name,mime,size:864256,url:'/fixture/'+name});
 
-test('director and script casts import images directly; only kids exposes the library',async()=>{
+test('director and script casts import images directly; unified library is available in every mode',async()=>{
   const old=run('fileToAsset'),oldCast=run('director.cast'),oldTarget=run('script.target');
   context.fileToAsset=async file=>fixtureAsset(file.name);
   const picker=root=>matchingNodes(root,n=>n.type==='file'&&n.multiple)[0];
@@ -657,6 +663,7 @@ test('director and script casts import images directly; only kids exposes the li
     run('director.cast=[];page="workflows";workflowTab="director";render()');
     const root=byId('workspace');
     assert.doesNotMatch(run('directorView().text()'),/从角色素材库选择|小朋友模式/);
+    assert.match(run('directorView().text()'),/从素材库选角色 \/ 图片/);
     let pick=picker(root);
     assert.ok(pick);
     pick.files=[{name:' 小鹿.png'},{name:'Captain.v2.JPG'},{name:'image.png'}];
@@ -678,6 +685,7 @@ test('director and script casts import images directly; only kids exposes the li
     assert.equal(run('director.cast[0].image.name'),'new.png');
     assert.equal(caption(first,'替换图片').length,1);
     assert.doesNotMatch(run('script.target="director";scriptView().text()'),/从角色素材库选择/);
+    assert.match(run('scriptView().text()'),/从素材库选角色 \/ 图片/);
     assert.ok(picker(run('scriptView()')));
     assert.match(run('script.target="kids";scriptView().text()'),/从角色素材库选择/);
     assert.match(run('kidsStory().text()'),/从角色素材库选择/);
@@ -943,7 +951,7 @@ test('Codex and multi-image results reuse compact thumbnail grid and preserve im
     const grid=cls(dialog,'media-thumb-grid');
     assert.equal(grid.length,1);
     assert.equal(cls(grid[0],'media-thumb').length,2);
-    for(const name of ['下载','送去超清','转图生视频','转图生图','收入角色素材库'])assert.equal(caption(grid[0],name).length,2,name);
+    for(const name of ['下载','送去超清','转图生视频','转图生图','☆ 收藏到素材库'])assert.equal(caption(grid[0],name).length,2,name);
   } finally {run('codex.images=[];closeDialog();');delete context.imageFixtures;}
 });
 
@@ -2192,4 +2200,163 @@ test('failed reference image generation leaves cast and shots unchanged',()=>wit
   assert.equal(calls.length,1);assert.equal(run('script.cast.length'),1);
   assert.deepEqual(plain(run('script.shots[0].characterIds')),['cat']);
   assert.equal(run('assetRun'),null);
+}));
+
+// Exercise library controls against the exact Phase 1 response envelope, not
+// just static labels. All mutations return a fresh library snapshot.
+async function withLibraryHarness(callback){
+  const old={state:run('state'),api:run('api'),prepare:run('imagePrepared'),ui:run('({...libraryUI})'),page:run('page'),engine:run('engine'),task:run('mediaTask'),tab:run('workflowTab'),
+    codex:run('({...codex})'),llm:run('({...llm})'),director:run('({...director})'),kids:run('({...kids})'),script:run('({...script})'),drafts:run('({...drafts})'),
+    fetch:context.fetch,reader:context.FileReader,confirm:context.confirm,scroll:context.window.scrollTo};
+  const file=(id,type,title,folderId=null,favorite=true)=>{const mime={image:'image/png',video:'video/mp4',audio:'audio/wav'}[type],filename=id+({image:'.png',video:'.mp4',audio:'.wav'}[type]);return {id,type,title,folderId,favorite,text:'备注 '+title,tags:['视觉'],source:{role:'import'},mime,filename,url:'/media/library/'+filename,size:3,available:true};};
+  const assetLibrary={version:1,migratedLegacy:true,folders:[{id:'root',name:'角色 IP',parentId:null},{id:'child',name:'森林',parentId:'root'},{id:'other',name:'音色素材',parentId:null}],items:[
+    {id:'note',type:'text',title:'故事',folderId:'root',favorite:true,text:'小鹿的故事',tags:['剧本'],source:{role:'output'},available:true},
+    file('deer','image','小鹿','child'),file('cat','image','小猫',null,false),file('movie','video','电影','child'),file('sound','audio','声音','other'),{...file('lost','image','缺失','child'),available:false}]};
+  let library=plain(assetLibrary),next=0;const calls=[],prepared=[];
+  context.libraryFixture=plain(library);context.libOld=old;
+  context.libApi=async(route,body,method='POST')=>{
+    calls.push({route,body:plain(body),method});
+    const [,kind,id]=route.split('/');const entries=library[kind];let updated;
+    if(method==='POST'){
+      updated={id:'new-'+(++next),...plain(body)};
+      if(kind==='items'){updated.available=true;updated.title ||= updated.text?.slice(0,32)||updated.type;if(updated.type!=='text')Object.assign(updated,{filename:updated.id+'.png',url:'/media/library/'+updated.id+'.png',size:3});}
+      entries.push(updated);
+    }else if(method==='PUT'){updated=entries.find(i=>i.id===id);Object.assign(updated,plain(body));}
+    else if(method==='DELETE'){
+      if(kind==='folders'){const parent=entries.find(f=>f.id===id).parentId;for(const f of entries)if(f.parentId===id)f.parentId=parent;for(const i of library.items)if(i.folderId===id)i.folderId=parent;}
+      library[kind]=entries.filter(i=>i.id!==id);
+    }
+    return {...(updated?{[kind==='items'?'item':'folder']:plain(updated)}:{ok:true}),library:plain(library)};
+  };
+  context.libPrepare=async(blob,limit)=>{prepared.push(limit);return new Blob([await blob.text()],{type:'image/jpeg'});};
+  context.fetch=async url=>({ok:true,blob:async()=>new Blob([url],{type:url.endsWith('.mp4')?'video/mp4':url.endsWith('.wav')?'audio/wav':'image/png'})});
+  context.FileReader=class{readAsDataURL(blob){blob.arrayBuffer().then(data=>{this.result='data:'+blob.type+';base64,'+Buffer.from(data).toString('base64');this.onload();});}};
+  context.confirm=()=>true;context.window.scrollTo=()=>{};
+  try{
+    run(`while($('dialog').open)closeDialog();api=libApi;imagePrepared=libPrepare;state={...state,library:libraryFixture};Object.assign(libraryUI,{folderId:'__all__',type:'all',query:'',favoriteOnly:false,includeSubfolders:true,expanded:new Set(),lastFolderByType:{}});page='library';render()`);
+    await callback({calls,prepared,dialog:byId('dialog'),workspace:byId('workspace')});
+  }finally{
+    run(`while($('dialog').open)closeDialog();state=libOld.state;api=libOld.api;imagePrepared=libOld.prepare;Object.assign(libraryUI,libOld.ui);page=libOld.page;engine=libOld.engine;mediaTask=libOld.task;workflowTab=libOld.tab;Object.assign(codex,libOld.codex);Object.assign(llm,libOld.llm);Object.assign(director,libOld.director);Object.assign(kids,libOld.kids);Object.assign(script,libOld.script);for(const k of Object.keys(drafts))delete drafts[k];Object.assign(drafts,libOld.drafts);`);
+    context.fetch=old.fetch;context.FileReader=old.reader;context.confirm=old.confirm;context.window.scrollTo=old.scroll;context.document.activeElement=null;
+    delete context.libraryFixture;delete context.libOld;delete context.libApi;delete context.libPrepare;
+  }
+}
+const clickCaption=async(node,name)=>{const b=caption(node,name).find(n=>n.tagName==='button');assert.ok(b,'missing button '+name);await b.listeners.click();};
+const libraryTitles=node=>cls(node,'library-asset').map(x=>descendants(x,'h3')[0].textContent);
+const setInput=(input,value)=>{assert.ok(input);input.value=value;input.listeners.input?.();};
+
+test('library page tree, recursive counts, breadcrumbs, type, star and live search filters',()=>withLibraryHarness(async({workspace,dialog})=>{
+  assert.match(byId('nav').text(),/素材库/);assert.deepEqual(libraryTitles(workspace),['故事','小鹿','小猫','电影','声音','缺失']);
+  assert.ok(caption(workspace,'★ 星标收藏').length);assert.ok(caption(workspace,'未分类').length);
+  const root=cls(workspace,'library-tree-row').find(n=>n.text().includes('角色 IP'));
+  assert.match(root.text(),/4/);assert.equal(caption(workspace,'森林').length,0);
+  await cls(root,'library-tree-toggle')[0].listeners.click();await clickCaption(workspace,'森林');
+  assert.deepEqual(libraryTitles(workspace),['小鹿','电影','缺失']);
+  await clickCaption(workspace,'图片 (2)');assert.deepEqual(libraryTitles(workspace),['小鹿','缺失']);
+  const search=descendants(workspace,'input').find(n=>n.placeholder==='标题、正文、标签、来源…');setInput(search,'小鹿');assert.deepEqual(libraryTitles(workspace),['小鹿']);
+  setInput(search,'');await clickCaption(workspace,'全部 (3)');
+  await clickCaption(cls(workspace,'library-breadcrumbs')[0],'角色 IP');assert.equal(libraryTitles(workspace).length,4);
+  const nested=descendants(workspace,'label').find(n=>n.text().includes('含子目录')).querySelector('input');nested.checked=false;nested.listeners.change();assert.deepEqual(libraryTitles(workspace),['故事']);
+  await clickCaption(workspace,'+ 新建文本');assert.equal(descendants(dialog,'select')[0].value,'root');run('closeDialog()');
+  await clickCaption(workspace,'★ 星标收藏');assert.ok(!libraryTitles(workspace).includes('小猫'));
+  await clickCaption(workspace,'未分类');assert.deepEqual(libraryTitles(workspace),['小猫']);
+}));
+
+test('library folder create, rename, move, drag-drop and delete send the correct API requests',()=>withLibraryHarness(async({workspace,dialog,calls})=>{
+  await clickCaption(workspace,'+ 新建目录');setInput(descendants(dialog,'input')[0],'新目录');await clickCaption(dialog,'确认');
+  const folder=run('libraryUI.folderId');assert.equal(calls.at(-1).route,'library/folders');assert.equal(calls.at(-1).body.parentId,null);
+  let entry=cls(workspace,'library-tree-row').find(n=>n.text().includes('新目录'));
+  await clickCaption(entry,'✎');setInput(descendants(dialog,'input')[0],'改名');setInput(descendants(dialog,'select')[0],'root');await clickCaption(dialog,'确认');
+  assert.deepEqual(calls.at(-1),{route:'library/folders/'+folder,body:{name:'改名',parentId:'root'},method:'PUT'});
+  await clickCaption(workspace,'全部素材');const tile=cls(workspace,'library-asset').find(n=>n.text().includes('小猫'));
+  const data={};tile.listeners.dragstart({dataTransfer:{setData(k,v){data[k]=v;}}});assert.equal(data['text/x-prism-library-item'],'cat');
+  entry=cls(workspace,'library-tree-row').find(n=>n.text().includes('改名'));assert.ok(entry);
+  await entry.listeners.drop({dataTransfer:{getData:k=>data[k]},preventDefault(){}});assert.equal(run('state.library.items.find(i=>i.id==="cat").folderId'),folder);
+  entry=cls(workspace,'library-tree-row').find(n=>n.text().includes('改名'));await clickCaption(entry,'×');setInput(descendants(dialog,'select')[0],'delete_all');await clickCaption(dialog,'确认删除');
+  assert.deepEqual(calls.at(-1),{route:'library/folders/'+folder,body:{mode:'delete_all'},method:'DELETE'});
+}));
+
+test('save dialog creates a folder inline, remembers it, saves tags and edits/moves/deletes assets',()=>withLibraryHarness(async({workspace,dialog,calls})=>{
+  run(`openSaveToLibraryDialog({type:'text',text:'正文',title:'新文本',source:{module:'codex',role:'input'}})`);
+  assert.equal(descendants(dialog,'input').find(n=>n.type==='checkbox').checked,true);
+  await clickCaption(dialog,'+ 新建目录');setInput(descendants(dialog,'input')[0],'收藏目录');await clickCaption(dialog,'确认');
+  const folder=calls.at(-1).route==='library/folders'&&run('state.library.folders.at(-1).id');assert.equal(descendants(dialog,'select')[0].value,folder);
+  const tags=descendants(dialog,'input').filter(n=>n.type==='text').at(-1);setInput(tags,'甲, 乙, 甲');await clickCaption(dialog,'收藏到素材库');
+  assert.deepEqual(calls.at(-1).body,{type:'text',title:'新文本',folderId:folder,favorite:true,text:'正文',tags:['甲','乙'],source:{module:'codex',role:'input'}});
+  run(`openSaveToLibraryDialog({type:'text',text:'另一个'})`);assert.equal(descendants(dialog,'select')[0].value,folder);run('closeDialog()');
+  let tile=cls(workspace,'library-asset').find(n=>n.text().includes('新文本'));await clickCaption(tile,'★');assert.equal(calls.at(-1).body.favorite,false);
+  tile=cls(workspace,'library-asset').find(n=>n.text().includes('新文本'));await clickCaption(tile,'编辑');setInput(descendants(dialog,'input').find(n=>n.type==='text'),'已改名');await clickCaption(dialog,'保存修改');
+  tile=cls(workspace,'library-asset').find(n=>n.text().includes('已改名'));await clickCaption(tile,'移动');setInput(descendants(dialog,'select')[0],'other');await clickCaption(dialog,'确认移动');assert.equal(calls.at(-1).body.folderId,'other');
+  tile=cls(workspace,'library-asset').find(n=>n.text().includes('已改名'));await clickCaption(tile,'删除');assert.equal(calls.at(-1).method,'DELETE');assert.ok(!libraryTitles(workspace).includes('已改名'));
+}));
+
+test('library page drop imports text and every media type into the currently selected folder',()=>withLibraryHarness(async({workspace,calls})=>{
+  await clickCaption(workspace,'音色素材');
+  const files=[['notes.md','text/markdown'],['a.png','image/png'],['v.mp4','video/mp4'],['s.wav','audio/wav']].map(([name,type])=>Object.assign(new Blob(['content'],{type}),{name}));
+  await cls(workspace,'library-main')[0].listeners.drop({dataTransfer:{files},preventDefault(){}});
+  assert.deepEqual(calls.map(c=>c.body.type),['text','image','video','audio']);assert.ok(calls.every(c=>c.body.folderId==='other'));
+  assert.equal(calls[0].body.text,'content');assert.ok(calls.slice(1).every(c=>c.body.dataBase64==='Y29udGVudA=='));
+}));
+
+test('text picker appends/replaces prompt and system fields and returns to an open editor',()=>withLibraryHarness(async({dialog,calls})=>{
+  run(`openDialog('原编辑器',promptField(codex));codex.prompt='前文';`);const parent=dialog.children[0];
+  await clickCaption(dialog,'从素材库导入');assert.equal(dialog.className,'dialog-wide');await clickCaption(dialog,'追加');assert.equal(dialog.children[0],parent);assert.equal(run('codex.prompt'),'前文\n小鹿的故事');
+  await clickCaption(dialog,'从素材库导入');await clickCaption(dialog,'替换');assert.equal(run('codex.prompt'),'小鹿的故事');
+  await clickCaption(dialog,'☆ 收藏');await clickCaption(dialog,'收藏到素材库');assert.equal(calls.at(-1).body.text,'小鹿的故事');assert.equal(dialog.children[0],parent);run('closeDialog()');
+  for(const [view,field] of [['codexView()','codex.instructions'],['llmView()','llm.system'],['textEngine(script.text)','script.text.system']]){
+    run(`${field}=''`);const root=run(view),system=descendants(root,'details').find(n=>n.text().includes('系统提示词')&&caption(n,'从素材库导入').length);
+    assert.ok(system,view);await clickCaption(system,'从素材库导入');await clickCaption(dialog,'替换');assert.equal(run(field),'小鹿的故事');assert.ok(caption(system,'☆ 收藏').length);
+  }
+}));
+
+test('media picker enforces multi-selection capacity, preserves checked items across search and prepares batch files',()=>withLibraryHarness(async({dialog,prepared})=>{
+  run(`var importedLibraryAssets=[];var librarySlot=fileInput('image',[],v=>{importedLibraryAssets=v;},{multiple:true,batch:true,prepare:3000000,capacity:()=>2})`);
+  await clickCaption(run('librarySlot'),'从素材库导入');assert.match(dialog.text(),/已选 0 \/ 2/);
+  const select=title=>cls(dialog,'library-asset').find(n=>n.text().includes(title)).querySelector('input');
+  assert.equal(select('缺失').disabled,true);
+  let box=select('小鹿');box.checked=true;box.listeners.change();assert.match(dialog.text(),/已选 1 \/ 2/);
+  const search=descendants(dialog,'input').find(n=>n.placeholder==='标题、正文、标签、来源…');setInput(search,'小猫');box=select('小猫');box.checked=true;box.listeners.change();assert.match(dialog.text(),/已选 2 \/ 2/);
+  await clickCaption(dialog,'确认导入');assert.deepEqual(Array.from(run('importedLibraryAssets.map(a=>a.name)')),['小鹿','小猫']);assert.deepEqual(prepared,[3000000,3000000]);
+  assert.ok(run('importedLibraryAssets.every(a=>a.blob&&a.url.startsWith("blob:"))'));
+}));
+
+test('unified cast and voice import carry media metadata; Use sends assets to compatible drafts',()=>withLibraryHarness(async({dialog})=>{
+  for(const target of ['director','kids','script']){
+    run(`${target}.cast=[]`);const root=run(`castPicker(${target})`);await clickCaption(root,'从素材库选角色 / 图片');
+    const tile=cls(dialog,'library-asset').find(n=>n.text().includes('小鹿')),box=tile.querySelector('input');box.checked=true;box.listeners.change();await clickCaption(dialog,'确认导入');
+    assert.equal(run(`${target}.cast[0].name`),'小鹿');assert.equal(run(`${target}.cast[0].description`),'备注 小鹿');assert.ok(caption(run(`castPicker(${target})`),'☆ 收藏').length);
+  }
+  run(`drafts.tts={profile:'voxcpm2',ttsMode:'clone',slots:{},prompt:'',prompt_text:'',consent:true};`);
+  await clickCaption(run('voiceLibrary(draft("tts"))'),'从素材库导入音频');await clickCaption(dialog,'选择');assert.equal(run('draft("tts").prompt_text'),'备注 声音');assert.equal(run('draft("tts").consent'),false);
+  run(`drafts.extend_video={...draft('extend_video'),slots:{}};useLibraryItem(state.library.items.find(i=>i.id==='movie'))`);await clickCaption(dialog,'视频续写');assert.equal(run('mediaTask'),'extend_video');assert.ok(run('draft("extend_video").slots.video.blob'));
+  run(`llm.prompt='';useLibraryItem(state.library.items.find(i=>i.id==='note'))`);await clickCaption(dialog,'本地模型提示词');assert.equal(run('llm.prompt'),'小鹿的故事');assert.equal(run('engine'),'llm');
+}));
+
+test('job result bookmarks preserve prompt/output provenance and use artifact/reference filenames',()=>withLibraryHarness(async({dialog,calls})=>{
+  run(`showJob({localId:'job',engineTag:'media',taskLabel:'创作',prompt:'输入提示',status:'completed',result:{text:'输出文本'},artifacts:[{kind:'image',filename:'out.png',url:'/media/artifacts/out.png'},{kind:'video',filename:'out.mp4',url:'/media/artifacts/out.mp4'},{kind:'audio',filename:'out.wav',url:'/media/artifacts/out.wav'}],references:[{mime:'image/png',filename:'ref.png',url:'/media/references/ref.png'},{mime:'audio/wav',filename:'ref.wav',url:'/media/references/ref.wav'}]})`);
+  assert.ok(caption(dialog,'复制输入').length);const original=dialog.children[0];
+  for(const [name,text,role] of [['☆ 收藏输入提示词','输入提示','input'],['☆ 收藏输出文本','输出文本','output']]){await clickCaption(dialog,name);await clickCaption(dialog,'收藏到素材库');assert.equal(calls.at(-1).body.text,text);assert.equal(calls.at(-1).body.source.role,role);assert.equal(dialog.children[0],original);}
+  for(let i=0;i<3;i++){
+    await caption(dialog,'☆ 收藏到素材库')[i].listeners.click();await clickCaption(dialog,'收藏到素材库');assert.equal(calls.at(-1).body.fromArtifact,['out.png','out.mp4','out.wav'][i]);assert.equal(calls.at(-1).body.text,'输入提示');assert.equal(calls.at(-1).body.source.jobId,'job');
+  }
+  for(let i=0;i<2;i++){await caption(dialog,'☆ 收藏')[i].listeners.click();await clickCaption(dialog,'收藏到素材库');assert.equal(calls.at(-1).body.fromReference,['ref.png','ref.wav'][i]);assert.equal(calls.at(-1).body.source.role,'input');}
+  assert.equal(run('viewedJob'),'job');run('closeDialog()');
+}));
+
+test('media cards replace bytes on edit and single-preview inputs bookmark detached media',()=>withLibraryHarness(async({dialog,workspace,calls})=>{
+  const tile=cls(workspace,'library-asset').find(n=>n.text().includes('电影'));
+  await clickCaption(tile,'编辑');const pick=descendants(dialog,'input').find(n=>n.type==='file');
+  pick.files=[Object.assign(new Blob(['replacement'],{type:'video/mp4'}),{name:'replacement.mp4'})];await pick.onchange();
+  await clickCaption(dialog,'保存修改');assert.equal(calls.at(-1).method,'PUT');assert.equal(calls.at(-1).route,'library/items/movie');assert.equal(calls.at(-1).body.mime,'video/mp4');assert.equal(calls.at(-1).body.dataBase64,'cmVwbGFjZW1lbnQ=');
+  run(`var singleLibraryAsset=null;var singleLibraryInput=fileInput('audio',[],a=>singleLibraryAsset=a)`);
+  await clickCaption(run('singleLibraryInput'),'从素材库导入');await clickCaption(dialog,'选择');assert.ok(run('singleLibraryAsset.blob'));
+  const input=run(`fileInput('audio',[singleLibraryAsset],()=>{})`);await clickCaption(input,'☆ 收藏');await clickCaption(dialog,'收藏到素材库');assert.equal(calls.at(-1).body.type,'audio');assert.equal(calls.at(-1).body.mime,'audio/wav');assert.ok(calls.at(-1).body.dataBase64);
+}));
+
+test('Kids link opens the IP directory; script and suggested asset outputs bookmark through the common dialog',()=>withLibraryHarness(async({dialog,calls})=>{
+  run(`page='workflows';workflowTab='kids';kids.tab='library';render()`);const workspace=byId('workspace');assert.match(workspace.text(),/IP 角色工坊/);
+  await clickCaption(workspace,'前往统一素材库 →');assert.equal(run('page'),'library');assert.equal(run('libraryUI.folderId'),'root');
+  run(`script.cast=[];script.title='森林剧本';script.raw='剧本正文';script.shots=[{prompt:'走进森林',frames:73,characterIds:[]}];script.assets=[{name:'森林图',type:'scene',prompt:'森林全景'}];page='workflows';workflowTab='script';render()`);
+  await clickCaption(workspace,'☆ 收藏提示词');await clickCaption(dialog,'收藏到素材库');assert.equal(calls.at(-1).body.text,'森林全景');assert.equal(calls.at(-1).body.source.role,'output');
+  await clickCaption(workspace,'☆ 收藏剧本');await clickCaption(dialog,'收藏到素材库');assert.equal(calls.at(-1).body.text,'剧本正文');assert.equal(calls.at(-1).body.title,'森林剧本');
 }));

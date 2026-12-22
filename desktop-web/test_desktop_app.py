@@ -12,6 +12,29 @@ from desktop_app import DesktopBridge, embedded_server, smoke_check
 
 
 class NativeDesktopTests(unittest.TestCase):
+    def test_media_source_library_and_voices_reject_traversal(self):
+        with tempfile.TemporaryDirectory() as home, embedded_server(home) as server:
+            bridge = DesktopBridge(server)
+            root = server.store.home
+            for directory, name in (("library", "asset.webm"), ("voices", "voice.wav")):
+                source = root/directory/name
+                source.write_bytes(b"fixture media")
+                url = f"/media/{directory}/{name}"
+                self.assertEqual(source, bridge._media_source(url))
+                self.assertEqual(source, bridge._media_source(bridge._origin+url))
+            for bad in ("/media/library/../config.json", "/media/library/%2e%2e", "/media/library/..",
+                        "/media/library/..\\config.json", "/media/library/asset.webm?x=1",
+                        "/media/library/asset.webm#fragment", "/media/library/missing.webm",
+                        "//example.com/media/library/asset.webm", "https://example.com/media/library/asset.webm"):
+                with self.subTest(path=bad), self.assertRaises(ValueError):
+                    bridge._media_source(bad)
+            destination = root/"saved.webm"
+            bridge._window = Mock()
+            bridge._window.create_file_dialog.return_value = (str(destination),)
+            with patch.dict(sys.modules, {"webview": SimpleNamespace(FileDialog=SimpleNamespace(SAVE=30))}):
+                self.assertEqual({"ok":True}, bridge.save_file("/media/library/asset.webm", "clip.webm"))
+            self.assertEqual(b"fixture media", destination.read_bytes())
+
     def test_embedded_server_lifecycle_and_origin(self):
         with tempfile.TemporaryDirectory() as home:
             with embedded_server(home) as server:

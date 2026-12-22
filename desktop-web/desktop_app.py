@@ -32,7 +32,7 @@ class DesktopBridge:
         # Accept only root-relative media URLs or our exact loopback origin.
         if (url.scheme or url.netloc) and f"{url.scheme}://{url.netloc}" != self._origin:
             raise ValueError("Invalid media origin")
-        match = re.fullmatch(r"/media/(artifacts|references|characters)/([^/]+)", url.path)
+        match = re.fullmatch(r"/media/(artifacts|references|characters|voices|library)/([^/]+)", url.path)
         if not match or url.query or url.fragment or not NAME.fullmatch(match[2]):
             raise ValueError("Invalid media path")
         folder = self._server.store.home / match[1]
