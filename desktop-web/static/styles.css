@@ -252,6 +252,22 @@ textarea.voice-editor{min-height:120px;max-height:300px;overflow:auto;resize:ver
 .inline-extract-status[hidden],.inline-extract-progress[hidden]{display:none}
 .inline-extract-progress{width:100%;height:6px;accent-color:var(--accent,#69c9dc)}
 
+/* Shared H3 LoRA mounts in media and workflow forms. */
+.h3-loras {display:grid;gap:8px;margin-block:12px;}
+.h3-lora-summary {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
+.h3-lora-summary-text {color:var(--mint);font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;}
+.h3-lora-warning {margin:0;padding:8px 10px;border:1px solid var(--edge);border-radius:9px;color:var(--dawn);}
+.h3-lora-warning[hidden] {display:none;}
+.h3-lora-group {display:grid;gap:2px;padding:8px;border:1px solid var(--edge);border-radius:12px;}
+.h3-lora-group-heading {display:flex;align-items:center;justify-content:space-between;gap:6px;font-weight:600;font-size:13px;}
+.h3-lora-group-heading .badge {flex:none;padding:2px 7px;}
+.h3-lora-item {display:grid;gap:4px;padding:4px 0;border-bottom:1px solid var(--edge);}
+.h3-lora-item:last-child {border-bottom:0;}
+.h3-lora-item .check {min-height:36px;}
+.h3-lora-note {margin:0 0 4px 27px;font-size:12px;}
+.h3-lora-item .field {max-width:150px;}
+.h3-lora-item .check span {overflow-wrap:anywhere;}
+
 /* Unified asset library — the folder rail stays visually distinct from the media shelf. */
 .library-layout{display:grid;grid-template-columns:minmax(0,260px) minmax(0,1fr);gap:16px;align-items:start;margin-top:16px}
 .library-sidebar{min-width:0;background:var(--card);border:1px solid var(--edge);border-radius:16px;padding:12px 8px;position:sticky;top:90px;max-height:74vh;overflow:auto}

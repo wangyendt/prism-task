@@ -1217,6 +1217,42 @@ class Integration(unittest.TestCase):
         studio["job"]["frames"]=85
         self.api("media/submit",studio,status=400)
 
+    def test_h3_catalog_loras_and_eros_profiles_round_trip(self):
+        self.configure()
+        loras = [{"name": "H3_Motion_BoosterV2.safetensors", "strength": 0.6}]
+        catalog = {"tasks": {}, "routes": {"text_to_video": {"h3": "h3", "h3_eros": "eros"},
+                   "director": {"h3md": "base", "h3md_ref_eros": "refs"}},
+                   "h3_loras": [{"name": loras[0]["name"], "label": "Motion Booster", "default_strength": 0.6}]}
+        self.gateway.override = catalog
+        self.assertEqual(catalog, self.api("media/refresh", {}))
+        self.assertEqual(catalog["h3_loras"], self.server.store.catalogs["mediaCatalog"]["h3_loras"])
+        self.assertEqual(catalog["h3_loras"], self.api("state")["mediaCatalog"]["h3_loras"])
+        spec = dict(capability="text_to_video", profile="h3_eros", prompt="scene", frames=73, loras=loras)
+        job = self.api("media/submit", dict(kind="media", job=spec))
+        self.assertEqual(spec, self.gateway.calls[-1][3]["job"])
+        self.assertEqual(loras, job["retry"]["job"]["loras"])
+        self.api("media/submit", dict(kind="media", job=dict(spec, loras=[])))
+        self.assertNotIn("loras", self.gateway.calls[-1][3]["job"])
+        shots = [dict(prompt="first", frames=73), dict(prompt="second", frames=73, transition="continue")]
+        director = dict(capability="director", profile="h3md_ref_eros", shots=shots, loras=loras,
+                        characters=[dict(id="c", name="Cast", slot="ref0")])
+        body = dict(kind="media", job=director, files={"ref0":dict(mime="image/png", data=b64(PNG))})
+        result = self.api("media/submit", body)
+        self.assertEqual(director, self.gateway.calls[-1][3]["job"])
+        self.assertEqual(director, result["retry"]["job"])
+        self.assertEqual(124, sum(x["frames"] for x in shots)-22)
+        self.api("media/submit", dict(kind="media", job=dict(director, profile="h3md_eros", characters=[])))
+        for invalid in (None, {}, [dict(name="x", strength=True)], [dict(name="x", strength=3)],
+                        [dict(name="x", strength=-0.1)], [dict(name=" ", strength=1)], loras * 2,
+                        [dict(name=str(i), strength=1) for i in range(7)]):
+            self.api("media/submit", dict(kind="media", job=dict(spec, loras=invalid)), status=400)
+        for capability, profile in (("motion_transfer", "wan"), ("text_to_image", "flux"), ("tts", "voxcpm2")):
+            self.api("media/submit", dict(kind="media", job=dict(spec, capability=capability, profile=profile)), status=400)
+        self.api("media/submit", dict(body, job=dict(director, profile="h3md_eros")), status=400)
+        for invalid in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(server.Error):
+                server.validate_media_job("media", dict(spec, loras=[dict(name="x", strength=invalid)]), {})
+
     def test_director_shot_transitions_are_optional_and_validated(self):
         self.configure()
         shots = [dict(prompt="scene 1", frames=73, transition="continue"),

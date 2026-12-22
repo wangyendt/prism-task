@@ -506,7 +506,29 @@ def audio_mime(mime):
     return isinstance(mime, str) and mime in AUDIO_FORMATS and mime in MIME_EXT
 
 
+def supports_h3_loras(capability, profile):
+    if capability in ("text_to_video", "image_to_video", "first_last", "extend_video"):
+        return profile in ("h3", "h3_eros")
+    if capability == "reference_video":
+        return profile in ("h3", "h3_eros", "depth")
+    if capability == "motion_transfer":
+        return profile == "tara"
+    return capability == "director" and profile in ("h3md", "h3md_ref", "h3md_eros", "h3md_ref_eros")
+
+
 def validate_media_job(kind, job, files):
+    if "loras" in job:
+        loras = job["loras"]
+        require(kind == "media" and supports_h3_loras(job.get("capability"), job.get("profile")),
+                "此任务不支持 H3 LoRA")
+        require(isinstance(loras, list) and len(loras) <= 6, "最多挂载 6 个 H3 LoRA")
+        names = set()
+        for lora in loras:
+            require(isinstance(lora, dict) and isinstance(lora.get("name"), str)
+                    and lora["name"].strip() and lora["name"] not in names
+                    and type(lora.get("strength")) in (int, float) and 0 <= lora["strength"] <= 2,
+                    "H3 LoRA 名称须唯一，权重须为 0.0–2.0")
+            names.add(lora["name"])
     require(job.get("task") != "audio.clone" or kind == "studio", "参考音色需要高级视频工坊凭证")
     if kind == "llm":
         require(job.get("max_tokens", 1024) in {512,1024,2048,4096,8192,16384}, "生成长度无效")
@@ -555,7 +577,7 @@ def validate_media_job(kind, job, files):
                     c.get("slot") == "ref"+str(index) and c["slot"] in files,
                     "每位角色需要唯一 ID、名称与参考图片")
             ids.add(c["id"])
-        require(job.get("profile") == ("h3md_ref" if characters else "h3md"), "导演模型无效")
+        require(job.get("profile") in (("h3md_ref", "h3md_ref_eros") if characters else ("h3md", "h3md_eros")), "导演模型无效")
         for shot in shots:
             if "transition" in shot:
                 transition = shot.get("transition")
@@ -1118,6 +1140,8 @@ class Store:
             nonblank(job.get("profile"), "请选择模型")
             nonblank(job.get("prompt"), "请输入提示词")
         validate_media_job(kind, job, files)
+        if payload["job"].get("loras") == []:
+            payload["job"].pop("loras")
         refs, total = [], 0
         if kind != "llm":
             payload["files"] = {}

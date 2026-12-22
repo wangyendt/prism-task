@@ -1797,18 +1797,19 @@ test('director shot transitions survive script import, submission and history co
     if(target==='kids')run('kids.cast=[];kids.shots=cloneShots(script.shots)');
     await run(`submitDirector(${target},${JSON.stringify(target==='kids'?'小朋友模式':'导演模式')})`);
     const {job,workflowDraft,taskLabel}=calls.at(-1).body;
-    assert.deepEqual(job.shots.map(s=>s.transition),['continue','cut',undefined]);
-    assert.equal(Object.hasOwn(job.shots[2],'transition'),false);
+    assert.deepEqual(job.shots.map(s=>s.transition),[undefined,'cut','continue']);
+    assert.equal(Object.hasOwn(job.shots[0],'transition'),false);
+    assert.equal(run('netDirectorFrames('+target+'.shots)'),197);
     context.transitionHistory={kind:'media',engineTag:'workflow',taskLabel,workflowDraft,retry:{job}};
     await run('continueJob(transitionHistory)');
-    assert.deepEqual(Array.from(run(`${target}.shots.map(s=>s.transition)`)),['continue','cut',undefined]);
-    assert.equal(run(`Object.hasOwn(${target}.shots[2],'transition')`),false);
+    assert.deepEqual(Array.from(run(`${target}.shots.map(s=>s.transition)`)),[undefined,'cut','continue']);
+    assert.equal(run(`Object.hasOwn(${target}.shots[0],'transition')`),false);
     await run(`submitDirector(${target},"test")`);
     assert.deepEqual(calls.at(-1).body.job,job);
   }
   run("director.shots[2].transition='invalid'");
   await run('submitDirector(director,"导演模式")');
-  assert.equal(Object.hasOwn(calls.at(-1).body.job.shots[2],'transition'),false);
+  assert.equal(calls.at(-1).body.job.shots[2].transition,'continue');
   delete context.transitionHistory;
 }));
 
@@ -1819,19 +1820,21 @@ test('shot editor toggle stays in the header, flips both ways and leaves other s
   const headers=()=>cls(byId('workspace'),'shot-header');
   assert.equal(headers().length,2);
   const toggle=i=>findClass(headers()[i],'shot-transition');
-  assert.deepEqual(headers()[0].children.map(n=>n.textContent),['镜头 1','连续','↑','↓','删除']);
-  assert.equal(toggle(0).title,'切镜处服务端可多卡分段并行渲染');
-  assert.equal(toggle(0).attributes['aria-pressed'],'false');
+  assert.deepEqual(headers()[0].children.map(n=>n.textContent),['镜头 1','首镜','↑','↓','删除']);
+  assert.equal(toggle(0).disabled,true);
+  assert.equal(toggle(0).title,'首镜无衔接');
   assert.equal(toggle(1).textContent,'切镜');
   await toggle(0).listeners.click();
-  assert.equal(run('director.shots[0].transition'),'cut');
-  assert.equal(toggle(0).textContent,'切镜');
-  assert.equal(toggle(0).attributes['aria-pressed'],'true');
-  await toggle(0).listeners.click();
-  assert.equal(toggle(0).textContent,'连续');
-  assert.equal(toggle(0).attributes['aria-pressed'],'false');
+  assert.equal(run('director.shots[0].transition'),undefined);
+  await toggle(1).listeners.click();
+  assert.equal(toggle(1).textContent,'连续 (22帧衔接)');
+  assert.equal(run('netDirectorFrames(director.shots)'),175);
+  assert.match(byId('workspace').text(),/净时长 7.29 秒/);
+  await toggle(1).listeners.click();
+  assert.equal(toggle(1).textContent,'切镜');
+  assert.equal(run('netDirectorFrames(director.shots)'),197);
   assert.deepEqual(plain(run('director.shots')),[
-    {prompt:'First',frames:73,characterIds:[],transition:'continue'},
+    {prompt:'First',frames:73,characterIds:[]},
     {prompt:'Second',frames:124,characterIds:[],transition:'cut'}]);
   assert.equal(run('script.shots[0].transition'),undefined);
 }));
@@ -2346,6 +2349,200 @@ test('dimension match ignores stale probes after a task switch, replacement, rem
   }
 }));
 
+test('H3 catalog mounts, strength validation, Eros submission and history restore',()=>withPhaseHarness(async({calls,configure,respond})=>{
+  const oldCatalog=run('state.mediaCatalog');
+  try{
+    run(`state.mediaCatalog={tasks:{},routes:{text_to_video:{h3:'h3',h3_eros:'eros'},director:{h3md:'base',h3md_eros:'eros',h3md_ref_eros:'ref'}},
+      h3_loras:[{name:'motion.safetensors',label:'Motion Booster',default_strength:0.6},null,{name:'bad',default_strength:3}]}`);
+    assert.deepEqual(plain(run('profiles("text_to_video")')),{h3:'H3',h3_eros:'H3 Eros Max'});
+    assert.equal(run('profileName("director","h3md_ref_eros")'),'H3 Eros Max');
+    assert.equal(run('catalogH3Loras().size'),1);
+    run(`engine='media';page='create';mediaTask='text_to_video';Object.assign(draft(mediaTask),{profile:'h3_eros',prompt:'scene',width:832,height:480,frames:73,seed:'',loras:[]});render()`);
+    const loraForm=()=>findClass(byId('workspace'),'h3-loras');
+    assert.match(loraForm().text(),/Motion Booster/);
+    const checkbox=()=>loraForm().querySelector('input');
+    checkbox().checked=true;checkbox().listeners.change();
+    assert.deepEqual(plain(run('draft(mediaTask).loras')),[{name:'motion.safetensors',strength:0.6}]);
+    const strength=cls(loraForm(),'field')[0].querySelector('input');
+    assert.equal(strength.type,'number');
+    assert.equal(Number(strength.value),0.6);
+    strength.value='0.8';strength.listeners.input();
+    assert.equal(run('draft(mediaTask).loras[0].strength'),0.8);
+    strength.value='0.6';strength.listeners.input();
+    assert.match(loraForm().text(),/0.3.*0.5.*0.6.*0.8.*1.0/);
+    respond(()=>({status:'queued'}));
+    await run('submitMedia(mediaTask,draft(mediaTask))');
+    const mediaJob=calls.at(-1).body.job;
+    assert.equal(mediaJob.profile,'h3_eros');
+    assert.deepEqual(mediaJob.loras,[{name:'motion.safetensors',strength:0.6}]);
+    context.erosHistory={kind:'media',retry:{job:mediaJob}};
+    await run('continueJob(erosHistory)');
+    assert.deepEqual(plain(run('draft("text_to_video").loras')),mediaJob.loras);
+    run('draft("text_to_video").loras[0].strength=NaN');
+    await assert.rejects(run('submitMedia("text_to_video",draft("text_to_video"))'),/H3 LoRA/);
+    run('draft("text_to_video").loras=[]');
+    await run('submitMedia("text_to_video",draft("text_to_video"))');
+    assert.equal(Object.hasOwn(calls.at(-1).body.job,'loras'),false);
+    for(const code of ['validH3Loras([{name:"x",strength:Infinity}])','validH3Loras([{name:" ",strength:0}])',
+      'validH3Loras([{name:"x",strength:0},{name:"x",strength:2}])','validH3Loras(Array.from({length:7},(_,i)=>({name:String(i),strength:1})))',
+      'supportsH3Loras("motion_transfer","wan")','supportsH3Loras("video.studio","h3")'])assert.equal(run(code),false);
+    assert.equal(run('supportsH3Loras("motion_transfer","tara")'),true);
+    assert.equal(run('validH3Loras([{name:"x",strength:0},{name:"y",strength:2}])'),true);
+    run(`Object.assign(director,videoDefaults(),{videoModel:'h3_eros',loras:[{name:'motion.safetensors',strength:0.8}],
+      cast:[],shots:[{prompt:'first',frames:73,characterIds:[]},{prompt:'second',frames:73,characterIds:[]}]})`);
+    await run('submitDirector(director,"导演模式")');
+    const {job,workflowDraft}=calls.at(-1).body;
+    assert.equal(job.profile,'h3md_eros');assert.equal(job.shots[1].transition,'continue');
+    assert.equal(run('netDirectorFrames(director.shots)'),124);
+    assert.equal(workflowDraft.videoModel,'h3_eros');assert.deepEqual(job.loras,workflowDraft.loras);
+    context.erosHistory={kind:'media',engineTag:'workflow',taskLabel:'导演模式',retry:{job}};
+    await run('continueJob(erosHistory)');
+    assert.equal(run('director.videoModel'),'h3_eros');assert.deepEqual(plain(run('director.loras')),job.loras);
+    assert.match(run('directorView()').text(),/H3 Eros Max/);
+    run("director.cast=[{id:'cat',name:'猫',image:fileAsset(new Blob(['cat'],{type:'image/png'}),'cat.png')}];director.shots[0].characterIds=['cat']");
+    await run('submitDirector(director,"导演模式")');
+    const refJob=calls.at(-1).body.job;
+    assert.equal(refJob.profile,'h3md_ref_eros');
+    assert.deepEqual(refJob.loras,job.loras);
+    assert.deepEqual(Object.keys(calls.at(-1).body.files),['ref0']);
+    run('director.loras.push({name:"motion.safetensors",strength:1})');
+    await assert.rejects(run('submitDirector(director,"导演模式")'),/H3 LoRA/);
+  }finally{context.erosCatalog=oldCatalog;run('state.mediaCatalog=erosCatalog');delete context.erosHistory;delete context.erosCatalog;}
+}));
+
+test('H3 LoRA metadata, legacy inference, task contexts and catalog-only preset matching',()=>{
+  const old=run('state.mediaCatalog');
+  context.loraMetadataFixture={h3_loras:[
+    {name:'h3/general/H3_MOTION_BOOSTERV2.SAFETENSORS',label:'Motion',default_strength:0.8},
+    {name:'h3\\general\\hmnsfw_v4.safetensors',label:'Realism',default_strength:0.6},
+    {name:'h3/ref2va/MysticXXX_MMH3-V5-ref2va.safetensors',label:'Ref',default_strength:0.7,
+      group:'ref2va',group_label:'多图 / 导演推荐 (REF2VA)',recommended_for:['ref2va','director',null],note:'多图参考/导演模式适配'},
+    {name:'legacy/FL2VA.safetensors',label:'Single',default_strength:0.3},
+    {name:'legacy/ReF2V.safetensors',default_strength:0.3},
+    {name:'ref2va/override.safetensors',default_strength:0.2,group:'general'},
+    {name:'legacy/I2V.safetensors',default_strength:0.2,group:'bad'},
+    {name:'H3_Motion_BoosterV2-other.safetensors',default_strength:0.5}
+  ]};
+  try{
+    run('state.mediaCatalog=loraMetadataFixture');
+    const entries=plain(run('[...catalogH3Loras().values()]'));
+    assert.deepEqual(entries.map(l=>l.group),['general','general','ref2va','i2v','ref2va','general','i2v','general']);
+    assert.deepEqual(entries[2].recommended_for,['ref2va','director']);
+    assert.equal(entries[2].note,'多图参考/导演模式适配');
+    assert.equal(entries[3].group_label,'单图 / 首尾帧推荐 (I2V)');
+    assert.deepEqual(entries[3].recommended_for,[]);assert.equal(entries[3].note,'');
+    for(const task of ['text_to_video','image_to_video','first_last','extend_video'])
+      for(const profile of ['h3','h3_eros'])assert.equal(run(`loraTaskContext("${task}","${profile}")`),'fl2va');
+    for(const profile of ['h3','h3_eros','depth'])assert.equal(run(`loraTaskContext("reference_video","${profile}")`),'ref2va');
+    assert.equal(run('loraTaskContext("motion_transfer","tara")'),'ref2va');
+    assert.equal(run('loraTaskContext("motion_transfer","wan")'),'');
+    for(const profile of ['h3md_ref','h3md_ref_eros'])assert.equal(run(`loraTaskContext("director","${profile}")`),'director');
+    for(const profile of ['h3md','h3md_eros'])assert.equal(run(`loraTaskContext("director","${profile}")`),'fl2va');
+    const presets=plain(run('availableLoraPresets(catalogH3Loras().values(),"director")'));
+    assert.deepEqual(presets.map(p=>p.label),['动态增强','综合写实','多图/导演推荐']);
+    assert.deepEqual(presets.map(p=>p.selections),[
+      [{name:entries[0].name,strength:0.6}],
+      [{name:entries[0].name,strength:0.5},{name:entries[1].name,strength:0.6}],
+      [{name:entries[0].name,strength:0.5},{name:entries[2].name,strength:0.7}]
+    ]);
+    assert.equal(run('availableLoraPresets(catalogH3Loras().values(),"fl2va").length'),2);
+    assert.equal(run('availableLoraPresets([...catalogH3Loras().values()].slice(1),"director").length'),0);
+    assert.equal(run('availableLoraPresets([...catalogH3Loras().values()].slice(0,1),"director").length'),1);
+    assert.equal(run('highLoraWeight([0.1,1,1.3,0.1].map(strength=>({strength})))'),false);
+    assert.equal(run('highLoraWeight([0.1,1,1.3,0.101].map(strength=>({strength})))'),true);
+  }finally{context.loraOldCatalog=old;run('state.mediaCatalog=loraOldCatalog');delete context.loraOldCatalog;delete context.loraMetadataFixture;}
+});
+
+test('H3 LoRA grouped controls reorder with actual media and Director/Kids context, retain hybrid mounts',()=>withPhaseHarness(async({configure})=>{
+  context.loraGroupOldDrafts=run('({reference_video:drafts.reference_video,first_last:drafts.first_last,task:mediaTask})');
+  context.loraGroupFixture={tasks:{},routes:{},
+    h3_loras:[{name:'i2v/single.safetensors',label:'Single',default_strength:0.4},
+      {name:'ref2va/ref.safetensors',label:'Ref',default_strength:0.7,note:'多图参考'},
+      {name:'motion.safetensors',label:'Motion',default_strength:0.6}]};
+  try{
+    run('state.mediaCatalog=loraGroupFixture;delete drafts.reference_video;delete drafts.first_last');
+    const headers=pane=>cls(pane,'h3-lora-group-heading').map(n=>n.children[0].textContent);
+    const referenceOrder=['通用（全 H3）','多图 / 导演推荐 (REF2VA)','单图 / 首尾帧推荐 (I2V) · Hybrid 可混搭'];
+    const singleOrder=['通用（全 H3）','单图 / 首尾帧推荐 (I2V)','多图 / 导演推荐 (REF2VA) · Hybrid 可混搭'];
+    run('Object.assign(draft("reference_video"),{profile:"depth",loras:[{name:"i2v/single.safetensors",strength:0.4}]});mediaTask="reference_video"');
+    let pane=run('mediaView()');
+    assert.deepEqual(headers(pane),referenceOrder);
+    assert.equal(caption(cls(pane,'h3-lora-group-heading')[1],'推荐').length,1);
+    assert.equal(cls(pane,'h3-lora-note')[0].textContent,'多图参考');
+    assert.equal(cls(findClass(pane,'h3-loras'),'field').length,1);
+    run('Object.assign(draft("first_last"),{profile:"h3_eros",loras:[]});mediaTask="first_last"');
+    pane=run('mediaView()');
+    assert.deepEqual(headers(pane),singleOrder);
+    assert.equal(cls(findClass(pane,'h3-loras'),'field').length,0);
+    for(const target of ['director','kids']){
+      configure(target,{cast:[],videoModel:'h3_eros',loras:[]});
+      assert.deepEqual(headers(run(`videoModelControls(${target})`)),singleOrder);
+      run(`${target}.cast=[{id:'ref',name:'Reference'}]`);
+      assert.deepEqual(headers(run(`videoModelControls(${target})`)),referenceOrder);
+    }
+    run('state.mediaCatalog.h3_loras=state.mediaCatalog.h3_loras.filter(l=>l.name==="motion.safetensors")');
+    assert.deepEqual(headers(run('videoModelControls(director)')),['通用（全 H3）']);
+  }finally{
+    run('mediaTask=loraGroupOldDrafts.task;for(const task of ["reference_video","first_last"]){if(loraGroupOldDrafts[task])drafts[task]=loraGroupOldDrafts[task];else delete drafts[task]}');
+    delete context.loraGroupOldDrafts;delete context.loraGroupFixture;
+  }
+}));
+
+test('H3 LoRA preset replacement, clear, live warning, hybrid selection and six-mount limit',()=>withPhaseHarness(async({calls,respond})=>{
+  const oldEngine=run('engine'),oldMediaTask=run('mediaTask'),oldDraft=run('drafts.text_to_video');
+  context.loraUXFixture={tasks:{},routes:{},h3_loras:[
+    {name:'h3/general/H3_Motion_BoosterV2.safetensors',label:'Motion',default_strength:0.6},
+    {name:'h3/general/HMNSFW_V4.safetensors',label:'Realism',default_strength:0.6},
+    {name:'h3/ref2va/MysticXXX_MMH3-V5-ref2va.safetensors',label:'Ref',default_strength:0.7},
+    {name:'h3/i2v/single.safetensors',label:'Single',default_strength:0.1},
+    ...Array.from({length:3},(_,i)=>({name:'extra'+i,label:'Extra '+i,default_strength:0.1}))
+  ]};
+  try{
+    run('state.mediaCatalog=loraUXFixture;delete drafts.text_to_video;engine="media";page="create";mediaTask="text_to_video";Object.assign(draft(mediaTask),{profile:"h3",prompt:"scene",frames:73,loras:[{name:"missing.safetensors",strength:0.2}]});render()');
+    const form=()=>findClass(byId('workspace'),'h3-loras');
+    const summary=()=>findClass(form(),'h3-lora-summary-text').textContent;
+    const warning=()=>findClass(form(),'h3-lora-warning');
+    const click=async text=>{const matches=caption(form(),text).filter(n=>n.tagName==='button');assert.equal(matches.length,1,text);await matches[0].listeners.click();};
+    assert.equal(summary(),'已挂 1 / 6 · 总权重 0.2');
+    assert.equal(caption(form(),'多图/导演推荐').length,0);
+    await click('综合写实');
+    const expected=context.loraUXFixture.h3_loras.slice(0,2).map((l,i)=>({name:l.name,strength:i?0.6:0.5}));
+    assert.deepEqual(plain(run('draft(mediaTask).loras')),expected);
+    assert.equal(summary(),'已挂 2 / 6 · 总权重 1.1');
+    assert.equal(warning().hidden,true);
+    const weight=cls(form(),'field')[0].querySelector('input');
+    weight.value='2';weight.listeners.input();
+    assert.equal(summary(),'已挂 2 / 6 · 总权重 2.6');assert.equal(warning().hidden,false);
+    weight.value='1.9';weight.listeners.input();
+    assert.equal(summary(),'已挂 2 / 6 · 总权重 2.5');assert.equal(warning().hidden,true);
+    weight.value='';weight.listeners.input();
+    assert.equal(summary(),'已挂 2 / 6 · 总权重 —');
+    await click('动态增强');assert.equal(summary(),'已挂 1 / 6 · 总权重 0.6');
+    const toggle=label=>{const item=cls(form(),'h3-lora-item').find(n=>caption(n,label).length);const input=item.querySelector('input');input.checked=true;input.listeners.change();};
+    for(const name of ['Ref','Single','Extra 0','Extra 1','Extra 2'])toggle(name);
+    assert.equal(run('draft(mediaTask).loras.length'),6);
+    assert.equal(warning().hidden,false); // count alone, total under 2.5
+    toggle('Realism');assert.equal(run('draft(mediaTask).loras.length'),6);
+    respond(()=>({status:'queued'}));
+    await run('submitMedia(mediaTask,draft(mediaTask))'); // high mount count is advisory only
+    assert.equal(calls.at(-1).body.job.loras.length,6);
+    await click('清空');assert.equal(summary(),'已挂 0 / 6');assert.equal(warning().hidden,true);
+    assert.equal(caption(form(),'清空').length,0);
+    const stalePreset=caption(form(),'综合写实').find(n=>n.tagName==='button');
+    run('state.mediaCatalog.h3_loras=state.mediaCatalog.h3_loras.filter(l=>!l.name.includes("HMNSFW"));draft(mediaTask).loras=[{name:"h3/general/HMNSFW_V4.safetensors",strength:0.6}]');
+    await stalePreset.listeners.click();
+    assert.deepEqual(plain(run('draft(mediaTask).loras')),[{name:'h3/general/HMNSFW_V4.safetensors',strength:0.6}]);
+    assert.equal(caption(form(),'综合写实').length,0); // historical mount is not in the live catalog
+    run('page="workflows";workflowTab="director";Object.assign(director,videoDefaults(),{cast:[{id:"ref",name:"Ref",image:fileAsset(new Blob(["ref"],{type:"image/png"}),"ref.png")}],shots:[{prompt:"scene",frames:73,characterIds:["ref"]}]});render()');
+    await click('多图/导演推荐');
+    assert.deepEqual(plain(run('director.loras')),[{name:context.loraUXFixture.h3_loras[0].name,strength:0.5},{name:context.loraUXFixture.h3_loras[1].name,strength:0.7}]);
+  }finally{
+    context.loraUXOldDraft=oldDraft;context.loraUXOldEngine=oldEngine;context.loraUXOldTask=oldMediaTask;
+    run('engine=loraUXOldEngine;mediaTask=loraUXOldTask;if(loraUXOldDraft)drafts.text_to_video=loraUXOldDraft;else delete drafts.text_to_video');
+    delete context.loraUXFixture;delete context.loraUXOldDraft;delete context.loraUXOldEngine;delete context.loraUXOldTask;
+  }
+}));
+
 // Exercise library controls against the exact Phase 1 response envelope, not
 // just static labels. All mutations return a fresh library snapshot.
 async function withLibraryHarness(callback){
@@ -2485,6 +2682,17 @@ test('job result bookmarks preserve prompt/output provenance and use artifact/re
   }
   for(let i=0;i<2;i++){await caption(dialog,'☆ 收藏')[i].listeners.click();await clickCaption(dialog,'收藏到素材库');assert.equal(calls.at(-1).body.fromReference,['ref.png','ref.wav'][i]);assert.equal(calls.at(-1).body.source.role,'input');}
   assert.equal(run('viewedJob'),'job');run('closeDialog()');
+}));
+
+test('I2V tips and multi-reference picture chips use the current slots and preserve caret selection',()=>withLibraryHarness(async()=>{
+  run(`drafts.reference_video={...draft('reference_video'),profile:'h3',prompt:'前后',slots:{ref0:{url:'/fixture/first.png',mime:'image/png'},ref1:{url:'/fixture/second.png',mime:'image/png'}}};mediaTask='reference_video'`);
+  const pane=run('mediaView()'),bar=cls(pane,'cast-name-chips')[0];assert.match(pane.text(),/参考图顺序绑定/);
+  assert.deepEqual(bar.children.map(b=>b.textContent),['+ 插入 <Picture 1>','+ 插入 <Picture 2>']);
+  const input=descendants(pane,'textarea').find(n=>n.placeholder==='描述你想创作的内容');input.focus();input.setSelectionRange(1,1);
+  let prevented=false;bar.children[0].listeners.pointerdown({preventDefault(){prevented=true;}});assert.equal(prevented,true);await bar.children[0].listeners.click();assert.equal(run('draft("reference_video").prompt'),'前<Picture 1>后');assert.equal(input.selectionStart,12);
+  run(`draft('reference_video').profile='depth'`);assert.equal(cls(run('mediaView()'),'cast-name-chips').length,0);
+  run(`mediaTask='image_to_video'`);assert.match(run('mediaView().text()'),/输入图片为首帧/);assert.equal(cls(run('mediaView()'),'cast-name-chips').length,0);
+  run(`mediaTask='first_last'`);assert.match(run('mediaView().text()'),/首帧到尾帧之间/);
 }));
 
 test('media cards replace bytes on edit and single-preview inputs bookmark detached media',()=>withLibraryHarness(async({dialog,workspace,calls})=>{
