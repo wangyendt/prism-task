@@ -77,6 +77,79 @@ const source=fs.readFileSync(path.join(__dirname,'static','app.js'),'utf8');
 vm.runInContext(source,context);
 const run=code=>vm.runInContext(code,context);
 
+test('startup media catalog refresh is once-only, non-blocking, and silent on failure',async()=>{
+  await new Promise(resolve=>setImmediate(resolve));
+  const old={state:run('state'),api:run('api'),render:run('render'),toast:run('toast'),started:run('startupMediaRefreshStarted')};
+  const calls=[],renders=[],toasts=[];let resolveFetch,rejectFetch;
+  context.startupRefreshApi=(route,body)=>{calls.push({route,body});return new Promise((resolve,reject)=>{resolveFetch=resolve;rejectFetch=reject;});};
+  context.startupRefreshRender=()=>renders.push(true);
+  context.startupRefreshToast=(...args)=>toasts.push(args);
+  context.startupRefreshOld=old;
+  try{
+    run('api=startupRefreshApi;render=startupRefreshRender;toast=startupRefreshToast;state={...state,config:{hasMediaToken:false,mediaBase:"https://fixture.example"},mediaCatalog:{routes:{},tasks:{}}};startupMediaRefreshStarted=false');
+    await run('refreshStartupMediaCatalog()');assert.equal(calls.length,0);
+    run('state.config.hasMediaToken=true;state.config.mediaBase="";startupMediaRefreshStarted=false');
+    await run('refreshStartupMediaCatalog()');assert.equal(calls.length,0);
+    run('state.config.mediaBase="https://fixture.example";startupMediaRefreshStarted=false');
+    const cached=run('state.mediaCatalog'),pending=run('refreshStartupMediaCatalog()');
+    assert.equal(calls.length,1);assert.equal(calls[0].route,'media/refresh');
+    assert.equal(run('state.mediaCatalog'),cached);assert.equal(renders.length,0);
+    await run('refreshStartupMediaCatalog()');assert.equal(calls.length,1);
+    rejectFetch(Error('offline'));await pending;
+    assert.equal(run('state.mediaCatalog'),cached);assert.equal(toasts.length,0);assert.equal(renders.length,0);
+    run('startupMediaRefreshStarted=false');
+    const unchanged=run('refreshStartupMediaCatalog()');resolveFetch({routes:{},tasks:{}});await unchanged;
+    assert.equal(renders.length,0);assert.equal(run('state.mediaCatalog'),cached);
+  }finally{
+    run('state=startupRefreshOld.state;api=startupRefreshOld.api;render=startupRefreshOld.render;toast=startupRefreshOld.toast;startupMediaRefreshStarted=startupRefreshOld.started');
+    for(const k of ['startupRefreshApi','startupRefreshRender','startupRefreshToast','startupRefreshOld'])delete context[k];
+  }
+});
+
+test('changed startup catalog updates only catalog, preserving drafts, focus, dialogs and scroll',async()=>{
+  const old={state:run('state'),api:run('api'),render:run('render'),toast:run('toast'),started:run('startupMediaRefreshStarted'),focus:context.document.activeElement,
+    scroll:context.window.scrollTo,x:context.window.scrollX,y:context.window.scrollY,dialog:byId('dialog').open,gallery:byId('gallery').open,draft:run('draft("image_to_video").prompt')};
+  let next,resolveFetch;const renders=[],toasts=[],scrolls=[];
+  context.startupRefreshApi=()=>new Promise(resolve=>{resolveFetch=resolve;});
+  context.startupRefreshRender=()=>renders.push(true);
+  context.startupRefreshToast=(...args)=>toasts.push(args);
+  context.startupRefreshOld=old;
+  context.window.scrollX=9;context.window.scrollY=137;context.window.scrollTo=(x,y)=>scrolls.push([x,y]);
+  try{
+    run('api=startupRefreshApi;render=startupRefreshRender;toast=startupRefreshToast;state={...state,config:{hasMediaToken:true,mediaBase:"https://fixture.example"},mediaCatalog:{version:"cached",routes:{},tasks:{}}};draft("image_to_video").prompt="unsaved"');
+    const stateBefore=run('state'),draftBefore=run('draft("image_to_video")');
+    for(const [focus,modal,gallery,expected] of [[null,false,false,1],['input',false,false,1],['textarea',false,false,1],[null,true,false,1],[null,false,true,1]]){
+      context.document.activeElement=focus?new Element(focus):null;
+      byId('dialog').open=modal;byId('gallery').open=gallery;
+      run('startupMediaRefreshStarted=false');
+      const pending=run('refreshStartupMediaCatalog()');
+      next={version:String(expected)+String(focus)+String(modal)+String(gallery),routes:{},tasks:{},h3_loras:[]};
+      resolveFetch(next);await pending;
+      assert.equal(run('state.mediaCatalog'),next);
+      assert.equal(run('state'),stateBefore);assert.equal(run('draft("image_to_video")'),draftBefore);
+      assert.equal(run('draft("image_to_video").prompt'),'unsaved');
+      assert.equal(renders.length,expected);
+      assert.equal(context.document.activeElement?.tagName,focus??undefined);
+    }
+    assert.deepEqual(scrolls,[[9,137]]);assert.equal(toasts.length,0);
+    run('startupMediaRefreshStarted=false');
+    const superseded=run('refreshStartupMediaCatalog()');
+    run('state.mediaCatalog={version:"manual"}');
+    resolveFetch({version:'old-startup'});await superseded;
+    assert.equal(run('state.mediaCatalog.version'),'manual');
+    next=run('state.mediaCatalog');
+    run('startupMediaRefreshStarted=false');
+    const stale=run('refreshStartupMediaCatalog()');run('state.config.mediaBase="https://other.example"');
+    resolveFetch({version:'stale'});await stale;
+    assert.equal(run('state.mediaCatalog'),next);
+  }finally{
+    run('draft("image_to_video").prompt=startupRefreshOld.draft;state=startupRefreshOld.state;api=startupRefreshOld.api;render=startupRefreshOld.render;toast=startupRefreshOld.toast;startupMediaRefreshStarted=startupRefreshOld.started');
+    context.document.activeElement=old.focus;context.window.scrollTo=old.scroll;context.window.scrollX=old.x;context.window.scrollY=old.y;
+    byId('dialog').open=old.dialog;byId('gallery').open=old.gallery;
+    for(const k of ['startupRefreshApi','startupRefreshRender','startupRefreshToast','startupRefreshOld'])delete context[k];
+  }
+});
+
 test('all top-level pages, engines and media task composers render', async()=>{
   await new Promise(resolve=>setImmediate(resolve));
   for(const code of [

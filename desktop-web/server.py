@@ -371,7 +371,9 @@ def exchange(url, method, token, body=None, expected=200, limit=8*MIB, destinati
             headers["Range"] = f"bytes={offset}-"
     request = urllib.request.Request(url, data, headers, method=method)
     try:
-        with urllib.request.build_opener(NoRedirect(), ChunkedHTTPSHandler()).open(request, timeout=180 if data is not None or destination is not None else 45) as response:
+        timeout = (15 if method == "GET" and urllib.parse.urlsplit(url).path.endswith("/v1/catalog")
+                   else 180 if data is not None or destination is not None else 45)
+        with urllib.request.build_opener(NoRedirect(), ChunkedHTTPSHandler()).open(request, timeout=timeout) as response:
             partial = destination is not None and resume and offset > 0 and response.status == 206
             require(partial or response.status == (200 if destination is not None and resume else expected),
                     "服务返回了异常状态", 502)
@@ -636,6 +638,7 @@ class Store:
         self.migrate_legacy_library()
         self.catalogs = read_json(self.home / "catalogs.json",
                                   dict(codexCatalog=None, mediaCatalog=None, llmCatalog=None))
+        self.catalog_refresh_epoch = {}
         self.trim()
 
     def save(self, name, value):
@@ -685,7 +688,10 @@ class Store:
                                asr=self.asr_status(), polish=self.polish.status(), **self.catalogs))
 
     def refresh(self, slot, force=False):
-        base, token = self.credentials(slot)
+        with self.lock:
+            base, token = self.credentials(slot)
+            epoch = self.catalog_refresh_epoch.get(slot, 0) + 1
+            self.catalog_refresh_epoch[slot] = epoch
         route = {"codex": "v1/models" + ("?refresh=true" if force else ""),
                  "media": "v1/catalog", "llm": "v1/llm/models"}[slot]
         result = self.transport(base+"/"+route, "GET", token)
@@ -696,9 +702,15 @@ class Store:
             require(isinstance(result.get("models"), list) and
                     all(isinstance(m, dict) and m.get("id") for m in result["models"]),
                     "模型目录格式无效", 502)
-        self.catalogs[slot+"Catalog"] = self.scrub(result)
-        self.save("catalogs", self.catalogs)
-        return self.catalogs[slot+"Catalog"]
+        with self.lock:
+            # Never install a response fetched with a previous endpoint or credential.
+            require(self.catalog_refresh_epoch[slot] == epoch and self.credentials(slot) == (base, token),
+                    "目录刷新已被更新的请求或连接设置替代", 409)
+            catalog = self.scrub(result)
+            updated = dict(self.catalogs, **{slot+"Catalog": catalog})
+            self.save("catalogs", updated)
+            self.catalogs = updated
+            return catalog
 
     def settings(self, slot, body):
         if slot == "storage":
@@ -2318,6 +2330,12 @@ class Handler(BaseHTTPRequestHandler):
                     # Model I/O and inference have their own locks. Keep status,
                     # cancellation, and the rest of the workbench responsive.
                     result = store.dispatch(self.command, path, body)
+                    with store.lock:
+                        result = store.scrub(result)
+                elif self.command == "POST" and path == "/api/media/refresh":
+                    # The request thread may wait on the gateway, but never hold the
+                    # store lock over network I/O or block the local workbench.
+                    result = store.refresh("media", body.get("force") is True)
                     with store.lock:
                         result = store.scrub(result)
                 elif self.command == "POST" and re.fullmatch(r"/api/jobs/[a-f0-9]{32}/(poll|redownload)", path):

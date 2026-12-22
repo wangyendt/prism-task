@@ -904,6 +904,80 @@ class Integration(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(0o600, (self.home/"config.json").stat().st_mode & 0o777)
 
+    def test_media_catalog_refresh_does_not_block_state_and_preserves_cache_on_failure(self):
+        self.configure()
+        cached = self.api("state")["mediaCatalog"]
+        entered, release, state_done = threading.Event(), threading.Event(), threading.Event()
+        refresh_result, state_result = [], []
+        store = self.server.store
+        def slow_transport(url, method, token, *args, **kwargs):
+            if url.endswith("/v1/catalog"):
+                entered.set()
+                if not release.wait(5):
+                    raise server.Error("fixture timeout", 502)
+                raise server.Error("fixture offline", 502)
+            return self.gateway(url, method, token, *args, **kwargs)
+        store.transport = slow_transport
+        def refresh():
+            refresh_result.append(self.request("/api/media/refresh", {})[0])
+        def state():
+            try:
+                state_result.append(self.api("state")["mediaCatalog"])
+            finally:
+                state_done.set()
+        refresher = threading.Thread(target=refresh, daemon=True)
+        reader = threading.Thread(target=state, daemon=True)
+        refresher.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            reader.start()
+            self.assertTrue(state_done.wait(2), "state request blocked by catalog network I/O")
+            self.assertEqual([cached], state_result)
+        finally:
+            release.set()
+            refresher.join(6)
+            if reader.ident is not None:
+                reader.join(6)
+            store.transport = self.gateway
+        self.assertEqual([502], refresh_result)
+        self.assertEqual(cached, self.api("state")["mediaCatalog"])
+        self.assertEqual(cached, json.loads((self.home/"catalogs.json").read_text(encoding="utf-8"))["mediaCatalog"])
+
+    def test_media_catalog_request_uses_bounded_timeout(self):
+        with patch("server.urllib.request.build_opener") as opener:
+            opener.return_value.open.side_effect = urllib.error.URLError("fixture offline")
+            with self.assertRaises(server.Error):
+                server.exchange("https://fixture.example/v1/catalog", "GET", "fixture-token")
+            self.assertLessEqual(opener.return_value.open.call_args.kwargs["timeout"], 15)
+
+    def test_later_catalog_refresh_cannot_be_overwritten_by_slow_startup(self):
+        self.configure()
+        store = self.server.store
+        entered, release = threading.Event(), threading.Event()
+        first_result = []
+        fresh = {"version":"new", "tasks":{}, "routes":{}}
+        stale = {"version":"old", "tasks":{}, "routes":{}}
+        def transport(url, method, token, *args, **kwargs):
+            if url.endswith("/v1/catalog"):
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(5)
+                    return stale
+                return fresh
+            return self.gateway(url, method, token, *args, **kwargs)
+        store.transport = transport
+        thread = threading.Thread(target=lambda: first_result.append(self.request("/api/media/refresh", {})[0]), daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(fresh, self.api("media/refresh", {}))
+        finally:
+            release.set()
+            thread.join(6)
+            store.transport = self.gateway
+        self.assertEqual([409], first_result)
+        self.assertEqual(fresh, self.api("state")["mediaCatalog"])
+
     def test_full_prompt_persistence_and_legacy_preview(self):
         self.configure()
         prompt = "# Input\n" + r"\(a \star b = a + b + ab\)" + "x" * 20500

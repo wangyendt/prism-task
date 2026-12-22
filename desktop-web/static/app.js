@@ -144,6 +144,26 @@ async function reload(renderNow=true) {
   state=await api('state'); $('connection').lastChild.textContent=' 本机工作台';
   if (renderNow) render();
 }
+let startupMediaRefreshStarted=false;
+async function refreshStartupMediaCatalog(){
+  if(startupMediaRefreshStarted)return;
+  startupMediaRefreshStarted=true;
+  const {hasMediaToken,mediaBase}=state.config;
+  if(!hasMediaToken||!mediaBase)return;
+  const previous=JSON.stringify(state.mediaCatalog);
+  try{
+    const fetched=await api('media/refresh',{});
+    if(!state.config.hasMediaToken||state.config.mediaBase!==mediaBase)return;
+    const current=JSON.stringify(state.mediaCatalog);
+    // A manual refresh or connection reload may have installed a newer catalog.
+    if(current===JSON.stringify(fetched)||current!==previous)return;
+    state.mediaCatalog=fetched;
+    const focused=document.activeElement?.tagName?.toUpperCase();
+    if(focused==='INPUT'||focused==='TEXTAREA'||$('dialog').open||$('gallery').open)return;
+    const x=window.scrollX||0,y=window.scrollY||0;
+    render();window.scrollTo?.(x,y);
+  }catch{/* Startup refresh is advisory; leave the cached catalog and UI intact. */}
+}
 function navigate(next) { page=next; render(); window.scrollTo(0,0); }
 function render() {
   const nav=$('nav'); nav.replaceChildren(...Object.entries(tabs).map(([k,v])=>button(v,()=>navigate(k),page===k?'active':'')));
@@ -3110,6 +3130,7 @@ window.addEventListener?.('pywebviewready',()=>{
   if(page==='settings')render();
 });
 reload().then(()=>{
+  void refreshStartupMediaCatalog();
   if(state.nativeDesktop||nativeAPI())document.querySelector('link[rel="manifest"]')?.remove();
   else if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 }).catch(e=>{render();toast(e.message);$('connection').lastChild.textContent=' 本机服务未连接';});
