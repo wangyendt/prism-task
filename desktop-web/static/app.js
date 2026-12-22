@@ -78,7 +78,7 @@ function statusBadge(j){return badge(statusLabels[j.status]||'处理中',statusC
 
 const modes = {text:'生文',image:'生图',vision:'识图'};
 const ups = {restore:'SeedVR2（推荐）',alternate:'RealESRGAN',fast:'2× SPAN'};
-const codex = {mode:'text', model:'', manual:false, effort:'', prompt:'', size:'1024x1024', quality:'auto', images:[]};
+const codex = {mode:'text', model:'', manual:false, effort:'', prompt:'', instructions:'', size:'1024x1024', quality:'auto', images:[]};
 const llm = {model:'',prompt:'',system:'',maxTokens:1024,thinking:false};
 const drafts = {};
 // Keep a historical model visible even if the current service catalog changed.
@@ -193,7 +193,7 @@ function hasRichSyntax(text){
 let promptPointerButton=false;
 document.addEventListener('pointerdown',e=>{promptPointerButton=!!e.target.closest?.('button');},true);
 for(const event of ['pointerup','pointercancel'])document.addEventListener(event,()=>{promptPointerButton=false;},true);
-function promptField(obj,key='prompt',placeholder='描述你想创作的内容',onInput) {
+function promptField(obj,key='prompt',placeholder='描述你想创作的内容',onInput,cast) {
   const f=el('div','field prompt-field'),input=el('textarea'),preview=el('div','prompt-rendered');
   input.placeholder=placeholder;input.value=safe(obj[key]??'');input.setAttribute('aria-label','提示词');
   input.addEventListener('input',()=>{obj[key]=input.value;onInput?.();});
@@ -224,6 +224,7 @@ function promptField(obj,key='prompt',placeholder='描述你想创作的内容',
   const insert=(value,replace=false)=>{
     cancelBlur();obj[key]=safe(replace?value:[obj[key],value].filter(Boolean).join('\n'));input.value=obj[key];
     if(rendered)refresh();else input.focus();
+    onInput?.();
   };
   const pick=el('input');pick.type='file';pick.accept='.txt,text/plain';pick.hidden=true;
   pick.onchange=async()=>{if(pick.files[0])insert(await pick.files[0].text());pick.value='';};
@@ -231,7 +232,34 @@ function promptField(obj,key='prompt',placeholder='描述你想创作的内容',
   f.addEventListener('drop',async e=>{if(e.dataTransfer.files.length){e.preventDefault();const file=e.dataTransfer.files[0];if(file.type==='text/plain'||file.name.endsWith('.txt'))insert(await file.text());}});
   add(f,el('span','','提示词'),input,preview);
   setMode(hasRichSyntax(obj[key]));
-  return add(el('div'),f,row(button('🎙 语音输入',()=>dictate(insert),'compact'),button('导入文本',()=>pick.click(),'compact'),toggle,pick));
+  const tools=row(button('🎙 语音输入',()=>dictate(insert),'compact'),button('导入文本',()=>pick.click(),'compact'),toggle,pick);
+  const root=add(el('div'),f,tools);
+  if(cast){
+    const insertName=name=>{
+      cancelBlur();
+      const focused=!rendered&&document.activeElement===input;
+      const start=focused?input.selectionStart:input.value.length,end=focused?input.selectionEnd:start;
+      const addition=(!focused&&input.value&&!/\s$/.test(input.value)?' ':'')+name;
+      input.value=input.value.slice(0,start)+addition+input.value.slice(end);
+      obj[key]=input.value;
+      if(focused)input.setSelectionRange(start+addition.length,start+addition.length);
+      if(rendered)refresh();
+      onInput?.();
+    };
+    root.refreshCastNames=()=>{
+      const names=cast.map(c=>String(c.name??'').trim()).filter(Boolean);
+      const chips=el('div','row cast-name-chips');
+      for(const name of names){
+        const chip=button('+ '+name,()=>insertName(name),'compact');
+        // Preserve the textarea selection through a pointer click.
+        chip.addEventListener('pointerdown',e=>{if(!rendered&&document.activeElement===input)e.preventDefault();});
+        chips.append(chip);
+      }
+      root.replaceChildren(f,...(names.length?[chips]:[]),tools);
+    };
+    root.refreshCastNames();
+  }
+  return root;
 }
 const dismissibleDialogs=new WeakSet();
 function isBackdropEvent(dialogEl,e){
@@ -892,7 +920,8 @@ function codexView(){
   const pane=el('div');
   add(pane,hero('CODEX TASK / DESKTOP STUDIO','一个想法。三种可能。','写下来，画出来，看明白。',true),
     segments(modes,codex.mode,v=>{codex.mode=v;render();}));
-  const form=card('创作设置',codexControls(codex),divider(),promptField(codex,'prompt','写下你的想法'));
+  const form=card('创作设置',codexControls(codex),divider(),promptField(codex,'prompt','写下你的想法'),
+    details('系统提示词 / instructions +',field('系统提示词（可选）',codex,'instructions',{area:true,maxLength:20000})));
   if(codex.mode==='image')add(form,divider(),imageOptions(codex));
   add(form,divider(),hint('图片直接传给所选模型，不进行压缩或重绘。'),
     fileInput('image',codex.images,a=>{codex.images.push(a);render();},{multiple:true,countLabel:codex.images.length+' 张',remove:i=>{codex.images.splice(i,1);render();}}));
@@ -903,7 +932,7 @@ async function submitCodex(d,extra={}){
   if(!d.prompt?.trim())throw Error('请输入提示词');if(!d.model)throw Error('请选择模型或输入模型 ID');
   if(!d.manual&&state.codexCatalog?.models?.length&&!state.codexCatalog.models.some(m=>m.id===d.model))throw Error('该模型已不在目录中，请重新选择或切换到手动 ID');
   const images=await Promise.all((d.images||[]).map(async a=>({name:a.name||'参考图',mimeType:a.mime,dataBase64:await b64(await assetBlob(a))})));
-  return api('codex/submit',{mode:d.mode||'text',prompt:d.prompt,model:d.model,effort:d.effort||undefined,size:d.size,quality:d.quality,images,...extra});
+  return api('codex/submit',{mode:d.mode||'text',prompt:d.prompt,model:d.model,effort:d.effort||undefined,instructions:d.instructions?.trim()||undefined,size:d.size,quality:d.quality,images,...extra});
 }
 async function submitTask(fn,goHistory=true){
   if(submitRunning)throw Error('正在提交，请稍候');
@@ -1190,31 +1219,31 @@ function submitLlm(d,extra={}){
   return api('media/submit',{kind:'llm',job:{profile:d.model,prompt:d.prompt,max_tokens:Number(d.maxTokens),enable_thinking:!!d.thinking,system_prompt:d.system||undefined},...extra});
 }
 const videoDefaults=()=>({width:832,height:480,seed:'',upscale:false,upscaleMode:'restore'});
-const textDefaults=()=>({engine:'codex',model:'',manual:false,effort:'',maxTokens:2048,thinking:false});
+const textDefaults=()=>({engine:'codex',model:'',manual:false,effort:'',maxTokens:2048,thinking:false,system:'',twoStage:true});
 const director={...videoDefaults(),cast:[],shots:[{prompt:'',frames:124,characterIds:[]}]};
 const kids={...videoDefaults(),tab:'library',group:'',name:'',appearance:'',imageEngine:'codex',model:'',manual:false,effort:'',size:'1536x1024',quality:'auto',
-  imageProfile:'flux',imageWidth:1024,imageHeight:1024,imageUpscale:false,imageUpscaleMode:'restore',cast:[],premise:'',seconds:10,count:0,expand:true,text:textDefaults(),shots:[],
+  imageProfile:'flux',imageWidth:1024,imageHeight:1024,imageUpscale:false,imageUpscaleMode:'restore',cast:[],premise:'',seconds:10,count:0,expand:true,text:textDefaults(),shots:[],bible:null,assets:[],notes:'',
   ipName:'',ipNotes:'',ipCount:6,sheetStyle:'expressions',discoverText:textDefaults(),roster:[],rosterIp:'',rosterStyle:'',discovering:false,manualOpen:false};
 const kidsBatch={active:false,group:'',total:0,done:0,failed:0,currentName:'',cancel:false,queue:[]};
 const sheetStyles={single:'标准全身设定图',turnaround:'多角度三视图',expressions:'多角度 + 多表情图鉴（推荐）'};
-const script={target:'director',cast:[],premise:'',style:'',seconds:10,count:0,text:textDefaults(),shots:[],raw:'',title:''};
+const script={target:'director',cast:[],premise:'',style:'',seconds:10,count:0,text:textDefaults(),shots:[],raw:'',title:'',bible:null,assets:[],notes:''};
 const DIRECTOR_MAX_SHOTS=120,DIRECTOR_MAX_FRAMES=14400,DIRECTOR_MAX_SECONDS=600;
 const directorShots=()=>Math.min(DIRECTOR_MAX_SHOTS,catalogLimit('director_max_shots',DIRECTOR_MAX_SHOTS),Math.floor(directorFrames()/39));
 const directorFrames=()=>Math.min(DIRECTOR_MAX_FRAMES,catalogLimit('director_max_frames',DIRECTOR_MAX_FRAMES));
 const directorSeconds=()=>Math.min(DIRECTOR_MAX_SECONDS,catalogLimit('director_max_seconds',DIRECTOR_MAX_SECONDS));
 const durations={5:'5 秒',10:'10 秒',20:'20 秒',30:'30 秒',60:'1 分钟',180:'3 分钟',300:'5 分钟',600:'10 分钟'};
 function durationControls(d){
-  const update=()=>{if(d===kids)d.shots=[];if(d.seconds>30)d.text.maxTokens=Math.max(d.text.maxTokens,d.seconds>=180?16384:8192);render();};
+  const update=()=>{if(d===kids)Object.assign(d,{shots:[],bible:null,assets:[],notes:''});raiseScriptTokens(d.text,d.seconds,d.count);render();};
   return add(el('div'),pillField('目标时长',Object.fromEntries(Object.entries(durations).filter(([v])=>Number(v)<=directorSeconds())),d,'seconds',update),
     field('自定义时长（秒）',d,'seconds',{type:'number',number:true,min:5,max:directorSeconds(),onChange:()=>{d.seconds=Math.max(5,Math.min(directorSeconds(),Math.round(d.seconds)||5));update();}}));
 }
 function shotCountControls(d){
-  const changed=()=>{if(d===kids)d.shots=[];render();};
+  const changed=()=>{if(d===kids)Object.assign(d,{shots:[],bible:null,assets:[],notes:''});raiseScriptTokens(d.text,d.seconds,d.count);render();};
   return add(el('div'),pillField('镜头数量',{0:'自动',1:'1',2:'2',3:'3',4:'4',6:'6',10:'10',20:'20',40:'40',60:'60'},d,'count',changed),
     field('自定义镜头数（1–120，0 为自动）',d,'count',{type:'number',number:true,min:0,max:directorShots(),onChange:()=>{d.count=Math.max(0,Math.min(directorShots(),Math.round(d.count)||0));changed();}}));
 }
 const libraryItems=()=>state.characters?.items||[];
-function libraryCast(item){return {id:item.id,name:item.name,image:{url:item.url,mime:item.mime,name:item.name},libraryId:item.id};}
+function libraryCast(item){return {id:item.id,name:item.name,prompt:item.prompt||'',image:{url:item.url,mime:item.mime,name:item.name},libraryId:item.id};}
 function addCast(d,c){if(d.cast.length>=8)throw Error('最多八位参考角色');if(d.cast.some(v=>v.id===c.id))return;d.cast.push(c);render();}
 function removeCast(d,id){
   const before=[...d.cast];d.cast=d.cast.filter(c=>c.id!==id);
@@ -1224,13 +1253,15 @@ function defaultCharacterName(filename,index){
   const stem=String(filename??'').trim().replace(/\.[^.]*$/,'').trim();
   return !stem||/^(image|blob|photo|picture|素材|相机照片)$/i.test(stem)?'角色 '+index:stem;
 }
-function castPicker(d,{library=false}={}){
+function castPicker(d,{library=false,onNameChange}={}){
   const c=el('div'),grid=el('div','cast cast-picker-grid');
   d.cast.forEach((character,i)=>{
     const tile=el('div','card'),img=character.image?mediaPreview(character.image,'image'):null;
     const replace=a=>{
       if(!d.cast.includes(character))return;
-      character.image=a;delete character.libraryId;render();
+      character.image=a;
+      if(character.libraryId){character.description=character.description||character.prompt||'';delete character.prompt;delete character.libraryId;}
+      render();
     };
     const pick=el('input');pick.type='file';pick.accept='image/*';pick.multiple=false;pick.hidden=true;
     pick.onchange=async()=>{
@@ -1239,7 +1270,8 @@ function castPicker(d,{library=false}={}){
     const controls=add(el('div','cast-actions'),button(character.image?'替换图片':'选择图片',()=>pick.click(),'compact'),
       button('拍照',()=>camera('image',async a=>replace(fileAsset(await imagePrepared(a.blob,3000000),a.name))),'compact'),
       button('移除',()=>removeCast(d,character.id),'compact danger'));
-    add(tile,img||el('span','missing-image','请选择角色图片'),field('<Picture '+(i+1)+'>',character,'name',{}),pick,controls);grid.append(tile);
+    add(tile,img||el('span','missing-image','请选择角色图片'),field('<Picture '+(i+1)+'>',character,'name',{onInput:onNameChange}),
+      d!==director&&!character.libraryId?field('外观描述（可选）',character,'description',{area:true,placeholder:'体型、发型 / 毛色、服装、配饰等'}):null,pick,controls);grid.append(tile);
   });
   add(c,label('参考角色 · '+d.cast.length+' / 8'),grid,library?button('从角色素材库选择',()=>{
     const list=el('div','cast');
@@ -1306,21 +1338,73 @@ function bindDirectorPrompt(prompt,cast,shotCharacterIds){
 function missingDirectorBindings(shot,cast){
   return cast.map((c,i)=>({...c,tag:pictureTag(i+1)})).filter(c=>shot.characterIds.includes(c.id)&&!shot.prompt.includes(c.tag));
 }
-function scriptPrompt(premise,cast,seconds,count=0,style='',isKids=false){
-  const plan=planFrames(seconds,count);
-  return (isKids?'扩写适合儿童观看的故事：温暖、有趣、无惊吓或危险模仿，鼓励友谊与合作。用生动的动画动作、明确的场景和简单的起承转合串联故事。':'编写连贯的导演分镜剧本。')+
-    '\n故事创意：'+premise+'\n风格：'+style+'\n参考角色（按素材顺序）：\n'+(cast.length?cast.map((c,i)=>'<Picture '+(i+1)+'> '+c.name).join('\n'):'无参考角色（不要在 prompt 中写入 <Picture k> 标记，characters 填空数组 []）')+
-    '\n仅输出一个 JSON 对象，不要 Markdown 或解释：{"title":"...","shots":[{"prompt":"...","frames":124,"characters":["<name>"]}],"notes":"..."}'+
-    '\n目标 '+seconds+' 秒，24fps；使用 '+plan.length+' 个镜头，建议逐镜帧数 '+JSON.stringify(plan)+'。仅使用 5+17n 的帧数（39..243），1..'+directorShots()+' 镜，总帧数 <= '+directorFrames()+'。'+
-    '\n每镜简洁描述可见动作、景别、构图、环境和镜头运动；保持角色外观与场景连续。'+(cast.length?'必须在每镜 shot.prompt 正文里直接用上方全局编号 <Picture k> 指代参考角色，不能只写角色名！characters 只填本镜出现的参考角色名称。示例：'+(cast.length>=2?'"prompt":"中景：<Picture 1> 和 <Picture 2> 在柔和光线下慢慢靠近。"':'"prompt":"中景：<Picture 1> 在柔和光线下慢慢走近。"'):'无参考角色，不要虚构参考图。');
+const DIRECTOR_SCRIPT_SYSTEM = `你是资深电影分镜导演兼 AI 多镜头视频提示词架构师。把故事写成真正可拍、可剪、可连续生成的画面，而不是文学摘要。
+· 先建立全局连续性圣经 bible：setting 锁定空间布局、门窗方位、人物与道具的位置关系；lighting_palette 锁定光源方向、色温、阴影和色彩；wardrobe_arc 按剧情阶段记录服装、发型、配饰和道具状态的变化；continuity_rules 锁定视线、运动方向、轴线和角色身份。
+· 每一镜必须推进叙事、动作或情绪，安排起承转合、铺垫与回收，后半段不得注水、重复原地走路/微笑/睡觉或无意义循环。时长越长越需要新的事件与可观察变化。
+· 按帧数 / 24 计算每镜秒数：短镜集中一个清晰动作，长镜（≥150 帧，约 6–10 秒）必须有前段起始姿态 → 中段分步动作、眼神和物体运动 → 后段完成姿态或短暂定格，动作数量、幅度和节奏符合真实时间。
+· 每镜 prompt 是自包含的视觉指令：明确景别、构图、摄像机运动，重述必要的空间、光影、服装锚点，说明承接上镜的结束姿势、位置、手中物件和视线，或明确切到新场景。transition 用 continue（连续）或 cut（有意切镜）。物理逻辑必须成立，例如前扣衫只能从正面解扣、物件不能凭空出现，换装须可追溯。
+· 参考图是身份与外观依据，严格按用户给定的全局 <Picture k> 编号绑定，不能交换、虚构编号或仅写人名；characters 只列本镜所用的已有参考角色。未生成的参考资产不得提前占用编号。
+· 若尚有参考槽位，assets 建议对连贯性最有价值的场景全景、关键道具、阶段造型等独立视觉参考图，附具体可绘制 prompt 和适用镜头号，现有角色与建议资产合计不超过 8。按用户帧数计划输出完整逐镜剧本。
+· 自适应节奏：自动判断目标时长与创意体量。若长时长仅有一两句创意，忠于核心情节主动扩写合理的过渡微节拍、跨场景的空间移动、具体道具与家具互动、情绪递进和自然落地的结尾，绝不靠重复静止动作填时长；若短时长包含密集情节，保留最有视觉表现力的转折点，合并过渡节拍，使每镜清晰、不仓促。
+· 严格去重：任意两镜不得复用相同句子或重复同一静态动作/情绪循环；每镜至少有一个具体的新视觉推进（空间位移、姿态变化、道具互动、换装步骤或镜头揭示）。必要的连续性视觉锚点可以重述，但不能替代新的动作。服装与物理步骤必须完整：例如穿着牛仔裤或外套时，须先展示合理的脱下/调整步骤再呈现内层衣物；绝不脱去用户明确要求保留的衣物。
+· 构图安全：默认使用建立空间的全景、中远景或中景，主体头部和身体合理完整入画，保留头部空间（headroom）；仅在叙事需要时少量使用特写，避免连续极端局部特写、切头或主体被画面边缘截断。
+只输出严格的单一 JSON 对象（title、bible、assets、shots、notes），不得输出 Markdown、代码围栏或正文之外的解释。`;
+const KIDS_SCRIPT_SYSTEM = `你是温暖明亮的儿童动画分镜导演。用安全、有趣、适龄的情节表现友谊、好奇心与合作，拒绝惊吓、危险模仿和暴力，儿童可以看懂每个可见动作的因果。
+· 先写连续性圣经 bible（setting、lighting_palette、wardrobe_arc、continuity_rules），锁定场景布局、柔和光源与色调、角色体型/毛色/服装及阶段性道具变化。每个变化要有画面依据，不瞬移、不突然换装。
+· 全片有清晰起承转合：引入愿望、遇到温和的小困难、尝试与合作、解决和温暖收束；不重复原地动作或静止微笑来填时长。
+· 按每镜 frames / 24 秒分配动画动作密度，短镜聚焦单一动作，≥150 帧的长镜写出前段姿态 → 中段生动的分步动作与表情/视线 → 后段完成姿态与衔接。每镜重述景别、镜头运动、环境、光影、角色外观与上镜结束状态；transition 为 continue 或 cut。
+· 严格用已有全局 <Picture k> 指代参考角色，characters 列本镜所用角色，不新增编号。剩余槽位可建议场景、道具、造型参考资产，附绘图 prompt 和适用镜头号，合计最多 8 槽。
+· 自适应节奏：自动判断目标时长与创意体量。若长时长仅有一两句创意，忠于核心情节主动扩写合理的过渡微节拍、跨场景的空间移动、具体道具与家具互动、情绪递进和自然落地的结尾，绝不靠重复静止动作填时长；若短时长包含密集情节，保留最有视觉表现力的转折点，合并过渡节拍，使每镜清晰、不仓促。
+· 严格去重：任意两镜不得复用相同句子或重复同一静态动作/情绪循环；每镜至少有一个具体的新视觉推进（空间位移、姿态变化、道具互动、换装步骤或镜头揭示）。必要的连续性视觉锚点可以重述，但不能替代新的动作。服装与物理步骤必须完整：例如穿着牛仔裤或外套时，须先展示合理的脱下/调整步骤再呈现内层衣物；绝不脱去用户明确要求保留的衣物。
+· 构图安全：默认使用建立空间的全景、中远景或中景，主体头部和身体合理完整入画，保留头部空间（headroom）；仅在叙事需要时少量使用特写，避免连续极端局部特写、切头或主体被画面边缘截断。
+只输出单一严格 JSON 对象（title、bible、assets、shots、notes），不加 Markdown 或其他说明。`;
+const IP_ROSTER_SYSTEM = `你是动画 IP 角色设定师与概念美术总监。依据可靠的既有作品资料或实际可用的检索工具核实角色名称、身份、作品版本与经典外观；不得声称完成未做的核实，不虚构、不重复、不把不同版本混为一谈。不确定时宁可少列可靠角色。
+把外观转译为可直接绘制的纯视觉描述：物种/体型比例、脸部轮廓、眼睛、发型/毛色、标志性服装的剪裁、颜色与材质、配饰位置、典型表情和姿态。不要用抽象性格或剧情履历代替视觉特征。保持同一 IP 的动画画风及版本一致。
+只输出单一严格 JSON 对象（ip、style、characters，每位含 name、role、appearance），无 Markdown、无额外解释。`;
+const SCRIPT_OUTLINE_SYSTEM = `你是长片分镜的总导演与连续性统筹。此阶段只规划全局圣经和逐幕大纲，不写最终镜头 prompt。先以 bible 的 setting、lighting_palette、wardrobe_arc、continuity_rules 锁定空间、光影、服装阶段、道具状态和物理逻辑。按给定的每镜帧数 / 24 秒设计动作密度，拒绝注水和原地循环，使每幕推进新的事件并衔接上一幕结束状态；长镜规划前、中、后动作，儿童故事必须温暖安全、明确起承转合。
+只使用已有全局 <Picture k> 编号；在剩余槽位内提出真正有用的 assets（场景/道具/造型参考图，含名称、可绘制 prompt、适用镜头号）。acts 必须按时间顺序覆盖全部镜头且区间不重叠、不遗漏；每幕写 shot_range（首尾镜头号，1 起算）、goal、start_state、end_state 和 key_beats（每镜 shot 编号及 beat，说明推进、承接与结束状态）。保持要点精确，给后续逐镜展开留出空间。
+· 自适应节奏：自动判断目标时长与创意体量。若长时长仅有一两句创意，忠于核心情节主动扩写合理的过渡微节拍、跨场景的空间移动、具体道具与家具互动、情绪递进和自然落地的结尾，绝不靠重复静止动作填时长；若短时长包含密集情节，保留最有视觉表现力的转折点，合并过渡节拍，使每镜清晰、不仓促。
+· 严格去重：任意两镜不得复用相同句子或重复同一静态动作/情绪循环；每镜至少有一个具体的新视觉推进（空间位移、姿态变化、道具互动、换装步骤或镜头揭示）。必要的连续性视觉锚点可以重述，但不能替代新的动作。服装与物理步骤必须完整：例如穿着牛仔裤或外套时，须先展示合理的脱下/调整步骤再呈现内层衣物；绝不脱去用户明确要求保留的衣物。
+· 构图安全：默认使用建立空间的全景、中远景或中景，主体头部和身体合理完整入画，保留头部空间（headroom）；仅在叙事需要时少量使用特写，避免连续极端局部特写、切头或主体被画面边缘截断。
+只输出严格单一 JSON 对象（title、bible、assets、acts），无 Markdown、无额外解释。`;
+function defaultWorkflowSystemPrompt(kind){
+  return ({director:DIRECTOR_SCRIPT_SYSTEM,kids:KIDS_SCRIPT_SYSTEM,ip:IP_ROSTER_SYSTEM,outline:SCRIPT_OUTLINE_SYSTEM})[kind]||DIRECTOR_SCRIPT_SYSTEM;
 }
-function parseScript(raw,cast,seconds){
-  raw=safe(raw).trim();
-  const resolve=(names,prompt)=>cast.filter((c,i)=>{
-    const picture='<Picture '+(i+1)+'>';
-    return (Array.isArray(names)&&names.some(n=>[c.id,c.name,picture].some(v=>String(n).trim().toLowerCase()===v.toLowerCase())))||prompt.includes(picture)||mentionsName(prompt,c.name);
-  }).map(c=>c.id);
-  const parsedShot=(prompt,frames,names)=>{const characterIds=resolve(names,prompt);return {prompt:bindNames(prompt,cast,characterIds),frames,characterIds};};
+function shouldUseTwoStage(seconds,count=0){return Number(seconds)>=60||planFrames(seconds,Number(count)||0).length>=8;}
+function raiseScriptTokens(config,seconds,count=0){
+  const length=planFrames(seconds,Number(count)||0).length;
+  const minimum=Number(seconds)>=150||length>=16?16384:Number(seconds)>=60||length>=8?8192:0;
+  config.maxTokens=Math.max(Number(config.maxTokens)||2048,minimum);
+  return config.maxTokens;
+}
+function scriptContext(premise,cast,seconds,count,style,isKids){
+  const plan=planFrames(seconds,count);
+  return (isKids?'扩写适合儿童观看的故事：温暖、有趣、无惊吓或危险模仿，鼓励友谊与合作，清晰起承转合。':'编写连贯的导演分镜剧本。')+
+    '\n故事创意：'+premise+'\n风格：'+style+'\n参考角色（按素材顺序）：\n'+(cast.length?cast.map((c,i)=>pictureTag(i+1)+' '+c.name+((c.description||c.prompt)?'；外观：'+(c.description||c.prompt):'')).join('\n'):'无参考角色（不要在 prompt 中写入 <Picture k> 标记，characters 填空数组 []）')+
+    '\n目标 '+seconds+' 秒，24fps；使用 '+plan.length+' 个镜头，逐镜帧数 '+JSON.stringify(plan)+'。仅使用 5+17n 的帧数（39..243），1..'+directorShots()+' 镜，总帧数 <= '+directorFrames()+'。'+
+    '\n逐镜时长预算：'+plan.map((frames,i)=>'镜 '+(i+1)+'：'+frames+' 帧 / '+(frames/24).toFixed(2)+' 秒').join('；')+
+    '\n按预算安排动作，长镜写明前→中→后推进，短镜不挤入过多事件；每镜重述必要的视觉锚点与衔接。'+
+    (cast.length?'最终必须在每镜 shot.prompt 正文里直接用上方全局编号 <Picture k> 指代已有参考角色，不能只写角色名；characters 只填本镜所用参考角色的名称。若附有参考图片，按图片名称中的编号核对身份和外观。若创意中的角色名与参考角色槽位名称略有出入，以该槽位的 <Picture k> 为唯一规范身份，characters 使用槽位名称，不混用两个名字。':'无参考角色，不要虚构参考图。')+
+    '\n可建议至多 '+Math.max(0,8-cast.length)+' 张补充资产，assets 每项含 type（scene/prop/wardrobe）、name、prompt（独立可绘制描述）、shots（适用镜头序号数组，1 起算）；未加入的资产仅用自然语言描述，不得预先写成 <Picture k>。';
+}
+function scriptPrompt(premise,cast,seconds,count=0,style='',isKids=false){
+  const subject=cast.length>=2?'<Picture 1> 和 <Picture 2>':cast.length?'<Picture 1>':'主角';
+  const example={prompt:'中景：'+subject+'承接上镜停在木桌右侧，晨光从画面左侧窗户斜入，保留浅蓝布衣与桌边红色木盒；0–2 秒低头望向盒盖并伸手，2–5 秒缓缓掀盖、视线随盒盖抬起，镜头轻推跟随手部；最后双手扶住盒沿，保持朝向木桌，便于下一镜接手部特写。',frames:158,transition:'continue',characters:cast.slice(0,2).map(c=>c.name)};
+  return scriptContext(premise,cast,seconds,count,style,isKids)+
+    '\n仅输出一个 JSON 对象，不要 Markdown 或解释：{"title":"...","bible":{"setting":"...","lighting_palette":"...","wardrobe_arc":"...","continuity_rules":["..."]},"assets":[],"shots":['+JSON.stringify(example)+'],"notes":"..."}'+
+    '\n上面的画面仅为约 6.58 秒长镜的密度与衔接写法示例，不是剧情内容或实际镜头数；必须按给定故事、视觉圣经及实际逐镜帧数生成全部镜头。transition 只能为 continue 或 cut。';
+}
+function scriptOutlinePrompt(premise,cast,seconds,count=0,style='',isKids=false){
+  return scriptContext(premise,cast,seconds,count,style,isKids)+
+    '\n阶段 1：先规划，不展开最终分镜。仅输出 JSON：{"title":"...","bible":{"setting":"...","lighting_palette":"...","wardrobe_arc":"...","continuity_rules":["..."]},"assets":[],"acts":[{"shot_range":[1,3],"goal":"叙事目标","start_state":"起始状态","end_state":"结束状态","key_beats":[{"shot":1,"beat":"起始姿态、动作推进、结束状态与衔接"}]}]}。区间示例仅说明格式；按实际计划覆盖每一镜，逐镜 key_beats 不得省略。';
+}
+function scriptExpandFromOutlinePrompt(premise,cast,seconds,count=0,style='',isKids=false,outline){
+  return scriptPrompt(premise,cast,seconds,count,style,isKids)+
+    '\n阶段 2：以下是阶段 1 的全局圣经、资产与分幕大纲。保留核心故事、锁定的 bible 和 assets，按原帧数预算逐镜展开；不要另起炉灶、漏镜或改变锁定的连续性状态。主动审查并重写大纲中的重复节拍、无依据的空间回退，去重并补齐遗漏的服装与物理过渡步骤；不得脱去用户要求保留的衣物。按目标时长与创意体量自适应扩写或压缩，确保每镜有具体的新视觉推进，不复用相同句子或静态动作/情绪循环。默认全景、中远景或中景，保留头部空间，少量有目的地使用特写，避免切头和连续极端局部特写。最终仍只输出剧本 JSON（不是 acts 大纲）。\n'+
+    (outline?.structured?JSON.stringify(outline.plan):String(outline?.raw??outline??''));
+}
+// Accept fenced or surrounded JSON as well as the historical plain-text fallback.
+function findJsonObject(raw,accept){
   for(let start=raw.indexOf('{');start>=0;start=raw.indexOf('{',start+1)){
     let depth=0,quote=false,escape=false,end=-1;
     for(let i=start;i<raw.length;i++){
@@ -1328,31 +1412,96 @@ function parseScript(raw,cast,seconds){
       else if(ch==='"')quote=true;else if(ch==='{')depth++;else if(ch==='}'&&--depth===0){end=i;break;}
     }
     if(end<0)continue;
-    try{
-      const obj=JSON.parse(raw.slice(start,end+1));if(!Array.isArray(obj.shots))continue;
-      const items=obj.shots.filter(s=>typeof s?.prompt==='string'&&s.prompt.trim()).slice(0,directorShots()),plan=planFrames(seconds,items.length);
-      if(!items.length)continue;const shots=items.map((s,i)=>parsedShot(s.prompt.trim(),snapH3(s.frames??plan[i]),s.characters??s.characterIds));
-      while(totalFrames(shots)>directorFrames()){const longest=shots.reduce((a,b)=>a.frames>=b.frames?a:b);longest.frames-=17;}
-      return {title:obj.title||'生成剧本',shots,structured:true};
-    }catch{}
+    try{const obj=JSON.parse(raw.slice(start,end+1));if(accept(obj))return obj;}catch{}
+  }
+  return null;
+}
+function scriptBible(value){
+  return value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length?value:typeof value==='string'&&value.trim()?value.trim():null;
+}
+function scriptAssets(value){
+  if(!Array.isArray(value))return [];
+  return value.filter(a=>typeof a?.name==='string'&&a.name.trim()&&typeof a?.prompt==='string'&&a.prompt.trim()).map(a=>({
+    name:a.name.trim(),type:typeof a.type==='string'?a.type.trim():'',prompt:a.prompt.trim(),
+    ...(Array.isArray(a.shots)?{shots:[...new Set(a.shots.filter(n=>Number.isInteger(n)&&n>0))]}:{})
+  }));
+}
+function parseScriptOutline(raw){
+  raw=safe(raw).trim();
+  const plan=findJsonObject(raw,o=>Array.isArray(o?.acts)&&o.acts.length>0);
+  const metadata=plan||findJsonObject(raw,o=>!!scriptBible(o?.bible)||Array.isArray(o?.assets));
+  return {raw,structured:!!plan,plan,bible:scriptBible(metadata?.bible),assets:scriptAssets(metadata?.assets)};
+}
+function parseScript(raw,cast,seconds,outline=null){
+  raw=safe(raw).trim();
+  const resolve=(names,prompt)=>cast.filter((c,i)=>{
+    const picture=pictureTag(i+1);
+    return (Array.isArray(names)&&names.some(n=>[c.id,c.name,picture].some(v=>String(n).trim().toLowerCase()===String(v).toLowerCase())))||prompt.includes(picture)||mentionsName(prompt,c.name);
+  }).map(c=>c.id);
+  const parsedShot=(prompt,frames,names,transition)=>{
+    const characterIds=resolve(names,prompt);
+    return {prompt:bindNames(prompt,cast,characterIds),frames,characterIds,...(['continue','cut'].includes(transition)?{transition}:{})};
+  };
+  const obj=findJsonObject(raw,o=>Array.isArray(o?.shots)&&o.shots.some(s=>typeof s?.prompt==='string'&&s.prompt.trim()));
+  const metadata={
+    bible:scriptBible(obj?.bible)??outline?.bible??null,
+    assets:Array.isArray(obj?.assets)?scriptAssets(obj.assets):scriptAssets(outline?.assets),
+    notes:typeof obj?.notes==='string'?obj.notes:Array.isArray(obj?.notes)?obj.notes.filter(n=>typeof n==='string').join('\n'):''
+  };
+  if(obj){
+    const items=obj.shots.filter(s=>typeof s?.prompt==='string'&&s.prompt.trim()).slice(0,directorShots()),plan=planFrames(seconds,items.length);
+    const shots=items.map((s,i)=>parsedShot(s.prompt.trim(),snapH3(s.frames??plan[i]),s.characters??s.characterIds,s.transition));
+    while(totalFrames(shots)>directorFrames()){const longest=shots.reduce((a,b)=>a.frames>=b.frames?a:b);longest.frames-=17;}
+    return {title:obj.title||'生成剧本',shots,structured:true,...metadata};
   }
   const ticks=String.fromCharCode(96).repeat(3);
   const plain=raw.split('\n').filter(line=>!line.trim().startsWith(ticks)).join('\n');
   let lines=plain.split(/\n\s*\n|^\s*(?:#{1,6}\s*)?(?:(?:镜头|场景|Shot|Scene)\s*)?\d+\s*[.、:：)）]\s*/gmi).map(s=>s.trim()).filter(Boolean);
   if(lines.length>directorShots())lines=[...lines.slice(0,directorShots()-1),lines.slice(directorShots()-1).join('\n')];const plan=planFrames(seconds,lines.length);
-  return {title:'生成剧本（文本整理）',shots:lines.map((prompt,i)=>parsedShot(prompt,plan[i],null)),structured:false};
+  return {title:'生成剧本（文本整理）',shots:lines.map((prompt,i)=>parsedShot(prompt,plan[i],null)),structured:false,...metadata};
 }
-function shotEditor(d){
+// One-based shot pairs, in display order. Ignore short fragments and cap the
+// list so even an entirely repeated long script produces just one small hint.
+function findDuplicateShots(shots){
+  const grams=shots.map(({prompt})=>{
+    const chars=Array.from(String(prompt??'').replace(/^\s*(?:大远景|大全景|中远景|中近景|中全景|大特写|远景|全景|中景|近景|特写|广角)\s*[:：]\s*/u,'')
+      .replace(/<Picture\s+\d+>/gi,'').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]/gu,''));
+    if(chars.length<12)return null;
+    return new Set(Array.from({length:chars.length-3},(_,i)=>chars.slice(i,i+4).join('')));
+  });
+  const pairs=[];
+  for(let i=0;i<grams.length;i++){
+    const a=grams[i];if(!a)continue;
+    for(let j=i+1;j<grams.length;j++){
+      const b=grams[j];if(!b)continue;
+      let shared=0;for(const g of a)if(b.has(g))shared++;
+      if(shared/(a.size+b.size-shared)>=0.65){
+        pairs.push([i+1,j+1]);if(pairs.length===8)return pairs;
+      }
+    }
+  }
+  return pairs;
+}
+function duplicateShotWarning(shots){
+  const node=hint('','warning duplicate-shot-warning');
+  const refresh=()=>{
+    const pairs=findDuplicateShots(shots());
+    node.hidden=!pairs.length;
+    node.textContent=pairs.length?'检测到高度重复分镜（'+pairs.map(([a,b])=>'镜 '+a+' / '+b).join('、')+'），建议开启深度思考或切换模型重生成，也可直接微调对应镜头。':'';
+  };
+  refresh();return {node,refresh};
+}
+function shotEditor(d,onPromptChange){
   const c=el('div','shots'),budget=badge('','ready');
   const update=()=>{const total=totalFrames(d.shots);budget.textContent='共 '+d.shots.length+' 镜 · '+total.toLocaleString('en-US')+' / '+directorFrames().toLocaleString('en-US')+' 帧（约 '+Math.floor(total/1440)+' 分 '+Math.floor(total/24%60)+' 秒）';budget.className='badge '+(total>directorFrames()?'warn':'ready');};
   update();add(c,row(label('分镜 / SHOTS'),budget));
   d.shots.forEach((s,i)=>{
     const bindingHint=hint('','binding-hint');
     const updateBinding=()=>{const missing=missingDirectorBindings(s,d.cast);bindingHint.hidden=!missing.length;bindingHint.textContent=missing.length?'提交时自动绑定：'+missing.map(c=>c.name+' → '+c.tag).join('、')+'（按本镜出场顺序重新编号）':'';};
-    const tile=card('',row(el('h3','','镜头 '+(i+1)),button('↑',()=>{if(i>0)[d.shots[i],d.shots[i-1]]=[d.shots[i-1],d.shots[i]];render();},'compact'),
+    const tile=card('',row(el('h3','','镜头 '+(i+1)),s.transition?badge(s.transition==='continue'?'连续':'切镜',s.transition==='continue'?'ready':''):null,button('↑',()=>{if(i>0)[d.shots[i],d.shots[i-1]]=[d.shots[i-1],d.shots[i]];render();},'compact'),
       button('↓',()=>{if(i<d.shots.length-1)[d.shots[i],d.shots[i+1]]=[d.shots[i+1],d.shots[i]];render();},'compact'),
       button('删除',()=>{d.shots.splice(i,1);render();},'compact danger')),
-      promptField(s,'prompt','画面描述 · 景别、动作、环境与镜头运动',updateBinding),
+      promptField(s,'prompt','画面描述 · 景别、动作、环境与镜头运动',()=>{updateBinding();onPromptChange?.();}),
       field('帧数（39..243，5+17n）',s,'frames',{type:'number',number:true,min:39,max:243,step:17,onInput:update}));
     if(d.cast.length){tile.append(label('本镜头出场角色'),choices(Object.fromEntries(d.cast.map(c=>[c.id,c.name])),null,k=>{s.characterIds=s.characterIds.includes(k)?s.characterIds.filter(v=>v!==k):[...s.characterIds,k];render();}));
       [...tile.lastChild.children].forEach((b,j)=>{if(s.characterIds.includes(d.cast[j].id)){b.classList.add('active');b.setAttribute('aria-pressed','true');}});
@@ -1368,15 +1517,19 @@ function shotEditor(d){
 function cloneCast(cast){return cast.map(c=>({...c,image:c.image?{...c.image}:null}));}
 function cloneShots(shots){return shots.map(s=>({...s,characterIds:[...s.characterIds]}));}
 function toDirector(cast,shots,video){director.cast=cloneCast(cast);director.shots=cloneShots(shots);if(video)Object.assign(director,{width:video.width,height:video.height,upscale:video.upscale,upscaleMode:video.upscaleMode,seed:video.seed});workflowTab='director';navigate('workflows');}
-function textSnapshot(t){return {...textDefaults(),engine:t.engine,model:t.model,manual:!!t.manual,effort:t.effort,maxTokens:Number(t.maxTokens),thinking:!!t.thinking};}
+function textSnapshot(t){return {...textDefaults(),engine:t.engine,model:t.model,manual:!!t.manual,effort:t.effort,maxTokens:Number(t.maxTokens)||2048,thinking:!!t.thinking,system:t.system||'',twoStage:t.twoStage!==false};}
 function videoSnapshot(d){return {width:d.width,height:d.height,seed:d.seed,upscale:!!d.upscale,upscaleMode:d.upscaleMode};}
 function storySnapshot(d){return {tab:'kids',kidsTab:'story',premise:d.premise,seconds:d.seconds,count:Number(d.count)||0,expand:!!d.expand,text:textSnapshot(d.text),...videoSnapshot(d)};}
-async function textWorkflowDraft(d){
-  const workflowDraft=d===script?{tab:'script',target:d.target,premise:d.premise,style:d.style,seconds:d.seconds,count:Number(d.count),text:textSnapshot(d.text)}:storySnapshot(d);
+async function textWorkflowDraft(d,prepared=null){
+  const workflowDraft=d===script||d.target!==undefined?{tab:'script',target:d.target,premise:d.premise,style:d.style,seconds:d.seconds,count:Number(d.count),text:textSnapshot(d.text)}:storySnapshot(d);
   const draftFiles={};
   workflowDraft.cast=await Promise.all(d.cast.map(async(c,i)=>{
-    const entry={id:c.id,name:c.name};
-    if(c.libraryId)return {...entry,libraryId:c.libraryId};
+    const entry={id:c.id,name:c.name,...((c.description||c.prompt)?{description:c.description||c.prompt}:{})};
+    if(c.libraryId)entry.libraryId=c.libraryId;
+    // Codex's prepared attachment is already saved as a job reference. Reuse it
+    // instead of uploading the same image again as a draft-only file.
+    if(prepared?.[i])return {...entry,slot:prepared[i].name};
+    if(c.libraryId)return entry;
     if(!c.image)return entry;
     const draftSlot='cast'+i,blob=await assetBlob(c.image);
     if(!blob.type.startsWith('image/')||blob.size>20*1048576)throw Error('角色参考图超过大小限制');
@@ -1393,21 +1546,108 @@ async function submitDirector(d,taskLabel){
     shots:d.shots.map(s=>({prompt:safe(bindDirectorPrompt(s.prompt,d.cast,s.characterIds)),frames:s.frames,...(d.cast.length?{images:activeCast(d.cast,s.characterIds).map(c=>c.id)}: {})}))};
   const slots={};if(d.cast.length)job.characters=d.cast.map((c,i)=>{slots['ref'+i]=c.image;return {id:c.id,name:safe(c.name),slot:'ref'+i};});
   if(d.seed!==''){const n=Number(d.seed);if(!Number.isSafeInteger(n))throw Error('随机种子无效');job.seed=n;}
-  const workflowDraft={...(d===kids?storySnapshot(d):{tab:'director',...videoSnapshot(d)}),pictureBinding:'shot',cast:d.cast.map((c,i)=>({id:c.id,name:c.name,slot:'ref'+i,libraryId:c.libraryId}))};
+  const workflowDraft={...(d===kids?storySnapshot(d):{tab:'director',...videoSnapshot(d)}),pictureBinding:'shot',cast:d.cast.map((c,i)=>({id:c.id,name:c.name,slot:'ref'+i,libraryId:c.libraryId,description:c.description||c.prompt||undefined}))};
   return api('media/submit',{kind:'media',job,files:await mediaFiles(slots),upscale:upscalePayload(d),engineTag:'workflow',taskLabel,workflowDraft,promptPreview:d.shots.map(s=>s.prompt).join('\n')});
 }
 function directorView(){return add(el('div'),hero('DIRECTOR / 导演模式','把故事拍成分镜','H3 多镜头创作 · 角色一致性 · 24fps'),
   card('角色 / CAST',castPicker(director,{library:false}),button('使用当前角色编写剧本',()=>{script.cast=cloneCast(director.cast);script.target='director';workflowTab='script';render();})),
   card('导演分镜',shotEditor(director)),card('成片设置',dimensions(director),field('随机种子（可选）',director,'seed',{type:'number'}),upscaleControls(director),
     button('生成导演视频',()=>submitTask(()=>submitDirector(director,'导演模式')),'primary submit')));}
-function textEngine(d){
+function effectiveWorkflowSystem(config,kind){return config.system?.trim()||defaultWorkflowSystemPrompt(kind);}
+function textEngine(d,kind='director'){
+  const preview=el('pre','resulttext raw-result');preview.hidden=true;
+  const editor=field('自定义系统提示词（留空使用内置专业版）',d,'system',{area:true,maxLength:20000,placeholder:safe(defaultWorkflowSystemPrompt(kind)),onInput:()=>{if(!preview.hidden)preview.textContent=safe(effectiveWorkflowSystem(d,kind));}});
+  const previewButton=button('预览当前系统提示词',()=>{
+    preview.hidden=!preview.hidden;preview.textContent=safe(effectiveWorkflowSystem(d,kind));
+  },'compact');
+  const reset=button('恢复内置默认',()=>{d.system='';editor.querySelector('textarea').value='';preview.textContent=safe(defaultWorkflowSystemPrompt(kind));},'compact');
   return add(el('div'),segments({codex:'CodexTask',llm:'本地模型'},d.engine,k=>{d.engine=k;render();}),
-    d.engine==='codex'?codexControls(d):llmControls(d,true));
+    d.engine==='codex'?codexControls(d):llmControls(d,true),
+    details('系统提示词（默认使用内置专业版）+',editor,row(previewButton,reset),preview,
+      kind!=='ip'?hint('两阶段模式的规划使用内置大纲提示词；自定义提示词作用于最终分镜。'):null));
 }
-async function generateText(config,prompt,taskLabel,callback){
-  const d={...config,prompt,mode:'text'};
-  const job=await submitTask(async()=>{const extra={engineTag:'workflow',taskLabel,...await textWorkflowDraft(taskLabel==='剧本生成'?script:kids)};return config.engine==='codex'?submitCodex(d,extra):submitLlm(d,extra);},false);
-  waitJob(job.localId,j=>{if(j.status==='completed'&&j.result?.text)callback(j.result.text);else toast(j.errorMessage||'未生成有效剧本');});
+function twoStageControls(d){
+  if(d.text.twoStage===undefined)d.text.twoStage=true;
+  const length=planFrames(d.seconds,Number(d.count)).length,active=shouldUseTwoStage(d.seconds,Number(d.count));
+  return add(el('div'),check('长剧本两阶段连贯规划（先圣经大纲再分镜）',d.text,'twoStage',render),
+    hint('当前共 '+length+' 镜 · '+(active&&d.text.twoStage!==false?'将先规划全局圣经与分幕大纲，再展开逐镜分镜':active?'直接生成逐镜分镜':'短剧本直接生成（≥60 秒或 ≥8 镜时自动两阶段）')));
+}
+// Keep global Picture numbering even if some cast slots currently lack images.
+async function prepareScriptImages(cast){
+  if(cast.length>8)throw Error('最多八个参考槽位');
+  const images=[];
+  for(const [i,c] of cast.entries()){
+    if(!c.image){images.push(null);continue;}
+    try{
+      const source=await assetBlob(c.image);
+      let blob=await imagePrepared(source,3000000,3072);
+      if(blob.size>5*1048576)blob=await imagePrepared(source,1000000,1536);
+      if(!blob.type.startsWith('image/')||!blob.size||blob.size>5*1048576)throw Error('图片尺寸超限');
+      images.push({blob,mime:blob.type,name:(pictureTag(i+1)+' '+c.name).slice(0,200)});
+    }catch{throw Error('无法准备 '+pictureTag(i+1)+' 参考图，请重新选择图片');}
+  }
+  return images;
+}
+async function generateText(config,prompt,taskLabel,{kind='director',extra={},images=[]}={}){
+  const system=effectiveWorkflowSystem(config,kind);
+  const d={...config,prompt,mode:'text',system,instructions:system,images:images.filter(Boolean)};
+  const job=await submitTask(()=>config.engine==='codex'?submitCodex(d,{engineTag:'workflow',taskLabel,...extra}):submitLlm(d,{engineTag:'workflow',taskLabel,...extra}),false);
+  toast(taskLabel+'已提交，等待结果…',true);
+  const result=await new Promise(resolve=>waitJob(job.localId,resolve));
+  if(result.status==='cancelled')throw Error(taskLabel+'已取消');
+  if(result.status!=='completed'||!result.result?.text?.trim())throw Error(result.errorMessage||taskLabel+'未返回有效文本');
+  return result.result.text;
+}
+const scriptRuns=new Map();
+function refreshScriptWorkflow(d){
+  if(page==='workflows'&&(d===script?workflowTab==='script':workflowTab==='kids'&&kids.tab==='story')&&!$('dialog').open)render();
+}
+function scriptRunControls(d){
+  const run=scriptRuns.get(d);
+  return run?row(hint(run.stop?'已停止后续生成，等待当前任务结束…':run.stage+'… 可在任务页查看进度或取消当前任务'),
+    button('停止后续生成',()=>{run.stop=true;refreshScriptWorkflow(d);},'compact danger')):null;
+}
+function scriptInputSignature(d){
+  return JSON.stringify([d.premise,d.seconds,Number(d.count)||0,d.style,d.target,d.expand,d.cast.map(c=>[c.id,c.name,c.description,c.prompt,c.image?.blob?null:c.image?.url]),d.shots]);
+}
+async function generateScriptWorkflow(d){
+  if(scriptRuns.has(d))throw Error('正在生成剧本，请稍候');
+  if(d===script&&assetRun)throw Error('请等待参考图生成结束');
+  if(!d.premise.trim())throw Error('请输入故事创意');
+  if(d.cast.length>8||d.cast.some(c=>!c.name.trim()))throw Error('请填写参考角色名称，最多八个参考槽位');
+  raiseScriptTokens(d.text,d.seconds,d.count);
+  const snapshot={...d,cast:cloneCast(d.cast),text:textSnapshot(d.text)},signature=scriptInputSignature(d);
+  const ensureCurrentDraft=()=>{
+    if(scriptInputSignature(d)!==signature||d.cast.some((c,i)=>c.image?.blob!==snapshot.cast[i]?.image?.blob))
+      throw Error('创作草稿已修改，本次结果保留在任务历史中，请从历史恢复后核对分镜');
+  };
+  const isKids=d===kids||d.target==='kids',kind=isKids?'kids':'director',taskLabel=d===kids?'小朋友扩展剧情':'剧本生成';
+  const args=[snapshot.premise,snapshot.cast,snapshot.seconds,Number(snapshot.count)||0,d===kids?'温暖的儿童动画':snapshot.style,isKids];
+  const twoStage=snapshot.text.twoStage&&shouldUseTwoStage(snapshot.seconds,snapshot.count);
+  const run={stage:'正在准备参考素材',stop:false};scriptRuns.set(d,run);refreshScriptWorkflow(d);
+  try{
+    const images=snapshot.text.engine==='codex'?await prepareScriptImages(snapshot.cast):[];
+    const extra=await textWorkflowDraft(snapshot,snapshot.text.engine==='codex'?images:null);
+    if(run.stop)return null;
+    let outline=null;
+    if(twoStage){
+      run.stage='阶段 1 / 2 · 剧本规划';refreshScriptWorkflow(d);toast(run.stage,true);
+      const raw=await generateText({...snapshot.text,system:''},scriptOutlinePrompt(...args),'剧本规划',{kind:'outline',extra,images});
+      if(run.stop)return null;
+      ensureCurrentDraft();outline=parseScriptOutline(raw);
+    }
+    run.stage=twoStage?'阶段 2 / 2 · '+taskLabel:taskLabel;refreshScriptWorkflow(d);toast(run.stage,true);
+    const finalExtra=outline?{...extra,workflowDraft:{...extra.workflowDraft,outline}}:extra;
+    const raw=await generateText(snapshot.text,outline?scriptExpandFromOutlinePrompt(...args,outline):scriptPrompt(...args),taskLabel,{kind,extra:finalExtra,images});
+    if(run.stop)return null;
+    const result=parseScript(raw,snapshot.cast,snapshot.seconds,outline);
+    if(!result.shots.length)throw Error('未生成有效分镜，请查看任务结果或重新生成');
+    ensureCurrentDraft();
+    Object.assign(d,result,{raw});toast(d===kids?'剧情已扩展，请核对分镜':'剧本已生成');return result;
+  }finally{
+    if(run.stop)toast('已停止后续生成，当前任务结果保留在历史中');
+    scriptRuns.delete(d);refreshScriptWorkflow(d);
+  }
 }
 function characterEdit(item){
   const d={name:item.name,group:item.group,prompt:item.prompt,image:null},form=el('div','stack'),holder=el('div');
@@ -1454,7 +1694,7 @@ function characterUpload(group){
 }
 function ipRosterPrompt(ip,notes='',count=6){
   return '整理 IP「'+ip+'」的主要角色。根据已知资料或可用搜索工具核实角色，不要虚构或重复。列出'+(Number(count)===0?'4–8':Number(count))+' 位核心角色。\n补充要求：'+notes+
-    '\n外观描述应简洁、生动、适合生成参考图：种族、体型、发型或毛色、标志性服装、配饰、配色、神态。仅输出严格 JSON，不要 Markdown 或解释：{"ip":"...","style":"...","characters":[{"name":"中文名（可选英文名）","role":"定位/身份","appearance":"详细视觉外观"}]}';
+    '\n外观描述须准确、纯视觉且可直接绘制：种族、体型比例、面部与眼睛、发型或毛色、标志性服装的剪裁与材质、配饰位置、配色、典型神态；标明一致的作品画风，不确定的角色宁可不列。仅输出严格 JSON，不要 Markdown 或解释：{"ip":"...","style":"...","characters":[{"name":"中文名（可选英文名）","role":"定位/身份","appearance":"详细视觉外观"}]}';
 }
 function parseIpRoster(raw){
   raw=String(raw??'');const seen=new Set(),characters=[];
@@ -1540,14 +1780,11 @@ async function discoverIp(auto=false){
   const draft=discoveryDraft(),group=draft.ipName;
   if(!group)throw Error('请输入 IP 名称');
   if(auto)validateCharacterSettings(draft);
-  const config={...draft.discoverText,prompt:ipRosterPrompt(group,draft.ipNotes,draft.ipCount),mode:'text'};
+  const config=draft.discoverText;
   kids.discovering=true;refreshKids();
   try{
-    const extra={engineTag:'workflow',taskLabel:'IP 角色发现',workflowDraft:draft};
-    const job=await submitTask(()=>config.engine==='codex'?submitCodex(config,extra):submitLlm(config,extra),false);
-    const result=await new Promise(resolve=>waitJob(job.localId,resolve));
-    if(result.status!=='completed')throw Error(result.errorMessage||'角色发现未完成');
-    const roster=parseIpRoster(result.result?.text);
+    const raw=await generateText(config,ipRosterPrompt(group,draft.ipNotes,draft.ipCount),'IP 角色发现',{kind:'ip',extra:{workflowDraft:draft}});
+    const roster=parseIpRoster(raw);
     if(!roster.characters.length)throw Error('未发现有效角色，请调整要求后重试');
     kids.ipName=group;kids.rosterIp=group;kids.rosterStyle=roster.style;kids.roster=roster.characters;
     kids.discovering=false;refreshKids();toast('已整理 '+kids.roster.length+' 位主要角色');
@@ -1606,7 +1843,7 @@ function libraryView(){
   const discovery=card('按 IP 自动生成主要角色',field('IP 名称',kids,'ipName',{placeholder:'如 汪汪队、小马宝莉、奥特曼'}),
     field('补充要求（可选）',kids,'ipNotes',{area:true,placeholder:'3D 动画风格，重点生成核心主角'}),
     pillField('角色数量',{4:'4 位',6:'6 位（推荐）',8:'8 位',0:'自动'},kids,'ipCount'),
-    pillField('生图形态',sheetStyles,kids,'sheetStyle'),label('角色发现引擎'),textEngine(kids.discoverText),
+    pillField('生图形态',sheetStyles,kids,'sheetStyle'),label('角色发现引擎'),textEngine(kids.discoverText,'ip'),
     hint('自动整理仅生成可编辑清单；一键批量生图将使用下方图像引擎与超清设置。'),
     row(action('自动整理主要角色',()=>discoverIp()),action('一键整理并批量生图',()=>discoverIp(true),'primary')));
   if(kids.discovering)add(discovery,hint('正在发现主要角色，请稍候…'));
@@ -1643,38 +1880,117 @@ function libraryView(){
   manual.classList.add('card','ip-manual');manual.open=kids.manualOpen;manual.addEventListener('toggle',()=>{kids.manualOpen=manual.open;});
   return add(pane,form,manual,saved);
 }
+const assetImageSettings={engine:'media',profile:'flux',model:'',manual:false,effort:'',size:'1024x1024',quality:'auto'};
+let assetRun=null;
+const assetTypeLabel=type=>({scene:'场景',prop:'道具',wardrobe:'造型'}[type]||type||'参考图');
+function assetShotIndices(asset,shots){
+  if(asset.shots?.length)return asset.shots.map(n=>n-1).filter(i=>i>=0&&i<shots.length);
+  const named=shots.map((s,i)=>mentionsName(s.prompt,asset.name)?i:-1).filter(i=>i>=0);
+  return named.length?named:shots.map((_,i)=>i);
+}
+async function generateScriptAsset(asset){
+  if(assetRun||scriptRuns.has(script))throw Error('请等待当前剧本或参考图任务结束');
+  if(!script.assets.includes(asset))throw Error('参考资产已变化，请重新选择');
+  if(script.cast.length>=8)throw Error('最多八个参考槽位，请先移除不需要的参考图');
+  if(script.cast.some(c=>c.id===asset.castId))throw Error('此参考图已加入槽位');
+  const shots=script.shots,indices=assetShotIndices(asset,shots),targets=indices.map(i=>shots[i]);
+  if(!targets.length)throw Error('没有适用镜头，请先核对分镜');
+  const settings={...assetImageSettings},extra={engineTag:'workflow',taskLabel:'参考资产生图'};
+  assetRun=asset;refreshScriptWorkflow(script);
+  try{
+    const job=await submitTask(()=>settings.engine==='codex'?
+      submitCodex({...settings,mode:'image',prompt:asset.prompt,images:[]},extra):
+      submitMedia('text_to_image',{...settings,prompt:asset.prompt,width:1024,height:1024,seed:'',slots:{},upscale:false},extra),false);
+    toast('正在生成参考图，完成后自动加入槽位…',true);
+    const done=await new Promise(resolve=>waitJob(job.localId,resolve)),artifact=done.artifacts?.find(a=>a.kind==='image');
+    if(done.status!=='completed'||!artifact)throw Error(done.errorMessage||'参考图未生成，请在任务页查看结果');
+    const image=fileAsset(await imagePrepared(await assetBlob(artifact)),asset.name);
+    if(!script.assets.includes(asset)||script.shots!==shots||targets.some(s=>!shots.includes(s)))throw Error('剧本已变化，生成图保留在任务历史中');
+    if(script.cast.length>=8)throw Error('参考槽位已满，生成图保留在任务历史中');
+    const id=uid(),tag=pictureTag(script.cast.length+1);
+    script.cast.push({id,name:asset.name,description:asset.prompt,image});asset.castId=id;
+    for(const shot of targets){
+      shot.characterIds.push(id);
+      shot.prompt+='\n本镜'+assetTypeLabel(asset.type)+'参考：'+tag+'（'+asset.name+'）。';
+    }
+    toast('已加入 '+tag+'，可一键导入导演模式');
+  }finally{assetRun=null;refreshScriptWorkflow(script);}
+}
+function scriptMetadata(d,generateAssets=false){
+  const pane=el('div','stack'),bible=d.bible,assets=d.assets||[];
+  if(bible){
+    const names={setting:'场景布局',lighting_palette:'光影色调',wardrobe_arc:'服装演变',continuity_rules:'连续性约束'};
+    const block=card('全局连续性圣经');
+    const value=v=>typeof v==='string'?v:JSON.stringify(v,null,2);
+    if(typeof bible==='string')block.append(el('p','resulttext',bible));
+    else for(const [key,v] of Object.entries(bible))add(block,label(names[key]||key),el('p','resulttext',value(v)));
+    pane.append(block);
+  }
+  if(d.notes)pane.append(card('剧本备注',el('p','resulttext',d.notes)));
+  if(assets.length){
+    const block=card('建议补充的视觉参考图',hint('参考角色与场景、道具、造型共用最多 8 个槽位。'));
+    if(generateAssets){
+      const profilesAvailable=profiles('text_to_image');
+      if(!Object.hasOwn(profilesAvailable,assetImageSettings.profile))assetImageSettings.profile=Object.keys(profilesAvailable)[0]||'';
+      add(block,segments({media:'本地图像模型',codex:'CodexTask 生图'},assetImageSettings.engine,v=>{assetImageSettings.engine=v;render();}),
+        assetImageSettings.engine==='codex'?add(el('div'),codexControls(assetImageSettings),imageOptions(assetImageSettings)):
+          field('文生图模型',assetImageSettings,'profile',{options:profilesAvailable}),
+        hint('生成后自动加入参考槽位，并绑定到建议镜头；未指定镜头时，优先按名称匹配，否则应用于全片。可在分镜中调整。'));
+    }
+    assets.forEach(asset=>{
+      const index=d.cast.findIndex(c=>c.id===asset.castId),indices=assetShotIndices(asset,d.shots);
+      const tile=card('',row(el('h3','',asset.name),badge(assetTypeLabel(asset.type)),index>=0?badge('已加入 '+pictureTag(index+1),'ready'):null),
+        el('p','resulttext',asset.prompt),hint('适用镜头：'+(indices.length?indices.map(i=>i+1).join('、'):'无')));
+      const generate=generateAssets?button(assetRun===asset?'正在生成…':'生成并加入参考槽位',()=>generateScriptAsset(asset),'compact primary'):null;
+      if(generate)generate.disabled=!!assetRun||scriptRuns.has(script)||d.cast.length>=8||index>=0||!indices.length;
+      add(tile,row(button('复制提示词',()=>copyText(asset.prompt),'compact'),generate));block.append(tile);
+    });
+    pane.append(block);
+  }
+  return pane;
+}
+function scriptAction(d,label,action,cls){
+  const b=button(label,action,cls);b.disabled=scriptRuns.has(d)||(d===script&&!!assetRun);return b;
+}
 function kidsStory(){
-  const pane=el('div'),form=card('故事成片',castPicker(kids,{library:true}),divider(),promptField(kids,'premise','想讲一个什么故事？'),
+  const premise=promptField(kids,'premise','想讲一个什么故事？',undefined,kids.cast);
+  const pane=el('div'),form=card('故事成片',castPicker(kids,{library:true,onNameChange:premise.refreshCastNames}),divider(),premise,
     durationControls(kids),shotCountControls(kids),check('自动扩展剧情',kids,'expand',render));
-  if(kids.expand)add(form,divider(),textEngine(kids.text),button('扩展剧情',()=>{
-    if(!kids.premise.trim())throw Error('请输入故事创意');return generateText(kids.text,scriptPrompt(kids.premise,kids.cast,kids.seconds,Number(kids.count),'温暖的儿童动画',true),'小朋友扩展剧情',raw=>{kids.shots=parseScript(raw,kids.cast,kids.seconds).shots;render();toast('剧情已扩展，请核对分镜');});
-  },'primary'));
-  else add(form,button('整理为分镜',()=>{if(!kids.premise.trim())throw Error('请输入故事创意');kids.shots=planFrames(kids.seconds,Number(kids.count)).map((frames,i)=>({prompt:kids.premise+'，镜头 '+(i+1),frames,characterIds:kids.cast.map(c=>c.id)}));render();}));
+  if(kids.expand)add(form,divider(),textEngine(kids.text,'kids'),twoStageControls(kids),
+    scriptAction(kids,'扩展剧情',()=>generateScriptWorkflow(kids),'primary'),scriptRunControls(kids));
+  else add(form,scriptAction(kids,'整理为分镜',()=>{if(!kids.premise.trim())throw Error('请输入故事创意');Object.assign(kids,{bible:null,assets:[],notes:'',shots:planFrames(kids.seconds,Number(kids.count)).map((frames,i)=>({prompt:kids.premise+'，镜头 '+(i+1),frames,characterIds:kids.cast.map(c=>c.id)}))});render();}));
   add(pane,form);
-  if(kids.shots.length)add(pane,card('扩展分镜 · 可编辑',shotEditor(kids),button('一键导入导演模式',()=>toDirector(kids.cast,kids.shots,kids))));
-  add(pane,card('成片设置',dimensions(kids),field('随机种子（可选）',kids,'seed',{type:'number'}),upscaleControls(kids),button('生成故事视频',async()=>{
-    if(!kids.shots.length){if(kids.expand){if(!kids.premise.trim())throw Error('请输入故事创意');await generateText(kids.text,scriptPrompt(kids.premise,kids.cast,kids.seconds,Number(kids.count),'温暖的儿童动画',true),'小朋友扩展剧情',async raw=>{kids.shots=parseScript(raw,kids.cast,kids.seconds).shots;render();try{await submitTask(()=>submitDirector(kids,'小朋友模式'));}catch(e){toast(e.message);}});return;}
-      if(!kids.premise.trim())throw Error('请输入故事创意');kids.shots=planFrames(kids.seconds,Number(kids.count)).map(frames=>({prompt:kids.premise,frames,characterIds:kids.cast.map(c=>c.id)}));
-    }await submitTask(()=>submitDirector(kids,'小朋友模式'));
+  if(kids.shots.length){
+    const warning=duplicateShotWarning(()=>kids.shots);
+    add(pane,card('扩展分镜 · 可编辑',warning.node,scriptMetadata(kids),shotEditor(kids,warning.refresh),button('一键导入导演模式',()=>toDirector(kids.cast,kids.shots,kids))));
+  }
+  add(pane,card('成片设置',dimensions(kids),field('随机种子（可选）',kids,'seed',{type:'number'}),upscaleControls(kids),scriptAction(kids,'生成故事视频',async()=>{
+    if(!kids.shots.length){
+      if(kids.expand){if(!await generateScriptWorkflow(kids))return;}
+      else{
+        if(!kids.premise.trim())throw Error('请输入故事创意');
+        Object.assign(kids,{bible:null,assets:[],notes:'',shots:planFrames(kids.seconds,Number(kids.count)).map(frames=>({prompt:kids.premise,frames,characterIds:kids.cast.map(c=>c.id)}))});
+      }
+    }
+    await submitTask(()=>submitDirector(kids,'小朋友模式'));
   },'primary submit')));
   return pane;
 }
 function kidsView(){return add(el('div'),hero('KIDS / 小朋友模式','让角色走进故事','建立专属 IP 角色素材库，创作温暖、有趣的儿童故事。'),
   segments({library:'角色素材库',story:'故事成片'},kids.tab,v=>{kids.tab=v;render();}),kids.tab==='library'?libraryView():kidsStory());}
 function scriptView(){
+  const premise=promptField(script,'premise','故事创意、场景、情节',undefined,script.cast);
   const pane=add(el('div'),hero('SCRIPT / 剧本生成','从创意到可拍摄的剧本','文字引擎生成结构化分镜，再交给导演或小朋友模式。'),
     segments({director:'通用导演剧本',kids:'小朋友扩展剧情'},script.target,v=>{script.target=v;render();}),
-    card('参考角色',castPicker(script,{library:script.target==='kids'})),card('剧本创意',promptField(script,'premise','故事创意、场景、情节'),field('风格（可选）',script,'style',{area:true}),
-    durationControls(script),shotCountControls(script)),
-    card('文字生成引擎',textEngine(script.text),button('生成剧本',()=>{
-      if(!script.premise.trim())throw Error('请输入故事创意');
-      return generateText(script.text,scriptPrompt(script.premise,script.cast,script.seconds,Number(script.count),script.style,script.target==='kids'),'剧本生成',raw=>{
-        const result=parseScript(raw,script.cast,script.seconds);Object.assign(script,result,{raw});render();toast('剧本已生成');
-      });
-    },'primary submit')));
-  if(script.shots.length)add(pane,card(script.title,hint(script.structured?'已解析结构化分镜':'已按文本整理，请核对分镜'),shotEditor(script),
+    card('参考角色',castPicker(script,{library:script.target==='kids',onNameChange:premise.refreshCastNames})),card('剧本创意',premise,field('风格（可选）',script,'style',{area:true}),
+    durationControls(script),shotCountControls(script),twoStageControls(script)),
+    card('文字生成引擎',textEngine(script.text,script.target),scriptAction(script,'生成剧本',()=>generateScriptWorkflow(script),'primary submit'),scriptRunControls(script)));
+  if(script.shots.length){
+    const warning=duplicateShotWarning(()=>script.shots);
+    add(pane,card(script.title,hint(script.structured?'已解析结构化分镜':'已按文本整理，请核对分镜'),warning.node,scriptMetadata(script,true),shotEditor(script,warning.refresh),
     details('展开 / 收起原始文本',el('pre','resulttext raw-result',script.raw)),details('渲染预览',formattedText(script.raw)),row(button('复制到剪贴板',()=>copyText(script.raw)),button('一键导入导演模式',()=>toDirector(script.cast,script.shots)),
-      button('一键导入小朋友模式',()=>{kids.cast=cloneCast(script.cast);kids.shots=cloneShots(script.shots);kids.premise=script.premise;kids.seconds=script.seconds;kids.count=script.shots.length;kids.tab='story';workflowTab='kids';render();}))));
+      button('一键导入小朋友模式',()=>{Object.assign(kids,{cast:cloneCast(script.cast),shots:cloneShots(script.shots),premise:script.premise,seconds:script.seconds,count:script.shots.length,tab:'story',bible:script.bible,assets:script.assets.map(a=>({...a})),notes:script.notes});workflowTab='kids';render();}))));
+  }
   return pane;
 }
 function workflowsView(){return add(el('div'),segments({director:'导演模式',kids:'小朋友模式',script:'剧本生成'},workflowTab,v=>{workflowTab=v;render();}),
@@ -1766,13 +2082,13 @@ const manualCodex=model=>!!model&&!state.codexCatalog?.models?.some(m=>m.id===mo
 function legacyScriptDraft(prompt){
   const section=name=>prompt.match(new RegExp('(?:^|\\n)'+name+'[：:][ \\t]*([\\s\\S]*?)(?=\\n(?:风格[：:]|参考角色|仅输出|目标\\s*\\d+\\s*秒)|$)'))?.[1]?.trim()??null;
   const roster=prompt.match(/参考角色[^\n]*[：:]\s*([\s\S]*?)(?=\n仅输出|\n目标|$)/)?.[1]??prompt;
-  const names=[...roster.matchAll(/^\s*<Picture\s+(\d+)>\s+([^\r\n]+)$/gmi)].map(m=>({name:m[2].trim(),id:'legacy-cast-'+m[1]}));
+  const names=[...roster.matchAll(/^\s*<Picture\s+(\d+)>\s+([^\r\n]+)$/gmi)].map(m=>({name:m[2].trim().split('；外观：')[0],id:'legacy-cast-'+m[1]}));
   return {target:/扩写适合儿童观看/.test(prompt)?'kids':'director',premise:section('故事创意')??prompt,
     style:section('风格')??'',seconds:Number(prompt.match(/目标\s*(\d+)\s*秒/)?.[1]||10),
     count:Number(prompt.match(/使用\s*(\d+)\s*个镜头/)?.[1]||0),cast:names};
 }
 function restoreWorkflowText(j,wd,spec,r){
-  const t={...textDefaults(),engine:j.kind==='llm'||j.credential==='llm'?'llm':'codex',model:r.model||spec.profile||j.model||'',effort:r.effort||j.effort||'',maxTokens:spec.max_tokens??2048,thinking:!!spec.enable_thinking,...wd.text};
+  const t={...textDefaults(),engine:j.kind==='llm'||j.credential==='llm'?'llm':'codex',model:r.model||spec.profile||j.model||'',effort:r.effort||j.effort||'',maxTokens:spec.max_tokens??2048,thinking:!!spec.enable_thinking,system:r.instructions??spec.system_prompt??'',...wd.text};
   t.manual=t.engine==='codex'&&manualCodex(t.model);restoredModels.add(t);return t;
 }
 async function restoreCast(j,entries,r,legacy=false){
@@ -1780,7 +2096,7 @@ async function restoreCast(j,entries,r,legacy=false){
   return Promise.all((entries||[]).map(async(c,i)=>{
     const item=libraryItems().find(v=>v.available!==false&&(v.id===c.libraryId||(legacy&&v.name.toLowerCase()===c.name.toLowerCase())));
     const ref=c.slot?(refs.find(a=>a.filename===r.fileSlots?.[c.slot]?.filename)||refs.find(a=>a.name===c.slot)):null;
-    return {id:c.id||item?.id||'cast-'+i,name:c.name,libraryId:item?.id,
+    return {id:c.id||item?.id||'cast-'+i,name:c.name,libraryId:item?.id,description:c.description||item?.prompt||'',
       image:item?libraryCast(item).image:await detachAsset(ref)||(c.draftSlot?await detachAsset(draftRefs.find(a=>a.slot===c.draftSlot)):null)};
   }));
 }
@@ -1811,17 +2127,17 @@ async function restoreWorkflow(j,r,spec,prompt){
     if(kids.rosterIp!==kids.ipName){kids.roster=[];kids.rosterIp='';kids.rosterStyle='';}
     kids.manual=kids.imageEngine==='codex'&&manualCodex(kids.model);workflowTab='kids';return true;
   }
-  if(wd.tab==='script'||/剧本/.test(label)){
+  if(wd.tab==='script'||!wd.tab&&/剧本/.test(label)){
     const d={...legacy,...wd};
     Object.assign(script,{target:d.target,premise:d.premise,style:d.style,seconds:d.seconds,count:d.count,text:restoreWorkflowText(j,wd,spec,r),
-      cast:await restoreCast(j,d.cast,r,!wd.cast),shots:[],raw:'',title:'',structured:false});
-    if(j.status==='completed'&&j.result?.text)Object.assign(script,parseScript(j.result.text,script.cast,script.seconds),{raw:j.result.text});
+      cast:await restoreCast(j,d.cast,r,!wd.cast),shots:[],raw:'',title:'',structured:false,bible:null,assets:[],notes:''});
+    if(label!=='剧本规划'&&j.status==='completed'&&j.result?.text)Object.assign(script,parseScript(j.result.text,script.cast,script.seconds,wd.outline),{raw:j.result.text});
     workflowTab='script';return true;
   }
   if(textJob&&(wd.tab==='kids'&&wd.kidsTab==='story'||/扩展剧情|故事扩展/.test(label))){
-    const d={...legacy,...wd};Object.assign(kids,{tab:'story',premise:d.premise,seconds:d.seconds,count:Number(d.count)||0,expand:true,text:restoreWorkflowText(j,wd,spec,r),cast:await restoreCast(j,d.cast,r,!wd.cast),shots:[]});
+    const d={...legacy,...wd};Object.assign(kids,{tab:'story',premise:d.premise,seconds:d.seconds,count:Number(d.count)||0,expand:true,text:restoreWorkflowText(j,wd,spec,r),cast:await restoreCast(j,d.cast,r,!wd.cast),shots:[],bible:null,assets:[],notes:''});
     restoreVideo(kids,wd,spec,r,j);
-    if(j.status==='completed'&&j.result?.text)kids.shots=parseScript(j.result.text,kids.cast,kids.seconds).shots;
+    if(label!=='剧本规划'&&j.status==='completed'&&j.result?.text)Object.assign(kids,parseScript(j.result.text,kids.cast,kids.seconds,wd.outline));
     workflowTab='kids';return true;
   }
   if(spec.capability==='director'||wd.tab==='director'||wd.tab==='kids'||/导演|小朋友/.test(label)){
@@ -1835,7 +2151,7 @@ async function restoreWorkflow(j,r,spec,prompt){
       return {prompt:wd.pictureBinding==='shot'&&active.length?remapPictures(s.prompt,active,d.cast):s.prompt,frames:s.frames,characterIds};
     });
     restoreVideo(d,wd,spec,r,j);
-    if(d===kids)Object.assign(d,{tab:'story',premise:wd.premise??prompt,seconds:wd.seconds??Math.max(1,Math.round(totalFrames(d.shots)/24)),count:Number(wd.count)||0,expand:wd.expand??true,text:{...textDefaults(),...wd.text,manual:wd.text?.engine==='codex'&&manualCodex(wd.text?.model)}});
+    if(d===kids)Object.assign(d,{tab:'story',bible:null,assets:[],notes:'',premise:wd.premise??prompt,seconds:wd.seconds??Math.max(1,Math.round(totalFrames(d.shots)/24)),count:Number(wd.count)||0,expand:wd.expand??true,text:{...textDefaults(),...wd.text,manual:wd.text?.engine==='codex'&&manualCodex(wd.text?.model)}});
     if(d===kids)restoredModels.add(d.text);
     return true;
   }
@@ -1866,7 +2182,7 @@ async function restoreJobDraft(j,legacy){
   if(j.kind==='extract'){extractDialog(null,r.text||prompt);}
   else if(j.kind==='codex'||j.credential==='codex'){
     Object.assign(codex,{prompt,model:r.model||j.model||'',mode:r.mode||j.mode||({'生图':'image','识图':'vision','生文':'text','IP 角色生成':'image'}[j.taskLabel])||(references.length?'vision':'text'),
-      manual:manualCodex(r.model||j.model),effort:r.effort||j.effort||'',size:r.size||'1024x1024',quality:r.quality||'auto',images:(await Promise.all(saved.filter(a=>a.mime?.startsWith('image/')).map(detachAsset))).filter(Boolean)});
+      manual:manualCodex(r.model||j.model),effort:r.effort||j.effort||'',instructions:r.instructions||'',size:r.size||'1024x1024',quality:r.quality||'auto',images:(await Promise.all(saved.filter(a=>a.mime?.startsWith('image/')).map(detachAsset))).filter(Boolean)});
     restored=codex.images.length;missing=restored<references.length||codex.mode==='vision'&&!restored;
     engine='codex';navigate('create');
   }else if(j.kind==='llm'||j.credential==='llm'){
@@ -1931,7 +2247,7 @@ function redownloadButton(j){
 function jobActions(j){
   const a=row(redownloadButton(j),button('查看结果',()=>showJob(state.jobs.find(x=>x.localId===j.localId)||j),'compact'),button('续写',()=>continueJob(j),'compact'),retryButton(j));
   if(!terminal.has(j.status))a.append(button('取消',async()=>{if(confirm('取消此任务？')){await api('jobs/'+j.localId+'/cancel',{});await reload();}},'compact danger'));
-  a.append(button('删除',async()=>{if(kidsBatch.active||kids.discovering)throw Error('请等待角色工作流结束后删除任务记录');if(confirm('删除本地任务及其素材？')){await api('jobs/'+j.localId,{},'DELETE');await reload();}},'compact danger'));
+  a.append(button('删除',async()=>{if(kidsBatch.active||kids.discovering||scriptRuns.size||assetRun)throw Error('请等待工作流结束后删除任务记录');if(confirm('删除本地任务及其素材？')){await api('jobs/'+j.localId,{},'DELETE');await reload();}},'compact danger'));
   return a;
 }
 function parallelBadge(j){
@@ -2133,7 +2449,7 @@ function showJob(j,updating=false){
     };
     const toggle=button('查看原始文本',()=>{jobRawView=!jobRawView;draw();});
     draw();
-    add(content,row(r.text?button('复制文本',()=>copyText(r.text)):null,r.text&&j.engineTag==='workflow'&&/剧本/.test(j.taskLabel||'')?button('导入导演模式',async()=>{await continueJob(j);if(!script.shots.length)Object.assign(script,parseScript(r.text,script.cast,script.seconds),{raw:r.text});if(script.shots.length)toDirector(script.cast,script.shots);}):null,toggle));
+    add(content,row(r.text?button('复制文本',()=>copyText(r.text)):null,r.text&&j.engineTag==='workflow'&&/剧本/.test(j.taskLabel||'')&&j.taskLabel!=='剧本规划'?button('导入导演模式',async()=>{await continueJob(j);if(!script.shots.length)Object.assign(script,parseScript(r.text,script.cast,script.seconds),{raw:r.text});if(script.shots.length)toDirector(script.cast,script.shots);}):null,toggle));
   }
   if(r.questions)add(content,formattedText(Array.isArray(r.questions)?r.questions.map(q=>typeof q==='string'?q:JSON.stringify(q)).join('\n'):String(r.questions)));
   const images=artifacts.filter(a=>a.kind==='image');
@@ -2197,7 +2513,7 @@ function settingsView(){
       state=await api('settings/storage',{keepAllJobs:v==='true'});render();
     }),hint('当前 '+state.jobs.length+' 条任务 · 本机媒体占用 '+bytes(state.storageBytes)),
     nativeAPI()?.open_data_dir?button('打开本机数据目录',async()=>{const result=await nativeAPI().open_data_dir();if(!result.ok)throw Error(result.error||'无法打开本机数据目录');}):null,
-    button('清空任务历史',async()=>{ensureKidsIdle();if(confirm('删除所有本地任务、参考素材与产物？角色素材库不受影响。')){state=await api('jobs/clear',{});render();toast('任务历史已清空');}},'danger')),
+    button('清空任务历史',async()=>{ensureKidsIdle();if(scriptRuns.size||assetRun)throw Error('请等待工作流结束后清空历史');if(confirm('删除所有本地任务、参考素材与产物？角色素材库不受影响。')){state=await api('jobs/clear',{});render();toast('任务历史已清空');}},'danger')),
     card('端侧语音套件',voicePackPanel()),
     card('本机能力',row(badge(state.ffmpegSource==='bundled'?'本机视频裁剪 (ffmpeg)：已内置可用':state.ffmpegAvailable?'本机视频裁剪 (ffmpeg)：系统可用':'本机视频裁剪 (ffmpeg)：不可用',state.ffmpegAvailable?'ready':'warn'),badge(voice?'浏览器语音识别可用':'浏览器语音识别不可用',voice?'ready':'warn'),badge(navigator.mediaDevices?'相机 / 麦克风可请求授权':'相机 / 麦克风不可用')),hint('本机服务始终只监听环回地址。媒体、目录、任务历史与角色素材均保存在本机。')));
 }

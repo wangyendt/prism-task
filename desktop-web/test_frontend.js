@@ -1178,7 +1178,7 @@ test('universal continue routes and restores workflow drafts, legacy scripts and
     assert.equal(run('page+":"+workflowTab'),'workflows:script');
     assert.equal(run('script.premise'),'Velvet Tides');assert.equal(run('script.style'),'soft');
     assert.equal(run('script.seconds'),15);assert.equal(run('script.count'),3);
-    assert.deepEqual(plain(run('script.text')),{...text,manual:false});
+    assert.deepEqual(plain(run('script.text')),{...text,manual:false,system:'',twoStage:true});
     assert.equal(run('script.cast[0].image.url'),library.url);assertDetached(run('script.cast[1].image'),custom);
     assert.deepEqual(plain(run('script.shots[0].characterIds')),['hero','friend']);
     assert.equal(run('script.title'),'Velvet Tides');assert.equal(run('script.raw'),result.text);assert.equal(run('script.structured'),true);
@@ -1443,6 +1443,7 @@ test('discovery review does not submit images; one-click uses discovered roster 
     run("api=discoverApi;pollAll=async()=>{};startKidsBatch=captureBatch;state={...state,jobs:[]};page='settings';Object.assign(kids,{ipName:'Pony',ipCount:4,ipNotes:'animation',sheetStyle:'turnaround',imageEngine:'codex',model:'image-model',manual:true,discoverText:{engine:'codex',model:'text-model',manual:true,effort:'high'}})");
     await run('discoverIp(false)');
     assert.equal(bodies[0].taskLabel,'IP 角色发现');assert.equal(bodies[0].mode,'text');assert.equal(bodies[0].model,'text-model');
+    assert.equal(bodies[0].instructions,run('IP_ROSTER_SYSTEM'));
     assert.equal(bodies[0].workflowDraft.ipCount,4);assert.equal(batches.length,0);assert.equal(run('kids.roster[0].name'),'Rainbow');
     await run('discoverIp(true)');
     assert.equal(batches.length,1);assert.equal(batches[0][0][0].name,'Rainbow');assert.equal(batches[0][1],'Pony');
@@ -1590,3 +1591,399 @@ test('clone submission uses studio audio slot and requires fresh consent',async(
     context.fetch=oldFetch;context.FileReader=oldReader;
   }
 });
+
+test('professional workflow prompts include continuity, duration budgets, appearance and outline schema',()=>{
+  for(const [kind,terms] of Object.entries({
+    director:['wardrobe_arc','lighting_palette','150 帧','24','原地','物理','<Picture k>','JSON'],
+    kids:['安全','友谊','起承转合','150 帧','continuity_rules','<Picture k>','JSON'],
+    ip:['核实','不虚构','材质','可直接绘制','appearance','JSON'],
+    outline:['shot_range','start_state','end_state','key_beats','acts','bible','assets','JSON']
+  })){
+    const system=run('defaultWorkflowSystemPrompt('+JSON.stringify(kind)+')');
+    for(const term of terms)assert.ok(system.includes(term),kind+': '+term);
+    if(kind!=='ip')for(const term of ['自适应节奏','长时长仅有一两句创意','过渡微节拍','空间移动','家具互动','情绪递进','自然落地的结尾',
+      '短时长包含密集情节','合并过渡节拍','任意两镜不得复用相同句子','新视觉推进','牛仔裤或外套','脱下/调整步骤','绝不脱去用户明确要求保留的衣物',
+      '全景、中远景或中景','headroom','连续极端局部特写','切头'])assert.ok(system.includes(term),kind+': '+term);
+  }
+  const args=`'寻找钥匙',[{id:'a',name:'猫',description:'橙色毛发',prompt:'不要使用该备用描述'},{id:'b',name:'狗',prompt:'蓝色围巾'}],60,8,'手绘',true`;
+  for(const name of ['scriptPrompt','scriptOutlinePrompt']){
+    const prompt=run(name+'('+args+')');
+    for(const term of ['橙色毛发','蓝色围巾','<Picture 1>','<Picture 2>','镜 8：','秒','8 个镜头','至多 6 张','寻找钥匙','手绘'])assert.ok(prompt.includes(term),term);
+    assert.doesNotMatch(prompt,/不要使用该备用描述|简洁/);
+    assert.match(prompt,/槽位的 <Picture k> 为唯一规范身份.*不混用两个名字/);
+  }
+  const rich=run('scriptPrompt('+args+')');
+  assert.match(rich,/0–2 秒.*2–5 秒.*下一镜/);
+  assert.match(rich,/"transition":"continue"/);
+  const outline=run('parseScriptOutline(\'{"title":"规划","bible":{"setting":"窗户在左"},"assets":[],"acts":[{"shot_range":[1,8],"key_beats":[{"shot":1,"beat":"找钥匙"}]}]}\')');
+  context.phaseOutline=outline;
+  const expand=run('scriptExpandFromOutlinePrompt('+args+',phaseOutline)');
+  assert.match(expand,/阶段 2.*全局圣经/);assert.match(expand,/窗户在左/);assert.match(expand,/找钥匙/);
+  assert.match(expand,/保留核心故事、锁定的 bible 和 assets/);
+  assert.match(expand,/主动审查并重写大纲中的重复节拍、无依据的空间回退，去重并补齐遗漏的服装与物理过渡步骤/);
+  assert.doesNotMatch(expand,/保留其 bible、assets 和所有关键节拍/);
+  assert.match(run('scriptExpandFromOutlinePrompt('+args+',parseScriptOutline("畸形大纲 {"))'),/畸形大纲/);
+  assert.doesNotMatch(run("ipRosterPrompt('IP')"),/简洁/);
+  assert.equal(run("libraryCast({id:'a',name:'猫',prompt:'毛色',url:'/img',mime:'image/png'}).prompt"),'毛色');
+});
+
+test('duplicate detector catches repeated shot cycles, near duplicates and normalized equality but ignores short/distinct prompts',()=>{
+  const a='中景：<Picture 1> 推开书房的木窗，阳光照亮桌上的青色花瓶，镜头缓慢推近。';
+  const b='近景：<Picture 2> 将铜钥匙递给同伴，两人沿走廊走到蓝色大门前。';
+  const c='特写：<Picture 1> 双手摊开地图，指向河流与山峰之间的蜿蜒小路。';
+  const distinct='远景：火车驶过荒原，白云从山顶掠过，飞鸟向南方远去。';
+  const detect=prompts=>plain(run('findDuplicateShots('+JSON.stringify(prompts.map(prompt=>({prompt})))+')'));
+  assert.deepEqual(detect([a,b,c,a,b,c]),[[1,4],[2,5],[3,6]]);
+  assert.deepEqual(detect([a,a.replace('中景','全景').replace('<Picture 1>','<picture 3>').replace(/[，。]/g,' ')]),[[1,2]]);
+  assert.deepEqual(detect([a,a.replace('青色','蓝色')]),[[1,2]]);
+  assert.deepEqual(detect([a,b,c,distinct,'近景：开门','特写：开门','']),[]);
+  assert.deepEqual(detect([]),[]);
+  assert.equal(detect(Array(120).fill(a)).length,8);
+  // The original feedback job can be supplied locally, never checked in.
+  if(process.env.PRISM_DUPLICATE_SHOT_FIXTURE){
+    const fixture=JSON.parse(fs.readFileSync(process.env.PRISM_DUPLICATE_SHOT_FIXTURE,'utf8'));
+    assert.deepEqual(detect(fixture.shots.map(s=>s.prompt)),[[20,28],[20,31],[21,27],[21,30],[27,30],[28,31],[29,32]]);
+  }
+});
+
+test('long-script thresholds use actual shot plan and token floors never lower an existing setting',()=>{
+  for(const [seconds,count,expected] of [[59,7,false],[60,1,true],[5,8,true],[5,7,false],[150,1,true],[30,16,true],[60,0,true]]){
+    assert.equal(run(`shouldUseTwoStage(${seconds},${count})`),expected);
+  }
+  for(const [seconds,count,initial,expected] of [[59,7,2048,2048],[60,1,2048,8192],[5,8,4096,8192],[149,15,1024,8192],[150,1,8192,16384],[5,16,2048,16384],[10,1,16384,16384]]){
+    assert.equal(run(`raiseScriptTokens({maxTokens:${initial}},${seconds},${count})`),expected);
+  }
+  assert.equal(run('textDefaults().twoStage'),true);
+  assert.equal(run('textDefaults().system'),'');
+  assert.equal(run("textSnapshot({...textDefaults(),twoStage:false,system:'override'}).twoStage"),false);
+  assert.equal(run("textSnapshot({...textDefaults(),twoStage:false,system:'override'}).system"),'override');
+});
+
+test('script parser preserves rich metadata, validates transitions and carries omitted outline metadata',()=>{
+  const bible={setting:'左窗右门',lighting_palette:'暖光',wardrobe_arc:['蓝衣','绿衣'],continuity_rules:['道具在右手']};
+  const assets=[{type:'scene',name:'房间',prompt:'木窗、蓝门',shots:[1,2,2,-1,'3']}];
+  context.richScript=JSON.stringify({title:'新作',bible,assets,notes:'不要跨轴',shots:[
+    {prompt:'猫走向门',frames:124,characters:['猫'],transition:'continue'},
+    {prompt:'<Picture 1>转身',frames:73,transition:'cut'},
+    {prompt:'门的细节',frames:39,transition:'invalid'}]});
+  const r=plain(run("parseScript('前言 {bad}\\n'+richScript,[{id:'cat',name:'猫'}],10)"));
+  assert.deepEqual(r.bible,bible);
+  assert.deepEqual(r.assets,[{...assets[0],shots:[1,2]}]);
+  assert.equal(r.notes,'不要跨轴');assert.equal(r.structured,true);
+  assert.deepEqual(r.shots.map(s=>s.transition),['continue','cut',undefined]);
+  assert.equal(r.shots[0].prompt,'<Picture 1>走向门');
+  assert.deepEqual(r.shots[1].characterIds,['cat']);
+  context.outlineText=JSON.stringify({title:'大纲',bible,assets,acts:[{shot_range:[1,3],key_beats:[]}]});
+  const fallback=plain(run('parseScript(\'{"shots":[{"prompt":"门","frames":73}]}\',[],5,parseScriptOutline(outlineText))'));
+  assert.deepEqual(fallback.bible,bible);assert.deepEqual(fallback.assets,r.assets);
+  const explicit=plain(run('parseScript(\'{"bible":{"setting":"新房间"},"assets":[],"shots":[{"prompt":"门"}]}\',[],5,parseScriptOutline(outlineText))'));
+  assert.deepEqual(explicit.bible,{setting:'新房间'});assert.deepEqual(explicit.assets,[]);
+  const legacy=plain(run('parseScript(\'{"title":"旧作","notes":"旧备注","shots":[{"prompt":"旧镜头","frames":39}]}\',[],5)'));
+  assert.deepEqual(legacy,{title:'旧作',structured:true,shots:[{prompt:'旧镜头',frames:39,characterIds:[]}],bible:null,assets:[],notes:'旧备注'});
+  const text=plain(run('parseScript("镜头1：门\\n镜头2：窗",[],5,parseScriptOutline(outlineText))'));
+  assert.equal(text.structured,false);assert.equal(text.shots.length,2);assert.deepEqual(text.bible,bible);
+  assert.equal(run('parseScriptOutline("{坏 JSON").structured'),false);
+});
+
+test('system override editors expose previews and reset; temporary cast descriptions are editable',async()=>{
+  const oldCast=run('script.cast');
+  try{
+    run("script.cast=[{id:'temp',name:'猫',description:'橙色毛发'}]");
+    const tile=run('castPicker(script)');
+    assert.match(tile.text(),/外观描述/);
+    const input=descendants(tile,'textarea')[0];input.value='绿色围巾';input.listeners.input();
+    assert.equal(run('script.cast[0].description'),'绿色围巾');
+    const editor=run("var phaseConfig={...textDefaults(),system:'自定义规则'};textEngine(phaseConfig,'kids')");
+    await caption(editor,'预览当前系统提示词')[0].listeners.click();
+    assert.match(editor.text(),/自定义规则/);
+    const preview=descendants(editor,'pre')[0];assert.equal(preview.hidden,false);
+    await caption(editor,'恢复内置默认')[0].listeners.click();
+    assert.equal(run('phaseConfig.system'),'');assert.match(preview.textContent,/儿童动画/);
+    assert.match(run('codexView().text()'),/系统提示词 \/ instructions/);
+  }finally{context.phaseOldCast=oldCast;run('script.cast=phaseOldCast');}
+});
+
+// Run actual workflow submission logic with a synthetic loopback API and prepared image bytes.
+async function withPhaseHarness(callback){
+  const old={api:run('api'),poll:run('pollAll'),prepare:run('imagePrepared'),state:run('state'),page:run('page'),
+    tab:run('workflowTab'),script:run('({...script})'),kids:run('({...kids})'),director:run('({...director})'),
+    assetSettings:run('({...assetImageSettings})'),reader:context.FileReader,scroll:context.window.scrollTo};
+  context.FileReader=class{readAsDataURL(blob){blob.arrayBuffer().then(data=>{this.result='data:'+blob.type+';base64,'+Buffer.from(data).toString('base64');this.onload();});}};
+  context.window.scrollTo=()=>{};
+  const calls=[],prepared=[];
+  let respond=(route,body)=>({status:'completed',result:{text:'{"shots":[{"prompt":"<Picture 1>走近","frames":124,"transition":"continue"}]}'}});
+  context.phaseApi=async(route,body)=>{
+    calls.push({route,body:plain(body)});
+    return {localId:'phase-'+calls.length,...await respond(route,body)};
+  };
+  context.phasePrepare=async(blob,maxPixels,maxEdge)=>{
+    prepared.push({maxPixels,maxEdge,bytes:await blob.text()});
+    return new Blob(['prepared:'+await blob.text()],{type:'image/jpeg'});
+  };
+  try{
+    run("api=phaseApi;pollAll=async()=>{};imagePrepared=phasePrepare;state={...state,jobs:[],llmCatalog:{models:[{id:'local',ready:true,runnable:true}]},codexCatalog:{models:[{id:'known',reasoningLevels:[]}]}};page='settings';")
+    const configure=(target,settings={})=>{
+      context.phaseSettings=settings;
+      run(`Object.assign(${target},{premise:'寻找钥匙',style:'暖光',target:${target==='script'?"'director'":"undefined"},seconds:10,count:2,
+        text:{...textDefaults(),model:'known',manual:true},cast:[{id:'cat',name:'猫',description:'橙色毛发',image:fileAsset(new Blob(['cat'],{type:'image/png'}),'cat.png')}],
+        shots:[],raw:'',title:'',bible:null,assets:[],notes:'',...phaseSettings})`);
+    };
+    await callback({calls,prepared,configure,respond:fn=>{respond=fn;}});
+  }finally{
+    context.phaseOld=old;run("api=phaseOld.api;pollAll=phaseOld.poll;imagePrepared=phaseOld.prepare;state=phaseOld.state;page=phaseOld.page;workflowTab=phaseOld.tab;Object.assign(script,phaseOld.script);Object.assign(kids,phaseOld.kids);Object.assign(director,phaseOld.director);Object.assign(assetImageSettings,phaseOld.assetSettings);scriptRuns.clear();assetRun=null;closeDialog()");
+    context.FileReader=old.reader;context.window.scrollTo=old.scroll;
+  }
+}
+test('both premise composers render just one cast-name bar, insert at caret or append in preview, and track renames',()=>withPhaseHarness(async({configure})=>{
+  try{
+    for(const [target,view,placeholder] of [['script','scriptView()','故事创意、场景、情节'],['kids','kidsStory()','想讲一个什么故事？']]){
+      configure(target,{cast:[],premise:'前后'});
+      assert.equal(findClass(run(view),'cast-name-chips'),undefined);
+      run(target+".cast=[{id:'blank',name:'   '}]");
+      assert.equal(findClass(run(view),'cast-name-chips'),undefined);
+      run(target+".cast.push({id:'cat',name:' 小猫 '},{id:'dog',name:'小狗'})");
+      const pane=run(view),bars=cls(pane,'cast-name-chips'),bar=bars[0];
+      assert.equal(bars.length,1);
+      assert.deepEqual(bar.children.map(b=>b.textContent),['+ 小猫','+ 小狗']);
+      const input=descendants(pane,'textarea').find(n=>n.placeholder===placeholder);
+      const container=matchingNodes(pane,n=>n.children[1]===bar)[0];
+      assert.equal(container.children[0].querySelector('textarea'),input);
+      input.focus();input.setSelectionRange(1,1);
+      let prevented=false;bar.children[0].listeners.pointerdown({preventDefault(){prevented=true;}});
+      assert.ok(prevented);
+      await bar.children[0].listeners.click();
+      assert.equal(input.value,'前小猫后');assert.equal(input.selectionStart,3);
+      assert.equal(run(target+'.premise'),'前小猫后');
+      input.setSelectionRange(1,3);
+      await bar.children[1].listeners.click();
+      assert.equal(input.value,'前小狗后');
+      context.document.activeElement=null;
+      await bar.children[0].listeners.click();
+      assert.equal(input.value,'前小狗后 小猫');
+      input.value='**故事**';input.listeners.input();
+      await findText(container,'预览渲染').listeners.click();
+      await bar.children[1].listeners.click();
+      assert.equal(input.hidden,true);
+      assert.equal(run(target+'.premise'),'**故事** 小狗');
+      assert.match(findClass(container,'prompt-rendered').text(),/小狗/);
+      const nameInput=descendants(pane,'input').find(n=>n.value==='小狗');
+      nameInput.value='小鹿';nameInput.listeners.input();
+      assert.deepEqual(findClass(pane,'cast-name-chips').children.map(b=>b.textContent),['+ 小猫','+ 小鹿']);
+    }
+  }finally{context.document.activeElement=null;}
+}));
+
+test('duplicate-shot warning is a single conditional hint in both results and clears on edit',()=>withPhaseHarness(async({configure})=>{
+  const shot=prompt=>({prompt,frames:73,characterIds:[]});
+  const a='全景：她走过栅栏来到河边，弯腰拾起一块圆润的石头。';
+  const b='远景：一列火车穿过树林，远处群山笼罩在雾气中。';
+  for(const [target,view] of [['script','scriptView()'],['kids','kidsStory()']]){
+    configure(target,{cast:[],structured:true,shots:[shot(a),shot(b)]});
+    let pane=run(view),warning=findClass(pane,'duplicate-shot-warning');
+    assert.ok(warning.hidden);assert.equal(warning.textContent,'');
+    configure(target,{cast:[],structured:true,shots:[shot(a),shot(a.replace('全景','近景'))]});
+    pane=run(view);warning=findClass(pane,'duplicate-shot-warning');
+    assert.equal(cls(pane,'duplicate-shot-warning').length,1);
+    assert.equal(warning.hidden,false);assert.match(warning.textContent,/镜 1 \/ 2.*深度思考.*切换模型.*微调/);
+    if(target==='script'){
+      const card=matchingNodes(pane,n=>n.children.includes(warning))[0];
+      assert.equal(card.children[card.children.indexOf(warning)-1].textContent,'已解析结构化分镜');
+    }
+    const editor=descendants(pane,'textarea').filter(n=>n.placeholder==='画面描述 · 景别、动作、环境与镜头运动')[1];
+    editor.value=b;editor.listeners.input();
+    assert.ok(warning.hidden);assert.equal(warning.textContent,'');
+  }
+}));
+
+test('director and kids script requests use task system prompts in both engines; only Codex receives images',()=>withPhaseHarness(async({calls,prepared,configure})=>{
+  for(const [target,engine] of [['script','codex'],['script','llm'],['kids','codex'],['kids','llm']]){
+    configure(target,{text:{engine,model:engine==='codex'?'known':'local',manual:true,maxTokens:2048,twoStage:true,system:''}});
+    run(`${target}.cast.push({id:'no-image',name:'无图角色',description:'蓝衣'}, {id:'dog',name:'狗',prompt:'红围巾',image:fileAsset(new Blob(['dog'],{type:'image/png'}),'dog.png')})`);
+    await run('generateScriptWorkflow('+target+')');
+    const {route,body}=calls.at(-1),system=run(target==='script'?'DIRECTOR_SCRIPT_SYSTEM':'KIDS_SCRIPT_SYSTEM');
+    assert.equal(body.taskLabel,target==='script'?'剧本生成':'小朋友扩展剧情');
+    assert.equal(body.workflowDraft.text.twoStage,true);
+    assert.equal(body.workflowDraft.cast[0].description,'橙色毛发');
+    if(engine==='codex'){
+      assert.equal(route,'codex/submit');assert.equal(body.mode,'text');assert.equal(body.instructions,system);
+      assert.deepEqual(body.images.map(a=>a.name),['<Picture 1> 猫','<Picture 3> 狗']);
+      assert.deepEqual(body.images.map(a=>a.dataBase64),['cat','dog'].map(v=>Buffer.from('prepared:'+v).toString('base64')));
+      assert.deepEqual(body.draftFiles,{});
+      assert.equal(body.workflowDraft.cast[2].slot,'<Picture 3> 狗');
+      assert.match(body.prompt,/红围巾/);
+    }else{
+      assert.equal(route,'media/submit');assert.equal(body.kind,'llm');assert.equal(body.job.system_prompt,system);
+      assert.equal(body.files,undefined);assert.equal(body.images,undefined);
+      assert.equal(body.draftFiles.cast0.mime,'image/png');
+      assert.match(body.job.prompt,/红围巾/);assert.match(body.job.prompt,/橙色毛发/);
+    }
+  }
+  assert.equal(prepared.length,4);
+}));
+
+test('two-stage workflow submits outline before expansion, preserves metadata, reuses images and applies override',()=>withPhaseHarness(async({calls,prepared,configure,respond})=>{
+  const bible={setting:'窗户朝东'},assets=[{type:'prop',name:'钥匙',prompt:'铜钥匙',shots:[2]}];
+  const outline={title:'规划',bible,assets,acts:[{shot_range:[1,8],goal:'寻钥匙',key_beats:[{shot:1,beat:'开门'}]}]};
+  const final={title:'分镜',shots:[{prompt:'<Picture 1>开门',frames:158,transition:'continue'},{prompt:'拾起钥匙',frames:158,transition:'cut'}],notes:'保持暖光'};
+  for(const [target,engine] of [['script','codex'],['kids','llm']]){
+    configure(target,{seconds:150,count:16,text:{engine,model:engine==='codex'?'known':'local',manual:true,maxTokens:512,system:' 自定义分镜规则 ',twoStage:true}});
+    const before=calls.length;
+    respond((route,body)=>({status:'completed',result:{text:JSON.stringify(body.taskLabel==='剧本规划'?outline:final)}}));
+    const result=plain(await run('generateScriptWorkflow('+target+')'));
+    const [stage1,stage2]=calls.slice(before).map(c=>c.body);
+    assert.equal(calls.length-before,2);assert.equal(stage1.taskLabel,'剧本规划');
+    assert.equal(stage2.taskLabel,target==='script'?'剧本生成':'小朋友扩展剧情');
+    assert.equal(stage1.instructions??stage1.job.system_prompt,run('SCRIPT_OUTLINE_SYSTEM'));
+    assert.equal(stage2.instructions??stage2.job.system_prompt,'自定义分镜规则');
+    assert.match(stage2.prompt??stage2.job.prompt,/窗户朝东/);assert.match(stage2.prompt??stage2.job.prompt,/开门/);
+    assert.deepEqual(stage2.workflowDraft.outline.bible,bible);assert.equal(stage2.workflowDraft.text.maxTokens,16384);
+    assert.deepEqual(result.bible,bible);assert.deepEqual(result.assets,assets);assert.equal(result.notes,'保持暖光');
+    if(engine==='codex')assert.deepEqual(stage1.images,stage2.images);
+    else{assert.equal(stage1.job.max_tokens,16384);assert.equal(stage2.job.max_tokens,16384);assert.equal(stage2.files,undefined);}
+  }
+  assert.equal(prepared.length,1);
+}));
+
+test('two-stage opt-out, raw outline fallback, cancellation and failure stop correctly',()=>withPhaseHarness(async({calls,configure,respond})=>{
+  configure('script',{seconds:60,count:8,text:{engine:'codex',model:'known',manual:true,maxTokens:2048,twoStage:false}});
+  await run('generateScriptWorkflow(script)');
+  assert.deepEqual(calls.map(c=>c.body.taskLabel),['剧本生成']);
+  assert.equal(calls[0].body.workflowDraft.text.maxTokens,8192);
+  configure('script',{seconds:60,count:8});
+  respond((route,body)=>({status:'completed',result:{text:body.taskLabel==='剧本规划'?'部分大纲 {格式出错':'{"shots":[{"prompt":"开门"}]}'}}));
+  await run('generateScriptWorkflow(script)');
+  assert.match(calls.at(-1).body.prompt,/部分大纲/);
+  for(const status of ['failed','cancelled','needs_input']){
+    configure('script',{seconds:60,count:8});
+    respond(()=>({status,errorMessage:'规划停止'}));
+    const before=calls.length;
+    await assert.rejects(run('generateScriptWorkflow(script)'),/规划停止|已取消/);
+    assert.equal(calls.length,before+1);assert.equal(run('scriptRuns.has(script)'),false);
+  }
+  // A queued Stage 1 must not submit Stage 2 until its result is terminal.
+  configure('script',{seconds:60,count:8});
+  respond(()=>({status:'queued'}));
+  const before=calls.length,pending=run('generateScriptWorkflow(script)');
+  for(let i=0;i<50&&!run('waiting.size');i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,before+1);
+  run('scriptRuns.get(script).stop=true');
+  const id='phase-'+calls.length;
+  context.phaseCompleted={localId:id,status:'completed',result:{text:'{"acts":[]}'}};
+  run('rememberJob(phaseCompleted);var phaseCallback=waiting.get(phaseCompleted.localId);waiting.delete(phaseCompleted.localId);phaseCallback(phaseCompleted)');
+  assert.equal(await pending,null);assert.equal(calls.length,before+1);assert.equal(run('scriptRuns.has(script)'),false);
+}));
+
+test('IP discovery sends built-in or overridden system prompt to selected text engine',()=>withPhaseHarness(async({calls,respond})=>{
+  respond(()=>({status:'completed',result:{text:'{"ip":"Pony","characters":[{"name":"Hero","appearance":"blue"}]}'}}));
+  for(const [engine,system] of [['llm',''],['codex',' 自定义角色提示词 ']]){
+    context.ipConfig={engine,system,manual:true,model:engine==='llm'?'local':'known',maxTokens:2048};
+    run("Object.assign(kids,{ipName:'Pony',discovering:false,discoverText:{...textDefaults(),...ipConfig}})");
+    await run('discoverIp()');
+    const body=calls.at(-1).body;
+    assert.equal(body.instructions??body.job.system_prompt,system.trim()||run('IP_ROSTER_SYSTEM'));
+    assert.equal(body.taskLabel,'IP 角色发现');assert.equal(body.files,undefined);
+  }
+}));
+
+test('asset cards generate references with either image engine and bind the generated slot into h3md_ref',()=>withPhaseHarness(async({calls,configure,respond})=>{
+  configure('script');
+  run(`Object.assign(script,{title:'分镜',structured:true,bible:{setting:'木房间',lighting_palette:'暖光',wardrobe_arc:'蓝衣',continuity_rules:['不跨轴']},notes:'注意道具',
+    assets:[{type:'scene',name:'房间',prompt:'暖光木房间',shots:[2]},{type:'prop',name:'钥匙',prompt:'铜钥匙',shots:[1]}],
+    shots:[{prompt:'<Picture 1>找钥匙',frames:73,characterIds:['cat'],transition:'continue'},{prompt:'空镜',frames:73,characterIds:[],transition:'cut'}]})`);
+  const pane=run('scriptView()');
+  assert.match(pane.text(),/场景布局.*光影色调.*服装演变.*连续性约束/);
+  assert.match(pane.text(),/注意道具/);assert.match(pane.text(),/连续.*切镜/);
+  assert.equal(caption(pane,'复制提示词').length,2);
+  assert.equal(caption(pane,'生成并加入参考槽位').length,2);
+  respond(()=>({status:'completed',artifacts:[{kind:'image',url:'/media/artifacts/asset.png',filename:'asset.png'}]}));
+  run("Object.assign(assetImageSettings,{engine:'media',profile:'flux'})");
+  await run('generateScriptAsset(script.assets[0])');
+  assert.equal(calls.at(-1).route,'media/submit');assert.equal(calls.at(-1).body.job.capability,'text_to_image');
+  assert.equal(calls.at(-1).body.job.profile,'flux');
+  assert.equal(run('script.cast.length'),2);assert.match(run('script.shots[1].prompt'),/<Picture 2>/);
+  assert.doesNotMatch(run('script.shots[0].prompt'),/<Picture 2>/);
+  run("Object.assign(assetImageSettings,{engine:'codex',model:'known',manual:true})");
+  await run('generateScriptAsset(script.assets[1])');
+  assert.equal(calls.at(-1).route,'codex/submit');assert.equal(calls.at(-1).body.mode,'image');
+  assert.equal(run('script.cast.length'),3);assert.match(run('script.shots[0].prompt'),/<Picture 3>/);
+  await assert.rejects(run('generateScriptAsset(script.assets[1])'),/已加入/);
+  run('toDirector(script.cast,script.shots)');
+  respond(()=>({status:'queued'}));
+  await run('submitDirector(director,"导演模式")');
+  const job=calls.at(-1).body.job;
+  assert.equal(job.profile,'h3md_ref');assert.equal(job.characters.length,3);
+  assert.deepEqual(job.shots[0].images,[job.characters[0].id,job.characters[2].id]);
+  assert.deepEqual(job.shots[1].images,[job.characters[1].id]);
+  assert.match(job.shots[0].prompt,/<Picture 2>/); // global 3 becomes shot-local 2
+  assert.match(job.shots[1].prompt,/<Picture 1>/); // global 2 becomes shot-local 1
+  assert.deepEqual(Object.keys(calls.at(-1).body.files),['ref0','ref1','ref2']);
+  run("script.cast=Array.from({length:8},(_,i)=>({id:'slot'+i,name:'角色'+i}));script.assets.push({name:'多余',prompt:'多余',type:'prop'})");
+  await assert.rejects(run('generateScriptAsset(script.assets[2])'),/最多八个/);
+  assert.ok(caption(run('scriptView()'),'生成并加入参考槽位').every(b=>b.disabled));
+}));
+
+test('history replay restores Codex custom instructions and stage-two bible/assets without mistaking outline for shots',()=>withPhaseHarness(async()=>{
+  context.phaseHistory={kind:'codex',engineTag:'workflow',taskLabel:'剧本生成',status:'completed',
+    workflowDraft:{tab:'script',target:'director',premise:'题材',style:'风格',seconds:60,count:8,
+      text:{engine:'codex',model:'known',system:'自定义',twoStage:false},cast:[{id:'cat',name:'猫',description:'橙毛',slot:'<Picture 1> 猫'}],
+      outline:{bible:{setting:'木屋'},assets:[{name:'木屋',type:'scene',prompt:'木屋'}]}},
+    references:[{name:'<Picture 1> 猫',url:'/media/references/cat.jpg',mime:'image/jpeg',filename:'cat.jpg'}],
+    result:{text:'{"shots":[{"prompt":"<Picture 1>","frames":73,"transition":"continue"}]}'}};
+  await run('continueJob(phaseHistory)');
+  assert.equal(run('script.cast[0].description'),'橙毛');assert.ok(run('script.cast[0].image.blob'));
+  assert.equal(run('script.text.system'),'自定义');assert.equal(run('script.text.twoStage'),false);
+  assert.equal(run('script.bible.setting'),'木屋');assert.equal(run('script.assets[0].name'),'木屋');
+  context.phaseHistory={...context.phaseHistory,taskLabel:'剧本规划',workflowDraft:{...context.phaseHistory.workflowDraft,tab:'kids',kidsTab:'story'},result:{text:'{"acts":[{"goal":"计划"}]}'}};
+  await run('continueJob(phaseHistory)');
+  assert.equal(run('workflowTab'),'kids');assert.equal(run('kids.shots.length'),0);
+  await run('continueJob({kind:"codex",retry:{mode:"text",model:"known",prompt:"hello",instructions:"custom"}})');
+  assert.equal(run('codex.instructions'),'custom');
+}));
+
+test('Codex create forwards trimmed instructions and omits blank overrides',()=>withPhaseHarness(async({calls})=>{
+  for(const mode of ['text','image','vision']){
+    context.phaseCreate={model:'known',manual:true,mode,prompt:'hello',instructions:'  规则  ',images:[]};
+    await run('submitCodex(phaseCreate)');
+    assert.equal(calls.at(-1).body.instructions,'规则');
+  }
+  await run("submitCodex({...phaseCreate,instructions:'  '})");
+  assert.equal(Object.hasOwn(calls.at(-1).body,'instructions'),false);
+}));
+
+test('duration and shot-count controls raise max tokens immediately in the workflow draft',()=>withPhaseHarness(async({configure})=>{
+  configure('script',{seconds:10,count:2});
+  await caption(run('durationControls(script)'),'1 分钟')[0].listeners.click();
+  assert.equal(run('script.text.maxTokens'),8192);
+  await caption(run('shotCountControls(script)'),'20')[0].listeners.click();
+  assert.equal(run('script.text.maxTokens'),16384);
+  assert.match(run('twoStageControls(script).text()'),/将先规划全局圣经/);
+  run('script.text.twoStage=false');
+  assert.match(run('twoStageControls(script).text()'),/直接生成逐镜分镜/);
+}));
+
+test('Codex reference preparation retries oversize images at smaller dimensions and never sends them unbounded',()=>withPhaseHarness(async({configure,calls})=>{
+  configure('script');
+  const sizes=[];
+  context.phaseOversize=async(blob,pixels,edge)=>{
+    sizes.push([pixels,edge]);
+    return new Blob([new Uint8Array(pixels===3000000?6*1048576:20)],{type:'image/jpeg'});
+  };
+  run('imagePrepared=phaseOversize');
+  await run('generateScriptWorkflow(script)');
+  assert.deepEqual(sizes,[[3000000,3072],[1000000,1536]]);
+  assert.equal(Buffer.from(calls[0].body.images[0].dataBase64,'base64').length,20);
+  context.phaseOversize=async()=>new Blob([new Uint8Array(6*1048576)],{type:'image/jpeg'});
+  run('imagePrepared=phaseOversize');
+  await assert.rejects(run('generateScriptWorkflow(script)'),/无法准备 <Picture 1>/);
+  assert.equal(calls.length,1);assert.equal(run('scriptRuns.size'),0);
+}));
+
+test('failed reference image generation leaves cast and shots unchanged',()=>withPhaseHarness(async({configure,respond,calls})=>{
+  configure('script');
+  run("script.assets=[{name:'钥匙',prompt:'铜钥匙',type:'prop',shots:[1]}];script.shots=[{prompt:'<Picture 1>找钥匙',frames:73,characterIds:['cat']}];assetImageSettings.engine='media'");
+  respond(()=>({status:'failed',errorMessage:'生图失败'}));
+  await assert.rejects(run('generateScriptAsset(script.assets[0])'),/生图失败/);
+  assert.equal(calls.length,1);assert.equal(run('script.cast.length'),1);
+  assert.deepEqual(plain(run('script.shots[0].characterIds')),['cat']);
+  assert.equal(run('assetRun'),null);
+}));

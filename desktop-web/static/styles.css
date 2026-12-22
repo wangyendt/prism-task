@@ -43,6 +43,8 @@ p{line-height:1.7}
 .card{background:var(--card);border:1px solid var(--edge);border-radius:24px;padding:20px;margin-bottom:16px;min-width:0}
 .card .card{background:var(--bg);border-radius:16px;margin:12px 0}
 .row,.pills,.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.cast-name-chips{flex-wrap:nowrap;overflow-x:auto;gap:6px;margin:4px 0 6px}
+.cast-name-chips button{flex:none;border-radius:999px;min-height:30px;padding:4px 10px}
 .row.between{justify-content:space-between}
 .segments{display:flex;gap:8px;margin:0 0 20px}
 .segments button{flex:1;min-height:48px;border-radius:16px;background:var(--card);color:var(--muted)}
