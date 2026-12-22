@@ -13,6 +13,26 @@ public class WorkflowProtocolTest {
   private final DirectorCharacter rainbow = new DirectorCharacter("dash", "Rainbow Dash", new File("dash.jpg"), "lib-dash");
   private final List<DirectorCharacter> characters = List.of(chase, rainbow);
 
+  @Test public void directorAndKidsHonorChosenUpscaleModeForLongVideos() throws Exception {
+    WorkflowDrafts drafts = new WorkflowDrafts();
+    List<DirectorShot> shots = List.of(new DirectorShot("first", 124, List.of()),
+        new DirectorShot("second", 243, List.of()));
+    assertTrue(totalFrames(shots) > 73);
+    for (WorkflowDrafts.Video settings : List.of(drafts.director, drafts.kids.video)) {
+      settings.upscaleEnabled = true;
+      for (String mode : List.of("restore", "alternate", "fast")) {
+        settings.upscaleMode = mode;
+        var submission = WorkflowSection.buildVideoSubmission(List.of(), shots, settings, null);
+        JSONObject body = MediaProtocol.mediaJob(submission.job(), submission.upscale(), submission.upscaleMode());
+        assertEquals(mode, body.getJSONObject("upscale").getString("mode"));
+        assertTrue(body.getJSONObject("upscale").getBoolean("enabled"));
+      }
+      settings.upscaleEnabled = false;
+      var submission = WorkflowSection.buildVideoSubmission(List.of(), shots, settings, null);
+      assertFalse(MediaProtocol.mediaJob(submission.job(), submission.upscale(), submission.upscaleMode()).has("upscale"));
+    }
+  }
+
   @Test public void ipRosterParsesEmbeddedJsonDeduplicatesAndCaps() throws Exception {
     String raw = "{\"ip\":\"Pony\",\"style\":\"3D\",\"characters\":["
         + "{\"name\":\"Rainbow Dash\",\"role\":\"pilot\",\"appearance\":\"blue {coat}\"},"

@@ -60,6 +60,12 @@ public final class MediaProtocol {
     }
     return new VideoLimits((250_000 + 23) / 24, 250, 1_250_000, 2048);
   }
+
+  /** Standalone upscale shares Studio's long-video input limits, not diffusion limits. */
+  public static VideoLimits videoLimitsForTask(MediaCatalog catalog, String task, String studioMode) {
+    return videoLimits(catalog, "video_upscale".equals(task) ? "upscale" :
+        "video.studio".equals(task) ? studioMode : null);
+  }
   public record H3Lora(String name, String label, double defaultStrength,
       String group, String groupLabel, List<String> recommendedFor, String note) {
     public H3Lora(String name, String label, double defaultStrength) {
@@ -300,9 +306,13 @@ public final class MediaProtocol {
   }
 
   public static String parallelGpuLabel(JSONObject result, JSONObject meta) {
-    JSONArray gpus = result == null ? null : result.optJSONArray("gpus");
-    if (gpus == null || gpus.length() == 0) gpus = meta == null ? null : meta.optJSONArray("gpus");
-    return gpus == null || gpus.length() == 0 ? "" : "并行 " + gpus.length() + " 卡";
+    for (String field : List.of("upscaleGpus", "gpus")) {
+      for (JSONObject source : new JSONObject[]{result, meta}) {
+        JSONArray gpus = source == null ? null : source.optJSONArray(field);
+        if (gpus != null && gpus.length() > 0) return "并行 " + gpus.length() + " 卡";
+      }
+    }
+    return "";
   }
 
   public static boolean terminal(String status) {

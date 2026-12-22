@@ -226,6 +226,34 @@ public class MediaProtocolTest {
     assertEquals(20000,MediaProtocol.videoLimits(catalog,"wan_refine").durationMs());
     assertEquals(100L*1048576,MediaProtocol.maxBodyBytes(catalog));
   }
+  @Test public void standaloneVideoUpscaleUsesStreamingInputLimits() throws Exception {
+    var limits = MediaProtocol.videoLimitsForTask(null, "video_upscale", null);
+    assertEquals(300000, limits.durationMs());
+    assertEquals(9000, limits.frames());
+    assertEquals(2073600, limits.pixels());
+    assertEquals(2048, limits.edge());
+    var catalog = MediaProtocol.parseMediaCatalog(new JSONObject().put("tasks", new JSONObject())
+        .put("routes", new JSONObject()).put("limits", new JSONObject().put("studio_max_seconds", 120)));
+    assertEquals(MediaProtocol.videoLimits(catalog, "upscale"),
+        MediaProtocol.videoLimitsForTask(catalog, "video_upscale", "swap"));
+    assertEquals(120000, MediaProtocol.videoLimitsForTask(catalog, "video_upscale", null).durationMs());
+    assertEquals(250, MediaProtocol.videoLimitsForTask(catalog, "extend_video", "upscale").frames());
+    assertEquals(480, MediaProtocol.videoLimitsForTask(catalog, "video.studio", "wan_refine").frames());
+  }
+
+  @Test public void gpuLabelPrefersUpscaleAllocationAndFallsBackToGeneration() throws Exception {
+    JSONObject result = new JSONObject().put("gpus", new JSONArray(List.of(0, 1)))
+        .put("upscaleGpus", new JSONArray(List.of(2, 3, 4)));
+    JSONObject meta = new JSONObject().put("upscaleGpus", new JSONArray(List.of(0, 1, 2, 3)));
+    assertEquals("并行 3 卡", MediaProtocol.parallelGpuLabel(result, meta));
+    result.put("upscaleGpus", new JSONArray());
+    assertEquals("并行 4 卡", MediaProtocol.parallelGpuLabel(result, meta));
+    meta.put("upscaleGpus", "invalid");
+    assertEquals("并行 2 卡", MediaProtocol.parallelGpuLabel(result, meta));
+    assertEquals("并行 1 卡", MediaProtocol.parallelGpuLabel(null,
+        new JSONObject().put("upscaleGpus", new JSONArray(List.of(5)))));
+    assertEquals("", MediaProtocol.parallelGpuLabel(null, new JSONObject().put("gpus", new JSONArray())));
+  }
   @Test public void parsesCatalogAndModels() throws Exception {
     JSONObject task = new JSONObject().put("capability", "reference_video").put("profile", "h3")
         .put("default", true).put("preferred", "H3").put("slots", new JSONArray(List.of("ref0")))

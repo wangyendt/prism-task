@@ -1802,11 +1802,18 @@ public final class PrismApp extends Application {
         result = TaskFailure.failureResultForKind(response, "extract".equals(job.kind), secrets.toArray(new String[0]));
       } else if (raw != null) {
         for (String field : List.of("text", "task", "profile", "upscaled", "upscaleModel", "title",
-            "duration", "width", "height", "fps", "stats", "gpus")) {
+            "duration", "width", "height", "fps", "stats", "gpus", "upscaleGpus")) {
           if (raw.has(field)) { result.put(field, raw.get(field)); if (!field.equals("text")) meta.put(field, raw.get(field)); }
         }
         JSONArray artifacts = mediaArtifacts(job, raw);
         if (artifacts != null) result.put("artifacts", artifacts);
+      }
+      JSONObject upstreamMeta = response.optJSONObject("mediaMeta");
+      if (!"failed".equals(status) && upstreamMeta != null) {
+        for (String field : List.of("upscaleGpus", "gpus")) {
+          JSONArray gpus = upstreamMeta.optJSONArray(field);
+          if (gpus != null && gpus.length() > 0) meta.put(field, gpus);
+        }
       }
       JSONObject finalResult = result;
       main.post(() -> {

@@ -388,7 +388,7 @@ final class WorkflowSection {
     ui.check(c, "生成后自动超清", enabled, v -> { set.accept(v); refresh(); });
     if (enabled) choose(c, new String[]{"restore","alternate","fast"}, new String[]{"SeedVR2","RealESRGAN","2× SPAN"},
         mode, setMode);
-    if (video) a.hint(c, "超过 33 帧的视频自动采用 2× SPAN 流式超清，保留音轨。", MUTED);
+    if (video) a.hint(c, "全长度视频均按所选模型多卡并行超清，自动调用空闲 GPU 并保留原音轨。", MUTED);
   }
   private void videoModel(LinearLayout c, WorkflowDrafts.Video v, boolean hasReferences) {
     a.eyebrow(c, "视频底模 / Video Model");
@@ -635,19 +635,23 @@ final class WorkflowSection {
       gap(c); c.addView(row);
     }
   }
+  record VideoSubmission(JSONObject job, boolean upscale, String upscaleMode) {}
+  static VideoSubmission buildVideoSubmission(List<DirectorCharacter> characters, List<DirectorShot> shots,
+      WorkflowDrafts.Video settings, Long seed) throws JSONException {
+    return new VideoSubmission(buildDirectorJob(characters, shots, settings.width, settings.height, seed,
+        settings.videoModel, settings.loras), settings.upscaleEnabled, settings.upscaleMode);
+  }
   private void submitVideo(String label, List<DirectorCharacter> characters, List<DirectorShot> shots,
       WorkflowDrafts.Video settings, Long seed) {
     if (!canStart()) return;
     PrismApp app = app();
     List<DirectorCharacter> snapshot = List.copyOf(characters);
-    JSONObject job; WorkflowHistory.Snapshot draft;
-    try { job = buildDirectorJob(snapshot, shots, settings.width, settings.height, seed, settings.videoModel, settings.loras); draft = WorkflowHistory.director(d(), snapshot, settings); }
+    VideoSubmission request; WorkflowHistory.Snapshot draft;
+    try { request = buildVideoSubmission(snapshot, shots, settings, seed); draft = WorkflowHistory.director(d(), snapshot, settings); }
     catch (JSONException | IllegalArgumentException e) {
       warn(e instanceof IllegalArgumentException ? e.getMessage() : "请检查分镜参数"); return;
     }
     if (!app.hasToken("media")) { warn("请先配置媒体工坊连接"); return; }
-    boolean upscale = settings.upscaleEnabled;
-    String mode = totalFrames(shots) > 33 ? "fast" : settings.upscaleMode;
     String endpoint = app.mediaBase;
     d().preparing = true; refresh();
     app.io.execute(() -> {
@@ -666,7 +670,7 @@ final class WorkflowSection {
             temp.forEach(File::delete); warn("连接或任务状态已变化，请重新提交"); refresh(); return;
           }
           d().working = true; refresh();
-          app.submitWorkflowMedia(label, job, slots, upscale, mode, draft, result -> {
+          app.submitWorkflowMedia(label, request.job(), slots, request.upscale(), request.upscaleMode(), draft, result -> {
             temp.forEach(File::delete); d().working = false;
             if (result != null) warn("视频已生成，可在任务页查看");
             else warn("视频生成未完成，请查看任务记录");

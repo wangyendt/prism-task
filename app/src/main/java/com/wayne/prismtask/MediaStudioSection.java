@@ -237,8 +237,9 @@ final class MediaStudioSection {
       ui.chips(form,new String[]{"restore","alternate","fast"},new String[]{"SeedVR2（推荐）","RealESRGAN","2× SPAN"},
           d.upscaleMode,v -> { d.upscaleMode=v; a.renderPreservingScroll(); });
       a.gap(form,8);
-      a.hint(form,"短片（≤73 帧）使用所选模型；长视频自动切换为 2× SPAN 流式增强，保留音轨。",MUTED);
+      if (VIDEO_GENERATION.contains(task)) a.hint(form,"全长度视频均按所选模型多卡并行超清，自动调用空闲 GPU 并保留原音轨。",MUTED);
     }
+    if (task.equals("video_upscale")) a.hint(form,"全长度视频均按所选模型多卡并行超清，自动调用空闲 GPU 并保留原音轨。",MUTED);
     if (task.equals("tts")) {
       if (d.cloneVoice) {
         if (d.slots.get("audio")!=null && d.voiceId.isBlank())
@@ -572,7 +573,7 @@ final class MediaStudioSection {
       row.addView(thumbnail,new LinearLayout.LayoutParams(a.dp(92),a.dp(92)));
       info.addView(title);
       TextView meta=a.text("读取视频信息… · "+UiKit.bytes(value.file().length()),12,MUTED,false); info.addView(meta);
-      var limits=MediaProtocol.videoLimits(a.app.mediaCatalog,task.equals("video.studio")?d.mode:null);
+      var limits=MediaProtocol.videoLimitsForTask(a.app.mediaCatalog,task,d.mode);
       a.app.io.execute(() -> {
         try {
           MediaProcessor.VideoMeta m=MediaProcessor.probeVideo(a,value.file());
@@ -590,7 +591,7 @@ final class MediaStudioSection {
         } catch(Exception e) { a.runOnUiThread(() -> meta.setText(String.format(Locale.ROOT,"无法读取视频信息 · %s",UiKit.bytes(value.file().length())))); }
       });
       TextView trim=action("裁剪","裁剪 / 压缩视频",false,() -> VideoTrimDialog.open(a,value.file(),
-          MediaProtocol.videoLimits(a.app.mediaCatalog,task.equals("video.studio")?d.mode:null),
+          MediaProtocol.videoLimitsForTask(a.app.mediaCatalog,task,d.mode),
           f -> { a.app.cancelInlineExtraction(d,slot);d.slots.put(slot,new MediaPayload.Slot(f,"video/mp4"));d.consent=false;a.renderPreservingScroll(); }));
       TextView replace=action("替换","替换"+name,false,() -> a.inputsUi.sources(task,slot));
       TextView clear=action("移除","移除"+name,true,() -> remove(d,slot));
@@ -703,7 +704,7 @@ final class MediaStudioSection {
     for(String slot:allowed(task,d)) if(d.slots.containsKey(slot)) snapshot.put(slot,d.slots.get(slot));
     boolean upscale=GENERATION.contains(task)&&d.upscale;
     String upscaleMode=d.upscaleMode;
-    var limits=MediaProtocol.videoLimits(a.app.mediaCatalog,studio?d.mode:null);
+    var limits=MediaProtocol.videoLimitsForTask(a.app.mediaCatalog,task,d.mode);
     long binaryBudget=Math.min(MediaPayload.MAX_BINARY,MediaProtocol.maxBodyBytes(a.app.mediaCatalog)*3/4-1024);
     a.launchGateway(() -> a.app.submitPreparedMediaJob(job,snapshot,studio,upscale,upscaleMode,limits,binaryBudget));
     if(studio && a.app.submitting) d.consent=false;
