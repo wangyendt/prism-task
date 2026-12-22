@@ -921,6 +921,55 @@ test('streaming Studio accepts long clips and the new combined upload budget',as
   }
 });
 
+test('standalone video upscale uses long limits for metadata preview, trim and submission',async()=>{
+  const old={create:context.document.createElement,url:context.URL,reader:context.FileReader,api:run('api'),catalog:run('state.mediaCatalog')};
+  const calls=[];
+  context.upscaleApi=async(route,body)=>{calls.push({route,body:plain(body)});return {status:'queued'};};
+  context.URL={createObjectURL:()=> 'blob:upscale',revokeObjectURL(){}};
+  context.FileReader=class {readAsDataURL(){this.result='data:video/mp4;base64,AA==';this.onload();}};
+  let duration=180;
+  context.document.createElement=tag=>{
+    const node=old.create(tag);
+    if(tag==='video'){
+      node.videoWidth=1920;node.videoHeight=1080;node.duration=duration;
+      node.removeAttribute=()=>{};
+      Object.defineProperty(node,'src',{set(){node.onloadedmetadata?.();}});
+    }
+    return node;
+  };
+  context.upscaleFixture={name:'video.mp4',mime:'video/mp4',url:'blob:upscale',blob:{type:'video/mp4',size:1024}};
+  try{
+    run('api=upscaleApi;state.mediaCatalog=null');
+    assert.deepEqual(plain(run('videoLimits(videoLimitMode("video_upscale",{}))')),
+      {maxDuration:300,maxFrames:9000,maxPixels:2073600,maxEdge:2048});
+    assert.equal(run('videoLimits(videoLimitMode("extend_video",{mode:"upscale"})).maxFrames'),250);
+    const pane=run('mediaSlots("video_upscale",{profile:"restore",slots:{video:upscaleFixture}})');
+    const player=matchingNodes(pane,n=>n.tagName==='video')[0];
+    player.onloadedmetadata();
+    assert.match(pane.text(),/180.0 秒/);assert.doesNotMatch(pane.text(),/需裁剪/);
+    await caption(pane,'裁剪 / 压缩')[0].listeners.click();
+    const dialog=byId('dialog'),preview=matchingNodes(dialog,n=>n.tagName==='video')[0];
+    preview.onloadedmetadata();
+    assert.equal(matchingNodes(dialog,n=>n.tagName==='label'&&n.text().includes('结束（秒）'))[0].querySelector('input').value,180);
+    await caption(dialog,'裁剪并使用')[0].listeners.click();
+    assert.equal(calls.at(-1).body.studioMode,'upscale');
+    run('closeDialog()');
+    for(const mode of ['restore','alternate','fast']){
+      await run(`submitMedia("video_upscale",{profile:"${mode}",slots:{video:upscaleFixture}})`);
+      assert.equal(calls.at(-1).body.job.profile,mode);
+      assert.equal(calls.at(-1).body.job.capability,'video_upscale');
+    }
+    run('state.mediaCatalog={limits:{studio_max_seconds:120}}');
+    await assert.rejects(run('submitMedia("video_upscale",{profile:"restore",slots:{video:upscaleFixture}})'),/裁剪/);
+    duration=100;
+    await run('submitMedia("video_upscale",{profile:"restore",slots:{video:upscaleFixture}})');
+  }finally{
+    context.document.createElement=old.create;context.URL=old.url;context.FileReader=old.reader;
+    context.upscaleOld=old;run('closeDialog();api=upscaleOld.api;state.mediaCatalog=upscaleOld.catalog');
+    delete context.upscaleOld;delete context.upscaleApi;delete context.upscaleFixture;
+  }
+});
+
 test('trim dialog starts with the full 39.6-second Studio clip except Wan',()=>{
   const oldCatalog=run('state.mediaCatalog');
   context.trimFixture=fixtureAsset('video.mp4','video/mp4');
@@ -1784,6 +1833,37 @@ async function withPhaseHarness(callback){
     context.FileReader=old.reader;context.window.scrollTo=old.scroll;
   }
 }
+test('long Director, Kids and Media Studio submissions retain every selected upscale mode',()=>withPhaseHarness(async({calls,configure,respond})=>{
+  respond(()=>({status:'queued'}));
+  for(const target of ['director','kids']){
+    configure(target,{cast:[],shots:[{prompt:'first',frames:124,characterIds:[]},{prompt:'second',frames:243,characterIds:[]}],
+      upscale:true,loras:[]});
+    for(const mode of ['restore','alternate','fast']){
+      run(`${target}.upscaleMode="${mode}"`);
+      await run(`submitDirector(${target},"workflow")`);
+      assert.deepEqual(calls.at(-1).body.upscale,{enabled:true,mode});
+      assert.equal(calls.at(-1).body.workflowDraft.upscaleMode,mode);
+    }
+    assert.match(run(`upscaleControls(${target})`).text(),/全长度视频均按所选模型多卡并行超清/);
+  }
+  for(const mode of ['restore','alternate','fast']){
+    await run(`submitMedia("text_to_video",{...draft("text_to_video"),profile:"h3",prompt:"scene",frames:243,seed:"",slots:{},loras:[],upscale:true,upscaleMode:"${mode}"})`);
+    assert.deepEqual(calls.at(-1).body.upscale,{enabled:true,mode});
+  }
+}));
+
+test('parallel result badge prefers upscale GPUs and accepts mediaMeta fallback',()=>{
+  assert.equal(run('parallelBadge({status:"completed",result:{gpus:[0],upscaleGpus:[1,2,3]}})').textContent,'并行 3 卡');
+  assert.equal(run('parallelBadge({status:"completed",result:{gpus:[0],upscaleGpus:[]},mediaMeta:{upscaleGpus:[1,2]}})').textContent,'并行 2 卡');
+  assert.equal(run('parallelBadge({status:"completed",mediaMeta:{gpus:[0,1,2,3]}})').textContent,'并行 4 卡');
+  assert.equal(run('parallelBadge({status:"completed",result:{gpus:[0]}})').textContent,'并行 1 卡');
+  assert.equal(run('parallelBadge({status:"completed",result:{upscaleGpus:"bad",gpus:[]}})'),null);
+  assert.equal(run('parallelBadge({status:"running",result:{upscaleGpus:[0,1]}})'),null);
+  run('showJob({localId:"gpu-upscale",status:"completed",result:{upscaleGpus:[0,1,2]},artifacts:[]})');
+  assert.match(byId('dialog').text(),/并行 3 卡/);
+  run('closeDialog()');
+});
+
 test('director shot transitions survive script import, submission and history continuation',()=>withPhaseHarness(async({calls,configure,respond})=>{
   configure('script',{cast:[]});
   run(`script.shots=parseScript(JSON.stringify({shots:[

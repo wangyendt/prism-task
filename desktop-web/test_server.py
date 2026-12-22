@@ -1001,6 +1001,34 @@ class Integration(unittest.TestCase):
         self.api("media/submit",payload)
         self.assertEqual("media-fixture-private",self.gateway.calls[-1][2])
 
+    def test_long_video_upscale_modes_and_gpu_metadata_round_trip(self):
+        self.configure()
+        shots = [dict(prompt="scene", frames=243), dict(prompt="second", frames=243, transition="continue")]
+        for label in ("导演模式", "小朋友模式"):
+            for mode in ("restore", "alternate", "fast"):
+                job = self.api("media/submit", dict(kind="media", engineTag="workflow", taskLabel=label,
+                    job=dict(capability="director", profile="h3md", shots=shots),
+                    upscale=dict(enabled=True, mode=mode)))
+                self.assertEqual(mode, self.gateway.calls[-1][3]["upscale"]["mode"])
+                self.assertEqual(mode, job["retry"]["upscale"]["mode"])
+        for mode in ("restore", "alternate", "fast"):
+            job = self.api("media/submit", dict(kind="media", job=dict(capability="video_upscale", profile=mode),
+                                               files={"video":dict(mime="video/mp4", data=b64(VIDEO))}))
+            self.assertEqual(mode, self.gateway.calls[-1][3]["job"]["profile"])
+            self.gateway.complete(job, "video/mp4", VIDEO, upscaled=True, gpus=[0], upscaleGpus=[1, 2, 3])
+            done = self.api("jobs/"+job["localId"]+"/poll", {})
+            self.assertEqual([1, 2, 3], done["result"]["upscaleGpus"])
+            saved = next(x for x in self.api("state")["jobs"] if x["localId"] == job["localId"])
+            self.assertEqual([1, 2, 3], saved["result"]["upscaleGpus"])
+        job = self.api("media/submit", dict(kind="media", job=dict(capability="video_upscale", profile="restore"),
+                                           files={"video":dict(mime="video/mp4", data=b64(VIDEO))}))
+        self.gateway.complete(job, upscaleGpus=[], gpus=[0])
+        self.gateway.jobs[job["statusUrl"]]["mediaMeta"] = {"upscaleGpus":[2, 4], "secret":"ignored"}
+        done = self.api("jobs/"+job["localId"]+"/poll", {})
+        self.assertEqual([2, 4], done["result"]["upscaleGpus"])
+        self.assertNotIn("secret", done["result"])
+        self.assertEqual((300, 9000, 2073600, 2048), server.video_limits(None, "upscale"))
+
     def test_extract_audio_cancel_and_local_trim_unavailable(self):
         self.configure()
         j=self.api("media/extract",{"text":"复制分享内容 https://example.test/video"})

@@ -1422,8 +1422,15 @@ class Store:
         raw = response.get("result") or {}
         require(isinstance(raw, dict), "服务结果格式无效", 502)
         fields = ("text","effectiveModel","reasoningEffort","usage","questions","backend","taskId",
-                  "task","profile","upscaled","upscaleModel","title","duration","width","height","fps","stats","gpus")
-        result = self.scrub({k: raw[k] for k in fields if k in raw}) if status != "failed" else {}
+                  "task","profile","upscaled","upscaleModel","title","duration","width","height","fps","stats","gpus","upscaleGpus")
+        result = {k: raw[k] for k in fields if k in raw} if status != "failed" else {}
+        # Keep GPU allocation from either upstream result or media metadata.
+        meta = response.get("mediaMeta")
+        if status != "failed" and isinstance(meta, dict):
+            for field in ("upscaleGpus", "gpus"):
+                if not (isinstance(result.get(field), list) and result[field]) and isinstance(meta.get(field), list) and meta[field]:
+                    result[field] = meta[field]
+        result = self.scrub(result)
         # The request's credential may have changed in settings during the network call.
         def redact(value):
             if isinstance(value, str):

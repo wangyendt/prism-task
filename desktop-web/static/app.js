@@ -418,6 +418,9 @@ function videoLimits(studioMode){
   return {maxDuration:studioMode==='wan_refine'?20:studio?Math.min(300,catalogLimit('studio_max_seconds',300)):250/24,
     maxFrames:studioMode==='wan_refine'?480:studio?9000:250,maxPixels:studio?2073600:1250000,maxEdge:2048};
 }
+function videoLimitMode(task,d){
+  return task==='video_upscale'?'upscale':task==='video.studio'?d.mode:null;
+}
 function videoExceeds(video,mime,limits){
   return !Number.isFinite(video.duration)||video.duration<=0||video.duration>limits.maxDuration+
     (limits.maxFrames===250 ? .001 : 0)||video.videoWidth*video.videoHeight>limits.maxPixels||
@@ -1457,9 +1460,10 @@ function frameControls(d,studio=false){
   return add(el('div'),label(wan?'帧数 / 4n+1':'帧数 / 5+17n'),choices(Object.fromEntries(values.map(v=>[v,v])),d.frames,v=>{d.frames=Number(v);render();}),
     field('自定义帧数',d,'frames',{type:'number',number:true}));
 }
-function upscaleControls(d){
+const VIDEO_UPSCALE_HINT='全长度视频均按所选模型多卡并行超清，自动调用空闲 GPU 并保留原音轨。';
+function upscaleControls(d,video=true){
   return add(el('div'),label('超清增强'),check('生成后自动超清',d,'upscale'),pillField('增强模型',ups,d,'upscaleMode'),
-    hint('短片（≤73 帧）使用所选模型；长视频自动切换为 2× SPAN 流式增强，保留音轨。'));
+    video?hint(VIDEO_UPSCALE_HINT):null);
 }
 const upscalePayload=d=>d.upscale?{enabled:true,mode:d.upscaleMode}:undefined;
 function studioOptions(d){
@@ -1505,7 +1509,7 @@ function mediaSlots(t,d){
       }else if(drafts[t]===d)d.slots[slot]=value;
       d.consent=false;render();
     },{
-      title:slotLabel(slot),prepare:studio?8000000:3000000,studioMode:studio?d.mode:null,
+      title:slotLabel(slot),prepare:studio?8000000:3000000,studioMode:videoLimitMode(t,d),
       extraction:slotKind(slot)==='video'?slotExtraction(d,slot):undefined,
       multiple:multi,batch:multi,singlePreview:true,capacity:()=>multi?destinations(slot).length:1,
       caption:multi?(d.slots[slot]?'替换 / 多选':'选择图片'):undefined,
@@ -1622,8 +1626,9 @@ function mediaView(){
   if(supportsH3Loras(t,d.profile))form.append(h3LoraControls(d,'H3 LoRA',loraTaskContext(t,d.profile)));
   if(generation.has(t)){
     add(form,hasDimensions(t,d)?dimensions(d,t):hint('此模型输出尺寸随参考图自动确定。'),videos.has(t)?frameControls(d):null,
-      field('随机种子（可选）',d,'seed',{type:'number'}),upscaleControls(d));
+      field('随机种子（可选）',d,'seed',{type:'number'}),upscaleControls(d,videos.has(t)));
   }
+  if(t==='video_upscale')form.append(hint(VIDEO_UPSCALE_HINT));
   if(t==='tts')add(form,d.ttsMode==='clone'?null:field('音色 / 语气描述（可选）',d,'voice',{area:true}),field('随机种子（可选）',d,'seed',{type:'number'}),hint('朗读文本最多 500 字。'));
   if(studio&&d.mode==='wan_refine')add(form,frameControls(d,true),field('有效动作帧数（可选）',d,'activeFrames',{type:'number'}));
   form.append(button('提交媒体任务',()=>submitTask(()=>submitMedia(t,d)),'primary submit'));
@@ -1682,7 +1687,7 @@ async function submitMedia(t,d,extra={}){
   if(t==='tts'&&d.voice.trim())job.voice=d.voice;
   attachLoras(job,d.loras);
   const slots=Object.fromEntries(allowedSlots(t,d).filter(k=>d.slots[k]).map(k=>[k,d.slots[k]]));
-  const result=await api('media/submit',{kind:studio?'studio':'media',job,files:await mediaFiles(slots,studio?d.mode:null),
+  const result=await api('media/submit',{kind:studio?'studio':'media',job,files:await mediaFiles(slots,videoLimitMode(t,d)),
     upscale:generation.has(t)?upscalePayload(d):undefined,taskLabel:taskNames[t],...extra});
   if(studio)d.consent=false;return result;
 }
@@ -2819,8 +2824,12 @@ function jobActions(j){
   return a;
 }
 function parallelBadge(j){
-  const gpus=j.result?.gpus;
-  return j.status==='completed'&&Array.isArray(gpus)&&gpus.length?badge('并行 '+gpus.length+' 卡','ready'):null;
+  if(j.status!=='completed')return null;
+  for(const field of ['upscaleGpus','gpus'])for(const source of [j.result,j.mediaMeta]){
+    const gpus=source?.[field];
+    if(Array.isArray(gpus)&&gpus.length)return badge('并行 '+gpus.length+' 卡','ready');
+  }
+  return null;
 }
 function historyView(){
   const c=el('div'),jobs=state.jobs.filter(j=>filter==='all'||j.engineTag===filter);
