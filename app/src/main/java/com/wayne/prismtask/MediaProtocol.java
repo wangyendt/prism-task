@@ -234,6 +234,31 @@ public final class MediaProtocol {
         && width % 32 == 0 && height % 32 == 0 && (long) width * height <= 1_250_000;
   }
 
+  /** Fit the source aspect ratio on the same dimension lattice as desktop-web. */
+  public static int[] fitDimensions(int srcWidth, int srcHeight, boolean video) {
+    if (srcWidth <= 0 || srcHeight <= 0) return null;
+    double ratio = (double) srcWidth / srcHeight;
+    int target = video ? 400_000 : 1_048_576;
+    int[] best = null;
+    double bestScore = Double.POSITIVE_INFINITY;
+    int bestDelta = Integer.MAX_VALUE;
+    for (int w = 320; w <= 1536; w += 32) {
+      for (int h = 320; h <= 1536; h += 32) {
+        if (!validDimensions(w, h)) continue;
+        int area = w * h, delta = Math.abs(area - target);
+        double score = Math.abs(Math.log(((double) w / h) / ratio))
+            + 0.12 * Math.abs(Math.log((double) area / target));
+        if (score < bestScore || (score == bestScore &&
+            (delta < bestDelta || (delta == bestDelta && w < best[0])))) {
+          best = new int[]{w, h};
+          bestScore = score;
+          bestDelta = delta;
+        }
+      }
+    }
+    return best;
+  }
+
   static boolean isStudioError(String code) {
     return code != null && Set.of("REF_NO_FACE", "REF_MULTIPLE_FACES", "REF_OVERSIZE",
         "VIDEO_NO_FACE", "VIDEO_LIMIT", "OUTPUT_LIMIT").contains(code);

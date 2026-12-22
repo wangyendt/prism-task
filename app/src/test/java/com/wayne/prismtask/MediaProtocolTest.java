@@ -9,6 +9,53 @@ import org.json.*;
 import org.junit.Test;
 
 public class MediaProtocolTest {
+  @Test public void fitDimensionsMatchesCommonSourceRatiosAndBudgets() {
+    assertArrayEquals(new int[]{512,768}, MediaProtocol.fitDimensions(1024,1536,true));
+    assertArrayEquals(new int[]{480,864}, MediaProtocol.fitDimensions(1080,1920,true));
+    assertArrayEquals(new int[]{864,480}, MediaProtocol.fitDimensions(1920,1080,true));
+    assertArrayEquals(new int[]{640,640}, MediaProtocol.fitDimensions(1024,1024,true));
+    assertArrayEquals(new int[]{832,1248}, MediaProtocol.fitDimensions(1024,1536,false));
+    assertArrayEquals(new int[]{1024,1024}, MediaProtocol.fitDimensions(100,100,false));
+  }
+
+  @Test public void fitDimensionsRejectsInvalidSourcesAndKeepsExtremeRatiosValid() {
+    assertNull(MediaProtocol.fitDimensions(0,100,true));
+    assertNull(MediaProtocol.fitDimensions(100,0,false));
+    assertNull(MediaProtocol.fitDimensions(-1,100,false));
+    assertNull(MediaProtocol.fitDimensions(100,-1,true));
+    assertArrayEquals(new int[]{320,1536}, MediaProtocol.fitDimensions(1,Integer.MAX_VALUE,true));
+    assertArrayEquals(new int[]{1536,320}, MediaProtocol.fitDimensions(Integer.MAX_VALUE,1,false));
+    for (int w : new int[]{1,320,720,1024,1920,4096,Integer.MAX_VALUE})
+      for (int h : new int[]{1,320,720,1024,1920,4096,Integer.MAX_VALUE})
+        for (boolean video : new boolean[]{false,true}) {
+          int[] fitted = MediaProtocol.fitDimensions(w,h,video);
+          assertTrue(MediaProtocol.validDimensions(fitted[0],fitted[1]));
+          assertArrayEquals(fitted,MediaProtocol.fitDimensions(w,h,video));
+        }
+  }
+
+  @Test public void dimensionSourceSlotsRespectTaskProfileAndPriority() {
+    var draft = new MediaStudioSection.Draft();
+    assertTrue(MediaStudioSection.dimensionSourceSlots("text_to_image",draft).isEmpty());
+    assertTrue(MediaStudioSection.dimensionSourceSlots("text_to_video",draft).isEmpty());
+    for (String task : List.of("image_to_image","multi_image","image_to_video","first_last",
+        "reference_video","extend_video","motion_transfer"))
+      assertFalse(MediaStudioSection.dimensionSourceSlots(task,draft).isEmpty());
+    var asset = new MediaPayload.Slot(new File("fixture.jpg"),"image/jpeg");
+    draft.slots.put("actor",asset);
+    draft.slots.put("video",new MediaPayload.Slot(new File("fixture.mp4"),"video/mp4"));
+    assertEquals("video",MediaStudioSection.dimensionSourceSlot("motion_transfer",draft));
+    draft.slots.remove("video");
+    assertEquals("actor",MediaStudioSection.dimensionSourceSlot("motion_transfer",draft));
+    draft.slots.put("ref5",asset);
+    assertEquals("ref5",MediaStudioSection.dimensionSourceSlot("reference_video",draft));
+    draft.profile="depth";
+    assertEquals("actor",MediaStudioSection.dimensionSourceSlot("reference_video",draft));
+    draft.slots.put("image",asset);
+    draft.profile="qwen";
+    assertNull(MediaStudioSection.dimensionSourceSlot("image_to_image",draft));
+  }
+
   @Test public void retrySpecRoundTripStripsCredentialsAndStudioConsent() throws Exception {
     JSONObject studio = new JSONObject().put("task","video.studio").put("mode","swap")
         .put("consent",true).put("authorization","fixture-private-value").put("prompt","hello fixture-private-value");

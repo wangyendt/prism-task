@@ -22,6 +22,8 @@ final class MediaStudioSection {
       "text_to_video","image_to_video","first_last","reference_video","extend_video","motion_transfer");
   static final Set<String> VIDEO_GENERATION = Set.of("text_to_video","image_to_video","first_last",
       "reference_video","extend_video","motion_transfer");
+  private static final List<String> DIMENSION_SOURCE_PRIORITY = List.of("image","first","ref0","video",
+      "actor","last","partner","scene","ref1","ref2","ref3","ref4","ref5");
   static final class Draft {
     boolean restoredModel;
     String profile = "", prompt = "", width = "", height = "", frames = "73", seed = "", voice = "";
@@ -43,6 +45,7 @@ final class MediaStudioSection {
 
   final MainActivity a;
   final UiKit ui;
+  private long dimensionFitRequest;
   MediaStudioSection(MainActivity a) { this.a = a; ui = new UiKit(a); }
 
   static Map<String,String> fallback(String task) {
@@ -182,6 +185,7 @@ final class MediaStudioSection {
       a.eyebrow(selector, GROUP_NAMES[i]);
       String[] ids = GROUPS[i];
       ui.chips(selector, ids, Arrays.stream(ids).map(UiKit::task).toArray(String[]::new), task, id -> {
+        if (!state.task.equals(id)) dimensionFitRequest++;
         state.task = id; a.renderPreservingScroll();
       });
       if (i<GROUPS.length-1) a.gap(selector, 14);
@@ -201,7 +205,7 @@ final class MediaStudioSection {
       if (!profiles.containsKey(d.profile) && !d.profile.isBlank()) a.hint(form, "原模型：" + UiKit.safe(d.profile), CORAL);
       if (profiles.isEmpty()) a.hint(form,"此任务暂无可用模型",CORAL);
       else ui.chips(form, profiles.keySet().toArray(new String[0]), profiles.values().toArray(new String[0]),
-          d.profile, v -> { d.profile=v; a.renderPreservingScroll(); });
+          d.profile, v -> { if (!d.profile.equals(v)) dimensionFitRequest++; d.profile=v; a.renderPreservingScroll(); });
     }
     a.gap(form,12);
     List<String> slots=allowed(task,d), refs=referenceSlots(task,d);
@@ -219,7 +223,7 @@ final class MediaStudioSection {
       a.gap(form,12);
     }
     if (GENERATION.contains(task)) {
-      if (hasDimensions(task,d.profile)) dimensions(form,d);
+      if (hasDimensions(task,d.profile)) dimensions(form,task,d);
       else a.hint(form,"此模型输出尺寸随参考图自动确定。",MUTED);
       if (VIDEO_GENERATION.contains(task)) frames(form,d,false);
       ui.edit(form,d.seed,"随机种子（可选）",false,v -> d.seed=v).setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
@@ -339,21 +343,72 @@ final class MediaStudioSection {
     ui.check(form,"我确认已获得所有人物及素材的使用授权",d.consent,v -> d.consent=v);
     if (!a.app.hasToken("studio")) a.hint(form,"请在连接页配置高级视频工坊密钥。",CORAL);
   }
-  void dimensions(LinearLayout form,Draft d) {
-    if (d.width.isEmpty()) { d.width = VIDEO_GENERATION.contains(a.app.mediaDraft.task) ? "832" : "1024";
-      d.height = VIDEO_GENERATION.contains(a.app.mediaDraft.task) ? "480" : "1024"; }
+  static List<String> dimensionSourceSlots(String task,Draft d) {
+    if (!hasDimensions(task,d.profile)) return List.of();
+    List<String> allowed = allowed(task,d);
+    return DIMENSION_SOURCE_PRIORITY.stream().filter(allowed::contains).toList();
+  }
+  static String dimensionSourceSlot(String task,Draft d) {
+    return dimensionSourceSlots(task,d).stream().filter(slot -> d.slots.get(slot)!=null).findFirst().orElse(null);
+  }
+  private boolean dimensionFitCurrent(long request,String task,Draft d,String profile,String slot,MediaPayload.Slot asset) {
+    State state = a.app.mediaDraft;
+    return request==dimensionFitRequest && !a.isDestroyed() && !a.isFinishing() && a.page.equals("studio")
+        && a.app.engine.equals("media") && state.task.equals(task) && state.drafts.get(task)==d
+        && d.profile.equals(profile) && slot.equals(dimensionSourceSlot(task,d)) && d.slots.get(slot)==asset;
+  }
+  private void matchSourceDimensions(String task,Draft d) {
+    long request = ++dimensionFitRequest;
+    String slot = dimensionSourceSlot(task,d);
+    if (slot==null) {
+      a.toast(dimensionSourceSlots(task,d).contains("video") ? "请先添加参考图片或视频" : "请先添加输入图片");
+      return;
+    }
+    MediaPayload.Slot asset = d.slots.get(slot);
+    String profile = d.profile;
+    a.app.io.execute(() -> {
+      try {
+        int[] src;
+        if (slotMime(slot).startsWith("video")) {
+          MediaProcessor.VideoMeta meta = MediaProcessor.probeVideo(a,asset.file());
+          // Metadata reports encoded bounds; match the displayed orientation.
+          src = meta.rotation()==90 || meta.rotation()==270 ? new int[]{meta.height(),meta.width()}
+              : new int[]{meta.width(),meta.height()};
+        } else src = ImageDecoder.probeDimensions(asset.file());
+        int[] fitted = MediaProtocol.fitDimensions(src[0],src[1],VIDEO_GENERATION.contains(task));
+        if (fitted==null) throw new IOException("无法读取素材尺寸");
+        a.runOnUiThread(() -> {
+          if (!dimensionFitCurrent(request,task,d,profile,slot,asset)) return;
+          d.width = Integer.toString(fitted[0]); d.height = Integer.toString(fitted[1]);
+          a.renderPreservingScroll();
+          a.toast("已按素材比例填写 "+d.width+" × "+d.height+"（原尺寸 "+src[0]+" × "+src[1]+"）");
+        });
+      } catch (Exception e) {
+        a.runOnUiThread(() -> {
+          if (dimensionFitCurrent(request,task,d,profile,slot,asset))
+            a.toast("无法读取素材尺寸，请检查图片或视频格式");
+        });
+      }
+    });
+  }
+  void dimensions(LinearLayout form,String task,Draft d) {
+    if (d.width.isEmpty()) { d.width = VIDEO_GENERATION.contains(task) ? "832" : "1024";
+      d.height = VIDEO_GENERATION.contains(task) ? "480" : "1024"; }
     a.eyebrow(form,"尺寸 / 32 的倍数 · ≤125 万像素");
     String[] ids = {"768×896","832×1408","1024×1024","832×480","512×320","512×896"};
     ui.choices(form,ids,d.width+"×"+d.height,v -> {
-      String[] wh=v.split("×"); d.width=wh[0]; d.height=wh[1]; a.renderPreservingScroll();
+      dimensionFitRequest++; String[] wh=v.split("×"); d.width=wh[0]; d.height=wh[1]; a.renderPreservingScroll();
     });
     LinearLayout row=a.horizontal();
     LinearLayout w=a.vertical(), h=a.vertical();
     row.addView(w,new LinearLayout.LayoutParams(0,-2,1));
     row.addView(h,new LinearLayout.LayoutParams(0,-2,1));
-    ui.edit(w,d.width,"宽度",false,v -> d.width=v).setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
-    ui.edit(h,d.height,"高度",false,v -> d.height=v).setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+    ui.edit(w,d.width,"宽度",false,v -> { if (!d.width.equals(v)) dimensionFitRequest++; d.width=v; }).setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+    ui.edit(h,d.height,"高度",false,v -> { if (!d.height.equals(v)) dimensionFitRequest++; d.height=v; }).setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
     form.addView(row);
+    List<String> sourceSlots = dimensionSourceSlots(task,d);
+    if (!sourceSlots.isEmpty())
+      ui.button(form,sourceSlots.contains("video") ? "按素材比例自动填写" : "按原图比例自动填写",() -> matchSourceDimensions(task,d));
     a.gap(form,12);
   }
   void frames(LinearLayout form,Draft d,boolean replacement) {

@@ -1269,12 +1269,67 @@ function allowedSlots(t,d){
 }
 function slotKind(slot){return slot==='audio'?'audio':slot==='video'||slot==='audio_source'?'video':'image';}
 function hasDimensions(t,d){return generation.has(t)&&!(t==='image_to_image'&&['qwen','zimage'].includes(d.profile));}
-function dimensions(d){
+const dimensionSourcePriority=['image','first','ref0','video','actor','last','partner','scene','ref1','ref2','ref3','ref4','ref5'];
+function dimensionSourceSlots(t,d){
+  const allowed=allowedSlots(t,d);
+  return hasDimensions(t,d)?dimensionSourcePriority.filter(slot=>allowed.includes(slot)):[];
+}
+function dimensionSourceSlot(t,d){return dimensionSourceSlots(t,d).find(slot=>d.slots[slot]);}
+let dimensionFitRequest=0;
+async function probeSourceDimensions(asset,kind){
+  const blob=await assetBlob(asset);
+  if(kind==='image'&&typeof createImageBitmap==='function'){
+    const bitmap=await createImageBitmap(blob,{imageOrientation:'from-image'});
+    try{return [bitmap.width,bitmap.height];}finally{bitmap.close();}
+  }
+  const video=kind==='video',media=video?el('video'):new Image(),url=URL.createObjectURL(blob);
+  try{
+    if(video)media.preload='metadata';
+    await new Promise((resolve,reject)=>{
+      if(video)media.onloadedmetadata=resolve;else media.onload=resolve;
+      media.onerror=()=>reject(Error('无法读取素材尺寸'));
+      media.src=url;
+    });
+    return video?[media.videoWidth,media.videoHeight]:[media.naturalWidth,media.naturalHeight];
+  }finally{media.removeAttribute('src');if(video)media.load();URL.revokeObjectURL(url);}
+}
+async function matchSourceDimensions(t,d){
+  const request=++dimensionFitRequest,slot=dimensionSourceSlot(t,d),asset=d.slots[slot];
+  if(!asset){toast(dimensionSourceSlots(t,d).includes('video')?'请先添加参考图片或视频':'请先添加输入图片');return;}
+  const profile=d.profile;
+  const current=()=>request===dimensionFitRequest&&page==='create'&&engine==='media'&&mediaTask===t&&drafts[t]===d&&
+    d.profile===profile&&dimensionSourceSlot(t,d)===slot&&d.slots[slot]===asset;
+  try{
+    const [srcW,srcH]=await probeSourceDimensions(asset,slotKind(slot));
+    if(!current())return;
+    const fitted=fitDimensions(srcW,srcH,videos.has(t));
+    if(!fitted)throw Error('无法读取素材尺寸');
+    [d.width,d.height]=fitted;render();
+    toast(`已按素材比例填写 ${d.width} × ${d.height}（原尺寸 ${srcW} × ${srcH}）`);
+  }catch{if(current())toast('无法读取素材尺寸，请检查图片或视频格式');}
+}
+function dimensions(d,t){
   const options=['768×896','832×1408','1024×1024','832×480','512×320','512×896'];
-  return add(el('div'),label('尺寸 / 32 的倍数 · ≤125 万像素'),choices(Object.fromEntries(options.map(v=>[v,v])),d.width+'×'+d.height,v=>{[d.width,d.height]=v.split('×').map(Number);render();}),
-    add(el('div','grid'),field('宽度',d,'width',{type:'number',number:true,min:320,max:1536,step:32}),field('高度',d,'height',{type:'number',number:true,min:320,max:1536,step:32})));
+  const sourceSlots=t?dimensionSourceSlots(t,d):[],manualEdit=()=>{if(t)dimensionFitRequest++;};
+  return add(el('div'),label('尺寸 / 32 的倍数 · ≤125 万像素'),choices(Object.fromEntries(options.map(v=>[v,v])),d.width+'×'+d.height,v=>{manualEdit();[d.width,d.height]=v.split('×').map(Number);render();}),
+    add(el('div','grid'),field('宽度',d,'width',{type:'number',number:true,min:320,max:1536,step:32,onInput:manualEdit}),field('高度',d,'height',{type:'number',number:true,min:320,max:1536,step:32,onInput:manualEdit})),
+    sourceSlots.length?button(sourceSlots.includes('video')?'按素材比例自动填写':'按原图比例自动填写',()=>matchSourceDimensions(t,d),'compact'):null);
 }
 function validDimensions(w,h){return Number.isInteger(w)&&Number.isInteger(h)&&w>=320&&h>=320&&w<=1536&&h<=1536&&w%32===0&&h%32===0&&w*h<=1250000;}
+function fitDimensions(srcWidth,srcHeight,video){
+  if(!Number.isFinite(srcWidth)||!Number.isFinite(srcHeight)||srcWidth<=0||srcHeight<=0)return null;
+  const ratio=srcWidth/srcHeight,target=video?400000:1048576;
+  let best=null,bestScore=Infinity,bestDelta=Infinity;
+  for(let w=320;w<=1536;w+=32)for(let h=320;h<=1536;h+=32){
+    if(!validDimensions(w,h))continue;
+    const area=w*h,delta=Math.abs(area-target);
+    const score=Math.abs(Math.log((w/h)/ratio))+0.12*Math.abs(Math.log(area/target));
+    if(!best||score<bestScore||(score===bestScore&&(delta<bestDelta||(delta===bestDelta&&w<best[0])))){
+      best=[w,h];bestScore=score;bestDelta=delta;
+    }
+  }
+  return best;
+}
 function validH3(f){return Number.isInteger(f)&&f>=39&&f<=243&&(f-5)%17===0;}
 function validWan(f,replacement){return Number.isInteger(f)&&f>=41&&f<=(replacement?81:177)&&(f-1)%4===0;}
 function frameControls(d,studio=false){
@@ -1424,7 +1479,7 @@ function voiceLibrary(d){
 }
 function mediaView(){
   const d=draft(mediaTask),t=mediaTask,studio=t==='video.studio',pane=el('div'),selector=card('选择任务');
-  for(const [group,tasks] of Object.entries(groups))add(selector,label(group),choices(Object.fromEntries(tasks.map(k=>[k,taskNames[k]])),t,k=>{mediaTask=k;render();}));
+  for(const [group,tasks] of Object.entries(groups))add(selector,label(group),choices(Object.fromEntries(tasks.map(k=>[k,taskNames[k]])),t,k=>{if(mediaTask!==k)dimensionFitRequest++;mediaTask=k;render();}));
   add(pane,hero('MEDIA / 媒体工坊','让创意流动','语音、影像、视频与视觉增强，按任务选择模型。'),selector);
   const form=card(taskNames[t]);
   if(t==='tts')form.append(segments({default:'默认音色',clone:'参考音色克隆'},d.ttsMode,k=>{d.ttsMode=k;d.consent=false;render();}));
@@ -1432,14 +1487,14 @@ function mediaView(){
   else if(studio)form.append(studioOptions(d));else{
     const p=profiles(t);if(!Object.hasOwn(p,d.profile)&&(!d.profile||!restoredModels.has(d)))d.profile=t==='asr'&&!state.asr?.nativeAvailable?'paraformer':Object.keys(p)[0]||'';
     if(d.profile&&!Object.hasOwn(p,d.profile))p[d.profile]=d.profile+'（原模型）';
-    add(form,choices(p,d.profile,v=>{d.profile=v;render();}),Object.keys(p).length?null:hint('此任务暂无可用模型','warning'));
+    add(form,choices(p,d.profile,v=>{if(d.profile!==v)dimensionFitRequest++;d.profile=v;render();}),Object.keys(p).length?null:hint('此任务暂无可用模型','warning'));
     if(t==='asr'&&d.profile===LOCAL_ASR)add(form,asrPanel(),check('识别后自动润色',d,'autoPolish'),hint('支持 WAV 录音或导入音频，最长 120 秒。'));
     if(t==='asr'&&d.profile!==LOCAL_ASR)add(form,hint('云端识别会将所选音频发送至已配置的媒体服务。'));
   }
   if(t!=='tts'||d.ttsMode!=='clone')form.append(mediaSlots(t,d));
   if(generation.has(t)||['tts','segment'].includes(t)||studio&&d.mode==='wan_refine')form.append(promptField(d,'prompt',t==='tts'?'输入要朗读的文字':'描述你想创作的内容'));
   if(generation.has(t)){
-    add(form,hasDimensions(t,d)?dimensions(d):hint('此模型输出尺寸随参考图自动确定。'),videos.has(t)?frameControls(d):null,
+    add(form,hasDimensions(t,d)?dimensions(d,t):hint('此模型输出尺寸随参考图自动确定。'),videos.has(t)?frameControls(d):null,
       field('随机种子（可选）',d,'seed',{type:'number'}),upscaleControls(d));
   }
   if(t==='tts')add(form,d.ttsMode==='clone'?null:field('音色 / 语气描述（可选）',d,'voice',{area:true}),field('随机种子（可选）',d,'seed',{type:'number'}),hint('朗读文本最多 500 字。'));

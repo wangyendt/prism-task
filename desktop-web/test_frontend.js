@@ -2202,6 +2202,150 @@ test('failed reference image generation leaves cast and shots unchanged',()=>wit
   assert.equal(run('assetRun'),null);
 }));
 
+test('fitDimensions matches common source ratios and stays within the dimension lattice',()=>{
+  const fit=(w,h,video)=>plain(run(`fitDimensions(${w},${h},${video})`));
+  assert.deepEqual(fit(1024,1536,true),[512,768]);
+  assert.deepEqual(fit(1080,1920,true),[480,864]);
+  assert.deepEqual(fit(1920,1080,true),[864,480]);
+  assert.deepEqual(fit(1024,1024,true),[640,640]);
+  assert.deepEqual(fit(1024,1536,false),[832,1248]);
+  assert.deepEqual(fit(100,100,false),[1024,1024]);
+  for(const [w,h] of [[0,100],[100,0],[-1,100],[100,-1],[NaN,100],[100,Infinity]])
+    assert.equal(fit(w,h,true),null);
+  assert.deepEqual(fit(1,2147483647,true),[320,1536]);
+  assert.deepEqual(fit(2147483647,1,false),[1536,320]);
+  for(const w of [1,320,720,1024,1920,4096,2147483647])for(const h of [1,320,720,1024,1920,4096,2147483647])
+    for(const video of [true,false]){
+      const fitted=fit(w,h,video);
+      assert.equal(run(`validDimensions(${fitted})`),true);
+      assert.deepEqual(fitted,fit(w,h,video));
+    }
+});
+
+async function withDimensionDrafts(callback){
+  const old=run('({drafts:{...drafts},page,engine,mediaTask})');
+  const oldBitmap=context.createImageBitmap,oldScroll=context.window.scrollTo,oldPrepare=run('imagePrepared');
+  context.window.scrollTo=()=>{};
+  run("for(const t of Object.keys(drafts))delete drafts[t];page='create';engine='media';");
+  try{await callback();}finally{
+    context.oldDimensions=old;context.oldDimensionPrepare=oldPrepare;
+    run('for(const t of Object.keys(drafts))delete drafts[t];Object.assign(drafts,oldDimensions.drafts);({page,engine,mediaTask}=oldDimensions);imagePrepared=oldDimensionPrepare;');
+    delete context.oldDimensions;delete context.oldDimensionPrepare;
+    context.createImageBitmap=oldBitmap;context.window.scrollTo=oldScroll;
+  }
+}
+
+test('dimension match button is limited to eligible Media Studio tasks and defaults stay unchanged',()=>withDimensionDrafts(async()=>{
+  const eligible=['image_to_image','multi_image','image_to_video','first_last','reference_video','extend_video','motion_transfer'];
+  for(const task of run('Object.keys(taskNames).filter(t=>t!=="extract")')){
+    const composer=run(`mediaTask=${JSON.stringify(task)};mediaView()`);
+    const buttons=descendants(composer,'button').filter(b=>/按(原图|素材)比例自动填写/.test(b.textContent));
+    assert.equal(buttons.length,eligible.includes(task)?1:0,task);
+    assert.deepEqual(plain(run('[draft(mediaTask).width,draft(mediaTask).height]')),run('videos.has(mediaTask)')?[832,480]:[1024,1024]);
+  }
+  for(const profile of ['qwen','zimage']){
+    assert.doesNotMatch(run(`mediaTask='image_to_image';draft(mediaTask).profile='${profile}';mediaView().text()`),/比例自动填写/);
+  }
+  assert.doesNotMatch(run('dimensions(director).text()'),/比例自动填写/);
+  assert.doesNotMatch(run('dimensions(kids).text()'),/比例自动填写/);
+  assert.equal(run("dimensionSourceSlot('motion_transfer',{profile:'wan',slots:{actor:{},video:{}}})"),'video');
+  assert.equal(run("dimensionSourceSlot('first_last',{slots:{last:{}}})"),'last');
+  assert.equal(run("dimensionSourceSlot('reference_video',{profile:'h3',slots:{actor:{},ref5:{}}})"),'ref5');
+  assert.equal(run("dimensionSourceSlot('reference_video',{profile:'depth',slots:{actor:{},ref5:{}}})"),'actor');
+}));
+
+test('dimension matching is opt-in on upload and relay, with manual fields and presets still usable',()=>withDimensionDrafts(async()=>{
+  let closed=0,probes=0;
+  context.createImageBitmap=async(blob,opts)=>{
+    probes++;assert.equal(opts.imageOrientation,'from-image');assert.equal(blob.type,'image/jpeg');
+    return {width:1024,height:1536,close(){closed++;}};
+  };
+  run("imagePrepared=async blob=>blob;mediaTask='image_to_video';render()");
+  const workspace=byId('workspace'),match=()=>findText(workspace,'按原图比例自动填写');
+  await match().listeners.click();
+  assert.match(byId('toast').textContent,/请先添加输入图片/);
+  const picker=descendants(workspace,'input').find(n=>n.type==='file');
+  picker.files=[new Blob(['source'],{type:'image/jpeg'})];await picker.onchange();
+  assert.equal(probes,0);assert.deepEqual(plain(run('[draft(mediaTask).width,draft(mediaTask).height]')),[832,480]);
+  await match().listeners.click();
+  assert.equal(closed,1);assert.deepEqual(plain(run('[draft(mediaTask).width,draft(mediaTask).height]')),[512,768]);
+  assert.match(byId('toast').textContent,/512 × 768（原尺寸 1024 × 1536）/);
+  const width=descendants(workspace,'input').find(n=>n.type==='number'&&n.min===320);
+  width.value='704';width.listeners.input();assert.equal(run('draft(mediaTask).width'),704);
+  await findText(workspace,'1024×1024').listeners.click();
+  assert.deepEqual(plain(run('[draft(mediaTask).width,draft(mediaTask).height]')),[1024,1024]);
+  await run("relayAsset({blob:new Blob(['relay'],{type:'image/jpeg'})},'image_to_video','image')");
+  assert.equal(probes,1);assert.deepEqual(plain(run('[draft(mediaTask).width,draft(mediaTask).height]')),[1024,1024]);
+  await match().listeners.click();assert.equal(closed,2);
+  assert.deepEqual(plain(run('[draft(mediaTask).width,draft(mediaTask).height]')),[512,768]);
+}));
+
+test('source metadata probes support video and image fallback and release their object URLs',async()=>{
+  const oldURL=context.URL,oldCreate=context.document.createElement,oldBitmap=context.createImageBitmap,oldImage=context.Image;
+  const created=[],revoked=[];let fail=false,loads=0;
+  const media=(tag,width,height)=>{
+    const node=new Element(tag);
+    node.videoWidth=node.naturalWidth=width;node.videoHeight=node.naturalHeight=height;
+    node.load=()=>{loads++;};
+    Object.defineProperty(node,'src',{configurable:true,set(){if(fail)this.onerror();else (this.onloadedmetadata||this.onload)();}});
+    return node;
+  };
+  context.URL={createObjectURL(blob){created.push(blob);return 'blob:probe-'+created.length;},revokeObjectURL:url=>revoked.push(url)};
+  context.document.createElement=tag=>media(tag,1080,1920);
+  context.createImageBitmap=undefined;context.Image=class{constructor(){return media('img',1024,1536);}};
+  try{
+    assert.deepEqual(plain(await run("probeSourceDimensions({blob:new Blob(['v'])},'video')")),[1080,1920]);
+    assert.deepEqual(plain(await run("probeSourceDimensions({blob:new Blob(['i'])},'image')")),[1024,1536]);
+    fail=true;await assert.rejects(run("probeSourceDimensions({blob:new Blob(['v'])},'video')"),/无法读取素材尺寸/);
+    assert.equal(loads,2);assert.deepEqual(revoked,['blob:probe-1','blob:probe-2','blob:probe-3']);
+  }finally{context.URL=oldURL;context.document.createElement=oldCreate;context.createImageBitmap=oldBitmap;context.Image=oldImage;}
+});
+
+test('motion transfer match button prefers loaded video metadata over the actor image',()=>withDimensionDrafts(async()=>{
+  const oldCreate=context.document.createElement;
+  let probes=0;
+  context.document.createElement=tag=>{
+    const element=oldCreate(tag);
+    if(tag==='video'){
+      Object.defineProperty(element,'src',{configurable:true,set(){
+        if(element.onloadedmetadata){probes++;element.onloadedmetadata();}
+      }});
+      element.videoWidth=1080;element.videoHeight=1920;element.load=()=>{};
+    }
+    return element;
+  };
+  try{
+    run("mediaTask='motion_transfer';render()");
+    const match=()=>findText(byId('workspace'),'按素材比例自动填写');
+    await match().listeners.click();assert.match(byId('toast').textContent,/请先添加参考图片或视频/);
+    run("draft(mediaTask).slots={actor:fileAsset(new Blob(['actor'],{type:'image/jpeg'})),video:fileAsset(new Blob(['video'],{type:'video/mp4'}))};render()");
+    await match().listeners.click();
+    assert.equal(probes,1);assert.deepEqual(plain(run('[draft(mediaTask).width,draft(mediaTask).height]')),[480,864]);
+  }finally{context.document.createElement=oldCreate;}
+}));
+
+test('dimension match ignores stale probes after a task switch, replacement, removal or manual edit',()=>withDimensionDrafts(async()=>{
+  const workspace=byId('workspace');
+  for(const change of ['switch','replace','remove','manual']){
+    let finish;
+    context.createImageBitmap=()=>new Promise(resolve=>{finish=resolve;});
+    run("mediaTask='image_to_video';delete drafts[mediaTask];draft(mediaTask).slots.image=fileAsset(new Blob(['source'],{type:'image/jpeg'}));render()");
+    const pending=findText(workspace,'按原图比例自动填写').listeners.click();
+    await new Promise(resolve=>setImmediate(resolve));
+    if(change==='switch'){
+      await findText(workspace,run('taskNames.text_to_video')).listeners.click();
+      await findText(workspace,run('taskNames.image_to_video')).listeners.click();
+    }else if(change==='replace')run("draft(mediaTask).slots.image=fileAsset(new Blob(['new'],{type:'image/jpeg'}));render()");
+    else if(change==='remove')await findText(workspace,'移除').listeners.click();
+    else{
+      const width=descendants(workspace,'input').find(n=>n.type==='number'&&n.min===320);
+      width.value='704';width.listeners.input();
+    }
+    finish({width:1024,height:1536,close(){}});await pending;
+    assert.deepEqual(plain(run('[draft(mediaTask).width,draft(mediaTask).height]')),[change==='manual'?704:832,480],change);
+  }
+}));
+
 // Exercise library controls against the exact Phase 1 response envelope, not
 // just static labels. All mutations return a fresh library snapshot.
 async function withLibraryHarness(callback){
