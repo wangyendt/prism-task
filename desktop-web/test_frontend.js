@@ -2300,6 +2300,32 @@ test('empty cutaways enter and return with one-click cut fixes without ping-pong
   assert.deepEqual(plain(run("analyzeDirectorContinuity([],[{prompt:'桌子',characterIds:[]},{prompt:'窗户',characterIds:[],transition:'continue'}],[])")),[]);
 }));
 
+test('long continue chains warn at shots 5 and 9, deduplicate cut suggestions, and fix in one click',()=>withPhaseHarness(async({configure})=>{
+  configure('director',{cast:[],loras:[]});
+  const setup=n=>run("director.shots=Array.from({length:"+n+"},(_,i)=>({prompt:'同一场景',frames:73,characterIds:[],...(i%2?{transition:'continue'}:{})}))");
+  const findings=()=>plain(run('analyzeDirectorContinuity(director.cast,director.shots,director.loras)'));
+  const chainWarnings=()=>findings().filter(f=>f.code==='long_continue_chain');
+  setup(4);assert.deepEqual(chainWarnings(),[]);
+  setup(5);assert.deepEqual(chainWarnings(),[{level:'warn',code:'long_continue_chain',shotIndex:4,
+    message:'同一连续组已达 5 镜，后半段容易出现主体漂移出画或画质模糊；建议在此镜借换景别切镜，并共同绑定同一场景空镜与角色造型图。',
+    action:{type:'set_transition',shotIndex:4,value:'cut'}}]);
+  setup(8);
+  const card=run('directorContinuityCard(director).node');
+  assert.equal(caption(card,'改为切镜').length,1);
+  await caption(card,'改为切镜')[0].listeners.click();
+  assert.equal(run('director.shots[4].transition'),'cut');
+  assert.deepEqual(chainWarnings(),[]);
+  setup(9);assert.deepEqual(chainWarnings().map(f=>f.shotIndex),[4,8]);
+  run("director.shots[4].prompt='镜头切至街头'");
+  assert.deepEqual(findings().filter(f=>f.shotIndex===4).map(f=>f.code),['transition_mismatch']);
+  assert.deepEqual(chainWarnings().map(f=>f.shotIndex),[8]);
+}));
+
+test('Director and both outline prompts require the same long-chain drift prevention rule',()=>{
+  const rule='防长链漂移：同一场景连续 continue 镜头一般不超过 4 镜；更长同场景剧情可在第 4–5 镜处借景别或角度变化（如中景切中近景）插入一次 cut，继续共用同一场景空镜参考图，首帧主体直接位于画面中央，避免长链后半段主体出画或画质模糊。';
+  for(const prompt of [run('DIRECTOR_SCRIPT_SYSTEM'),run('SCRIPT_OUTLINE_SYSTEM'),run('scriptExpandFromOutlinePrompt("寻宝",[],10,2,"",false,parseScriptOutline("大纲"))')])assert.ok(prompt.includes(rule));
+});
+
 test('Director and outline prompts specify each garment step and both cutaway boundaries',()=>{
   const prompts=[run('DIRECTOR_SCRIPT_SYSTEM'),run('SCRIPT_OUTLINE_SYSTEM'),run('scriptExpandFromOutlinePrompt("寻宝",[],10,2,"",false,parseScriptOutline("大纲"))')];
   for(const p of prompts)for(const rule of ['逐件写出每件外衣的完整脱卸步骤与放置去向','先脱上衣再解扣褪下长裤或裙装','严禁只演上衣脱卸而让下装在镜间凭空消失','进入空镜与从空镜切回人物镜头均须使用 transition: cut','避免 22 帧连续重叠导致人物在空镜中生硬淡入或停顿'])assert.ok(p.includes(rule),rule);
