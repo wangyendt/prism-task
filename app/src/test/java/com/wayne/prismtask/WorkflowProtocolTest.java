@@ -323,6 +323,30 @@ public class WorkflowProtocolTest {
     assertTrue(analyzeDirectorContinuity(List.of(),List.of(new DirectorShot("桌子",73,List.of()),new DirectorShot("窗户",73,List.of())),List.of()).isEmpty());
   }
 
+  @Test public void longContinueChainsWarnAtFiveAndNineAndDeduplicateCutSuggestions() {
+    List<DirectorShot> shots = new ArrayList<>();
+    for (int i = 0; i < 9; i++) shots.add(new DirectorShot("同一场景",73,List.of(),i%2==0?"":"continue"));
+    assertTrue(analyzeDirectorContinuity(List.of(),shots.subList(0,4),List.of()).isEmpty());
+    assertEquals(List.of(new ContinuityFinding("warn","long_continue_chain",4,
+        "同一连续组已达 5 镜，后半段容易出现主体漂移出画或画质模糊；建议在此镜借换景别切镜，并共同绑定同一场景空镜与角色造型图。",
+        new ContinuityAction("set_transition",4,"cut"))), analyzeDirectorContinuity(List.of(),shots.subList(0,5),List.of()));
+    List<DirectorShot> fixed = new ArrayList<>(shots.subList(0,8));
+    fixed.set(4,new DirectorShot("同一场景",73,List.of(),"cut"));
+    assertTrue(analyzeDirectorContinuity(List.of(),fixed,List.of()).isEmpty());
+    var findings = analyzeDirectorContinuity(List.of(),shots,List.of());
+    assertEquals(List.of(4,8),findings.stream().filter(f->f.code().equals("long_continue_chain")).map(ContinuityFinding::shotIndex).toList());
+    shots.set(4,new DirectorShot("镜头切至街头",73,List.of()));
+    findings = analyzeDirectorContinuity(List.of(),shots,List.of());
+    assertEquals(List.of("transition_mismatch"),findings.stream().filter(f->f.shotIndex()==4).map(ContinuityFinding::code).toList());
+    assertEquals(List.of(8),findings.stream().filter(f->f.code().equals("long_continue_chain")).map(ContinuityFinding::shotIndex).toList());
+  }
+
+  @Test public void directorAndOutlinePromptsRequireLongContinueChainDriftPrevention() {
+    String rule = "防长链漂移：同一场景连续 continue 镜头一般不超过 4 镜；更长同场景剧情可在第 4–5 镜处借景别或角度变化（如中景切中近景）插入一次 cut，继续共用同一场景空镜参考图，首帧主体直接位于画面中央，避免长链后半段主体出画或画质模糊。";
+    for (String prompt : List.of(directorScriptSystemPrompt(),scriptOutlineSystemPrompt(),
+        buildScriptFromOutlinePrompt("寻宝",List.of(),10,2,"",false,parseScriptOutline("大纲")))) assertTrue(prompt.contains(rule));
+  }
+
   @Test public void directorAndOutlinePromptsRequireCompleteGarmentStepsAndCutawayCuts() {
     for (String prompt : List.of(directorScriptSystemPrompt(),scriptOutlineSystemPrompt(),
         buildScriptFromOutlinePrompt("寻宝",List.of(),10,2,"",false,parseScriptOutline("大纲"))))
