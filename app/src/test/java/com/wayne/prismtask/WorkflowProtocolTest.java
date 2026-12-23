@@ -13,6 +13,115 @@ public class WorkflowProtocolTest {
   private final DirectorCharacter rainbow = new DirectorCharacter("dash", "Rainbow Dash", new File("dash.jpg"), "lib-dash");
   private final List<DirectorCharacter> characters = List.of(chase, rainbow);
 
+  @Test public void wardrobeVariantPromptAndReplacementMatchDesktop() {
+    assertEquals("以参考图中的「猫」为唯一主体进行图生图编辑。严格保持完全相同的脸部、身份、年龄、发型和身体比例，仅改变指定服装、配饰与状态：蓝衣。单人居中构图，干净清晰的光线，无其他人物，无文字水印。",
+        buildWardrobeVariantPrompt(" 猫 ", " 蓝衣 "));
+    DirectorCharacter blue = new DirectorCharacter("blue", "蓝衣", new File("blue.png"), null, chase.id());
+    DirectorCharacter red = new DirectorCharacter("red", "红衣", new File("red.png"), null, chase.id());
+    List<DirectorCharacter> cast = List.of(chase, rainbow, blue, red);
+    DirectorShot shot = new DirectorShot("<Picture 1> 和 <Picture 2>，<Picture 3>", 73, List.of(chase.id(), rainbow.id(), blue.id()), "cut");
+    DirectorShot replaced = replaceWardrobeVariant(cast, shot, red.id());
+    assertEquals(List.of(red.id(), rainbow.id()), replaced.characterIds());
+    assertEquals("<Picture 4> 和 <Picture 2>，<Picture 4>", replaced.prompt());
+    assertEquals(73, replaced.frames()); assertEquals("cut", replaced.transition());
+    assertEquals(List.of(chase.id(), rainbow.id(), blue.id()), shot.characterIds());
+    assertEquals("本镜参考人物：<Picture 4>。换上红衣", replaceWardrobeVariant(cast,
+        new DirectorShot("换上红衣", 73, List.of(blue.id())), red.id()).prompt());
+  }
+
+  @Test public void directorContinuityRulesMatchDesktopAndSuggestFixes() {
+    DirectorCharacter blue = new DirectorCharacter("blue", "蓝衣", new File("blue.png"), null, chase.id());
+    DirectorCharacter red = new DirectorCharacter("red", "红衣", new File("red.png"), null, chase.id());
+    List<DirectorShot> shots = List.of(new DirectorShot("室内", 73, List.of(chase.id(), blue.id(), red.id())),
+        new DirectorShot("街头", 73, List.of(red.id())), new DirectorShot("承接上镜", 73, List.of(red.id()), "cut"));
+    var findings = analyzeDirectorContinuity(List.of(chase, blue, red), shots, List.of(new MediaProtocol.LoraSelection("a", .7), new MediaProtocol.LoraSelection("b", .6)));
+    assertEquals(List.of("variant_conflict","transition_mismatch","transition_mismatch","lora_face_drift"), findings.stream().map(ContinuityFinding::code).toList());
+    assertEquals(new ContinuityAction("keep_variant", 0, "red"), findings.get(0).action());
+    assertEquals(new ContinuityAction("set_transition", 1, "cut"), findings.get(1).action());
+    assertEquals(new ContinuityAction("set_transition", 2, "continue"), findings.get(2).action());
+    assertEquals(-1, findings.get(3).shotIndex());
+    assertEquals("variant_conflict", analyzeDirectorContinuity(List.of(blue, red),
+        List.of(new DirectorShot("同场景", 73, List.of(blue.id(), red.id()))), List.of()).get(0).code());
+    assertEquals("wardrobe_no_variant", analyzeDirectorContinuity(List.of(chase), List.of(new DirectorShot("脱下外套", 73, List.of(chase.id()))), List.of()).get(0).code());
+    assertEquals("lora_face_drift", analyzeDirectorContinuity(List.of(chase), List.of(), List.of(new MediaProtocol.LoraSelection("a", .91))).get(0).code());
+    assertTrue(analyzeDirectorContinuity(List.of(chase), List.of(new DirectorShot("室内", 73, List.of(chase.id()))), List.of(new MediaProtocol.LoraSelection("a", .9), new MediaProtocol.LoraSelection("b", .3))).isEmpty());
+    assertEquals("transition_mismatch", analyzeDirectorContinuity(List.of(), List.of(new DirectorShot("室内", 73, List.of()), new DirectorShot("片刻后", 73, List.of())), List.of()).get(0).code());
+  }
+
+  @Test public void directorShotTestOnlySendsSelectedCastAndNoTransition() throws Exception {
+    var shot = new DirectorShot("<Picture 2>走近", 124, List.of(rainbow.id()), "cut");
+    JSONObject job = buildDirectorShotTestJob(characters, List.of(new DirectorShot("第一镜", 73, List.of(chase.id())), shot),
+        1, 832, 480, 42L, "h3_eros", List.of(new MediaProtocol.LoraSelection("test.safetensors", .6)));
+    assertEquals("h3md_ref_eros", job.getString("profile"));
+    assertEquals(42, job.getLong("seed")); assertEquals(832, job.getInt("width")); assertEquals(480, job.getInt("height"));
+    assertEquals(1, job.getJSONArray("characters").length()); assertEquals(rainbow.id(), job.getJSONArray("characters").getJSONObject(0).getString("id"));
+    assertEquals(1, job.getJSONArray("shots").length());
+    JSONObject only = job.getJSONArray("shots").getJSONObject(0);
+    assertEquals("<Picture 1>走近", only.getString("prompt")); assertFalse(only.has("transition"));
+    assertEquals(124, only.getInt("frames")); assertEquals(rainbow.id(), only.getJSONArray("images").getString(0));
+    assertEquals(.6, job.getJSONArray("loras").getJSONObject(0).getDouble("strength"), 0);
+    assertEquals("cut", shot.transition());
+  }
+
+  @Test public void crossCutTimeOfDayDriftAndAppendFixMatchDesktop() {
+    String anchor = "窗外保持漆黑夜色与湿润街灯，延续同一夜晚时段。";
+    List<DirectorShot> shots = new ArrayList<>(List.of(new DirectorShot("雨夜街头", 73, List.of()),
+        new DirectorShot("人物走近", 73, List.of()), new DirectorShot("室内房间，", 124, List.of(), "cut")));
+    var findings = analyzeDirectorContinuity(List.of(), shots, List.of()).stream().filter(f -> f.code().equals("time_of_day_drift")).toList();
+    assertEquals(List.of(new ContinuityFinding("warn", "time_of_day_drift", 2,
+        "切镜未明确延续前段时段（如「夜晚/雨夜」），跨组并行渲染容易出现室内窗外变白天等天色穿帮。",
+        new ContinuityAction("append_time_anchor", 2, anchor))), findings);
+    DirectorShot old = shots.get(2);
+    String fixed = appendDirectorTimeAnchor(old.prompt(), findings.get(0).action().value());
+    assertEquals("室内房间。\n" + anchor, fixed);
+    assertEquals(fixed, appendDirectorTimeAnchor(fixed, anchor));
+    shots.set(2, new DirectorShot(fixed, old.frames(), old.characterIds(), old.transition()));
+    assertTrue(analyzeDirectorContinuity(List.of(), shots, List.of()).isEmpty());
+    String[][] cases = {{"雨夜","窗外漆黑夜色",""},{"夜晚","白天的房间","夜晚"},{"雨夜","次日进入房间",""},
+        {"夜晚","第二天早晨",""},{"黄昏","咖啡馆","黄昏"},{"白天","室内房间","白天"}};
+    for (String[] fixture : cases) {
+      var results = analyzeDirectorContinuity(List.of(), List.of(new DirectorShot(fixture[0], 73, List.of()),
+          new DirectorShot(fixture[1], 73, List.of(), "cut")), List.of()).stream().filter(f -> f.code().equals("time_of_day_drift")).toList();
+      assertEquals(fixture[2].isEmpty() ? 0 : 1, results.size());
+      if (!fixture[2].isEmpty()) assertTrue(results.get(0).action().value().contains(fixture[2]));
+    }
+    shots.set(2, new DirectorShot("白天的房间", 124, List.of(), "cut"));
+    assertEquals(1, analyzeDirectorContinuity(List.of(), shots, List.of()).size());
+    shots.set(2, new DirectorShot(appendDirectorTimeAnchor("白天的房间", anchor), 124, List.of(), "cut"));
+    assertTrue(analyzeDirectorContinuity(List.of(), shots, List.of()).isEmpty());
+    shots.set(2, new DirectorShot("次日进入房间", 124, List.of(), "cut"));
+    shots.add(new DirectorShot("咖啡馆", 73, List.of(), "cut"));
+    assertTrue(analyzeDirectorContinuity(List.of(), shots, List.of()).isEmpty());
+  }
+
+  @Test public void directorAndOutlinePromptsRequirePositiveVisualPromptingAndUniversalContinuity() {
+    for (String prompt : List.of(directorScriptSystemPrompt(), scriptOutlineSystemPrompt(),
+        buildScriptFromOutlinePrompt("寻宝", List.of(), 10, 2, "", false, parseScriptOutline("大纲"))))
+      for (String rule : List.of("正向视觉表达（禁用否定词）", "每镜画面 shot.prompt 严禁", "领口敞开清爽",
+          "环境因果与可观察物理细节", "可观察的物理表现与交互反馈", "风吹发丝衣摆", "自然环境声",
+          "同一空间锁定建筑结构、门窗方位、家具摆位、主光方向/色温", "跨 cut 切镜重述时段与窗外天色",
+          "首句即正向锁定新空间的整体色调、光线明暗、背景布局与窗外天色", "避免纯色人物参考图把新镜首帧拉灰",
+          "无人空镜（scene）与阶段造型（wardrobe）", "一坐一站或有明显身高差的多人镜头",
+          "站立角色头顶留足空间、不切头", "真实相对尺度与放置位置", "避免尺度突变"))
+        assertTrue(rule, prompt.contains(rule));
+  }
+
+  @Test public void negativeVisualPromptPitfallIsAnAdvisoryAndPreservesTimeAnchorAction() {
+    String message = "画面描述含否定/反向词，建议改写为正向可见特征（如「领口敞开清爽」），避免激活错误先验。";
+    for (String prompt : List.of("绝非白天", "不要出现灰色背景", "不能出现多余人物", "别出现围巾", "不要围巾", "没有围巾")) {
+      DirectorShot shot = new DirectorShot(prompt, 73, List.of());
+      assertEquals(List.of(new ContinuityFinding("info", "negative_prompt_pitfall", 0, message, null)),
+          analyzeDirectorContinuity(List.of(), List.of(shot), List.of()));
+      assertEquals(prompt, shot.prompt());
+    }
+    assertTrue(analyzeDirectorContinuity(List.of(), List.of(new DirectorShot("领口敞开清爽，漆黑午夜窗玻璃映出暖黄吊灯", 73, List.of())), List.of()).isEmpty());
+    var findings = analyzeDirectorContinuity(List.of(), List.of(new DirectorShot("雨夜街头", 73, List.of()),
+        new DirectorShot("不要出现灰色背景", 73, List.of(), "cut")), List.of());
+    assertEquals(List.of("time_of_day_drift", "negative_prompt_pitfall"), findings.stream().map(ContinuityFinding::code).toList());
+    assertEquals("窗外保持漆黑夜色与湿润街灯，延续同一夜晚时段。", findings.get(0).action().value());
+    assertNull(findings.get(1).action());
+  }
+
   @Test public void scriptAssetImagePromptsRemovePortraitClausesAndPictureReferences() {
     String scene = "空镜场景摄影，画面中完全无人、无人物、无动物（empty scene, no people, no person, no characters）：";
     String sceneEnd = "。清晰环境实景，无人物入画，无文字水印。";
@@ -116,13 +225,134 @@ public class WorkflowProtocolTest {
         assertTrue(plan.size() >= 1 && plan.size() <= 120);
         if (count > 0) assertEquals(count, plan.size());
         assertTrue(MediaProtocol.validDirectorFrames(plan.stream().mapToInt(Integer::intValue).toArray()));
-        int total = plan.stream().mapToInt(Integer::intValue).sum();
+        int total = plan.stream().mapToInt(Integer::intValue).sum() - 22 * (plan.size() - 1);
         int best = Integer.MAX_VALUE;
         for (int k = count == 0 ? 1 : count; k <= (count == 0 ? 120 : count); k++)
-          for (int n = 0; n <= 12*k && 39*k+17*n <= 14400; n++) best = Math.min(best, Math.abs(sec*24-39*k-17*n));
+          for (int n = 0; n <= 12*k && 39*k+17*n <= 14400; n++) best = Math.min(best, Math.abs(sec*24-39*k-17*n+22*(k-1)));
         assertEquals(best, Math.abs(sec*24-total));
       }
     }
+  }
+
+  @Test public void longPlansTargetNetDurationWith175FrameRawPacing() {
+    for (int sec : new int[]{60,180}) {
+      List<Integer> plan = planShotFrames(sec, 0), expected = new ArrayList<>();
+      expected.add(192);
+      if (sec == 60) expected.add(192);
+      expected.addAll(Collections.nCopies(sec == 60 ? 7 : 27, 175));
+      assertEquals(expected, plan);
+      int raw = plan.stream().mapToInt(Integer::intValue).sum();
+      assertTrue(raw <= 14400);
+      assertEquals(sec, (raw - 22 * (plan.size() - 1)) / 24d, 3);
+      assertEquals(plan, planShotFrames(sec, plan.size()));
+    }
+  }
+
+  @Test public void redundantTagNamesAreRemovedWithoutChangingDialogue() {
+    List<DirectorCharacter> cast = List.of(new DirectorCharacter("x","林夏",null,null),
+        new DirectorCharacter("z","周远",null,null),new DirectorCharacter("a","Al",null,null));
+    assertEquals("<Picture 1> 走下台阶", bindDirectorPrompt("<Picture 1> 林夏走下台阶",cast,List.of("x")));
+    assertEquals("<Picture 1>的围巾，林夏抬头", bindDirectorPrompt("<Picture 1>林夏的围巾，林夏抬头",cast,List.of("x")));
+    assertEquals("<Picture 1>", bindDirectorPrompt("<Picture 1> 林夏",cast,List.of("x")));
+    assertEquals("<Picture 1> 说「林夏，等你好久了」，<Picture 2>走近",
+        bindDirectorPrompt("<Picture 2> 周远说「林夏，等你好久了」，<Picture 1>林夏走近",cast,List.of("z","x")));
+    assertEquals("本镜参考人物：<Picture 1>。「林夏，等你好久了」", bindDirectorPrompt("「林夏，等你好久了」",cast,List.of("x")));
+    assertEquals("<Picture 1>说「<Picture 1> 林夏」；“林夏”", bindDirectorPrompt("<Picture 1>说「<Picture 1> 林夏」；“林夏”",cast,List.of("x")));
+    assertEquals("<Picture 1> Aladdin turns, then <Picture 1> walks", bindDirectorPrompt("<Picture 3> Aladdin turns, then <Picture 3> AL walks",cast,List.of("a")));
+  }
+
+  @Test public void directorPromptGuidesDialogueForwardMotionAndWardrobeOwnership() {
+    List<String> prompts = List.of(directorScriptSystemPrompt(), scriptOutlineSystemPrompt(),
+        buildScriptFromOutlinePrompt("寻宝",List.of(),10,2,"",false,parseScriptOutline("大纲")));
+    List<String> dialogue = List.of("原生对白与声景","每 4 秒约 8–15 字","安静无对白，仅自然环境声","直接写 <Picture k> 接动作",
+        "不要紧跟重复拼写角色中文名","人物朝向与前进方向矢量","镜头同步平稳后退跟拍","相邻 continue 镜头保持一致行进方向");
+    List<String> assets = List.of("type 为 wardrobe 专指已有角色在剧情换装","单独静物衣物/围巾标为 prop 而非 wardrobe",
+        "assets.shots 仅填写实际需要该资产的镜头号","左侧角色身后椅背","右侧角色椅背","跨镜不互换左右");
+    for (String prompt : prompts) {
+      for (String rule : dialogue) assertTrue(rule,prompt.contains(rule));
+      for (String rule : assets) assertTrue(rule,prompt.contains(rule));
+    }
+    String context = buildDirectorScriptPrompt("寻宝",List.of(),60,0,"");
+    for (String rule : assets) assertTrue(rule,context.contains(rule));
+    assertTrue(context.contains("非首镜 continue 每次扣除 22 帧计算，cut 不扣帧"));
+  }
+
+  @Test public void indoorOutdoorExitCuesSuggestCutOnlyWhenNeeded() {
+    for (String cue : List.of("推门而出","走出","步出","回到室外","走上街头")) {
+      DirectorShot first = new DirectorShot("咖啡馆",73,List.of());
+      var findings = analyzeDirectorContinuity(List.of(),List.of(first,new DirectorShot(cue,73,List.of(),"continue")),List.of());
+      assertEquals(1,findings.size());
+      assertEquals("transition_mismatch",findings.get(0).code());
+      assertEquals(new ContinuityAction("set_transition",1,"cut"),findings.get(0).action());
+      assertTrue(analyzeDirectorContinuity(List.of(),List.of(first,new DirectorShot(cue,73,List.of(),"cut")),List.of()).isEmpty());
+    }
+  }
+
+  private List<ContinuityFinding> garmentGaps(String... prompts) {
+    return analyzeDirectorContinuity(List.of(),Arrays.stream(prompts).map(p->new DirectorShot(p,73,List.of())).toList(),List.of())
+        .stream().filter(f->f.code().equals("garment_step_gap")).toList();
+  }
+
+  @Test public void lowerGarmentRemovalStepGapWarnsOnceUntilNewOuterwear() {
+    assertEquals(List.of(new ContinuityFinding("warn","garment_step_gap",1,
+        "前镜仍穿着下装，但中间未交代脱下裤/裙的步骤即过渡到内层衣物，容易导致下装凭空消失，建议补写下装脱卸步骤。",null)),
+        garmentGaps("身穿长裤和衬衫，脱下衬衫置于椅背","黑色蕾丝内裤","环境空镜，长裤放在椅背","黑色蕾丝内裤，长裤放在椅背"));
+    assertTrue(garmentGaps("身穿长裤和衬衫，脱下衬衫，褪下长裤","黑色蕾丝内裤").isEmpty());
+    assertTrue(garmentGaps("身穿长裤和衬衫，脱下衬衫","褪下长裤置于椅背，黑色蕾丝内裤").isEmpty());
+    assertTrue(garmentGaps("身穿长裙","长裙滑落置于椅背","平角内裤").isEmpty());
+    assertEquals(1,garmentGaps("穿着长裤并把衬衫脱下","黑色蕾丝内裤").size());
+    assertEquals(List.of(1,4),garmentGaps("长裤","内裤","内裤，长裤放在椅背","换上西裤","三角内裤").stream().map(ContinuityFinding::shotIndex).toList());
+  }
+
+  @Test public void cutawayEnterAndReturnSuggestCutWithoutPingPong() {
+    List<DirectorCharacter> cast = List.of(chase);
+    DirectorShot first = new DirectorShot("人物坐在椅上",73,List.of(chase.id()));
+    DirectorShot empty = new DirectorShot("特写空镜：玻璃水珠，无人物入画",73,List.of(),"continue");
+    DirectorShot back = new DirectorShot("承接上镜空镜氛围，人物起身",73,List.of(chase.id()),"continue");
+    var findings = analyzeDirectorContinuity(cast,List.of(first,empty,back),List.of());
+    assertEquals(List.of(new ContinuityAction("set_transition",1,"cut"),new ContinuityAction("set_transition",2,"cut")),
+        findings.stream().map(ContinuityFinding::action).toList());
+    assertEquals("空镜与人物镜头切换建议使用切镜，避免 22 帧连续重叠导致人物生硬淡入或停顿。",findings.get(1).message());
+    DirectorShot fixedEmpty = new DirectorShot(empty.prompt(),73,List.of(),"cut");
+    DirectorShot fixedBack = new DirectorShot(back.prompt(),73,List.of(chase.id()),"cut");
+    assertEquals(List.of(2),analyzeDirectorContinuity(cast,List.of(first,fixedEmpty,back),List.of()).stream().map(ContinuityFinding::shotIndex).toList());
+    assertTrue(analyzeDirectorContinuity(cast,List.of(first,fixedEmpty,fixedBack),List.of()).isEmpty());
+    assertFalse(isCutawayShot(back,cast));
+    assertTrue(isCutawayShot(new DirectorShot("玻璃水珠",73,List.of()),cast));
+    assertTrue(isCutawayShot(new DirectorShot("场景空镜",73,List.of()),List.of()));
+    assertTrue(analyzeDirectorContinuity(List.of(),List.of(new DirectorShot("桌子",73,List.of()),new DirectorShot("窗户",73,List.of())),List.of()).isEmpty());
+  }
+
+  @Test public void directorAndOutlinePromptsRequireCompleteGarmentStepsAndCutawayCuts() {
+    for (String prompt : List.of(directorScriptSystemPrompt(),scriptOutlineSystemPrompt(),
+        buildScriptFromOutlinePrompt("寻宝",List.of(),10,2,"",false,parseScriptOutline("大纲"))))
+      for (String rule : List.of("逐件写出每件外衣的完整脱卸步骤与放置去向","先脱上衣再解扣褪下长裤或裙装","严禁只演上衣脱卸而让下装在镜间凭空消失",
+          "进入空镜与从空镜切回人物镜头均须使用 transition: cut","避免 22 帧连续重叠导致人物在空镜中生硬淡入或停顿"))
+        assertTrue(rule,prompt.contains(rule));
+  }
+
+  @Test public void localWardrobeCutbackTrialMatchesDesktopFindings() throws Exception {
+    Path fixture = Path.of("outputs","wardrobe-cutback-trial","script_parsed.json");
+    if (!Files.isRegularFile(fixture)) fixture = Path.of("..").resolve(fixture);
+    org.junit.Assume.assumeTrue("Optional local trial fixture",Files.isRegularFile(fixture));
+    byte[] before = Files.readAllBytes(fixture);
+    JSONArray raw = new JSONObject(new String(before, java.nio.charset.StandardCharsets.UTF_8)).getJSONArray("shots");
+    List<DirectorShot> shots = new ArrayList<>();
+    Set<String> castIds = new LinkedHashSet<>();
+    for (int i = 0; i < raw.length(); i++) {
+      JSONObject item = raw.getJSONObject(i);
+      JSONArray ids = item.getJSONArray("characterIds");
+      List<String> active = new ArrayList<>();
+      for (int j = 0; j < ids.length(); j++) active.add(ids.getString(j));
+      castIds.addAll(active);
+      shots.add(new DirectorShot(item.getString("prompt"),item.getInt("frames"),active,item.optString("transition")));
+    }
+    List<DirectorCharacter> cast = castIds.stream().map(id->new DirectorCharacter(id,id,null,null)).toList();
+    var findings = analyzeDirectorContinuity(cast,shots,List.of());
+    assertEquals(List.of(1),findings.stream().filter(f->f.code().equals("garment_step_gap")).map(ContinuityFinding::shotIndex).toList());
+    assertTrue(findings.stream().anyMatch(f->f.code().equals("transition_mismatch")
+        && new ContinuityAction("set_transition",3,"cut").equals(f.action())));
+    assertArrayEquals(before,Files.readAllBytes(fixture));
   }
 
   @Test public void tenMinuteDirectorUsesLongShotsAndFullBudget() throws Exception {

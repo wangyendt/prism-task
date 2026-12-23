@@ -9,7 +9,13 @@ import org.json.*;
 public final class WorkflowProtocol {
   private WorkflowProtocol() {}
   public static final int MAX_DIRECTOR_SHOTS = 120, MAX_DIRECTOR_FRAMES = 14400, MAX_DIRECTOR_SECONDS = 600;
-  public record DirectorCharacter(String id, String name, File image, String libraryId) {}
+  public record DirectorCharacter(String id, String name, File image, String libraryId, String baseCharacterId) {
+    public DirectorCharacter(String id, String name, File image, String libraryId) {
+      this(id, name, image, libraryId, null);
+    }
+  }
+  public record ContinuityAction(String type, int shotIndex, String value) {}
+  public record ContinuityFinding(String level, String code, int shotIndex, String message, ContinuityAction action) {}
   public record DirectorShot(String prompt, int frames, List<String> characterIds, String transition) {
     public DirectorShot(String prompt, int frames, List<String> characterIds) {
       this(prompt, frames, characterIds, "");
@@ -21,6 +27,138 @@ public final class WorkflowProtocol {
   }
   public record ScriptAsset(String name, String type, String prompt, List<Integer> shots) {
     public ScriptAsset { shots = List.copyOf(shots); }
+  }
+  public static String buildWardrobeVariantPrompt(String baseName, String variantDescription) {
+    return "以参考图中的「" + (baseName == null ? "" : baseName.trim()) + "」为唯一主体进行图生图编辑。严格保持完全相同的脸部、身份、年龄、发型和身体比例，仅改变指定服装、配饰与状态：" +
+        (variantDescription == null ? "" : variantDescription.trim()) + "。单人居中构图，干净清晰的光线，无其他人物，无文字水印。";
+  }
+  private static boolean variant(DirectorCharacter c) {
+    return c.baseCharacterId() != null && !c.baseCharacterId().isEmpty();
+  }
+  private static String wardrobeRoot(DirectorCharacter c) {
+    return variant(c) ? c.baseCharacterId() : c.id();
+  }
+  public static DirectorShot replaceWardrobeVariant(List<DirectorCharacter> cast, DirectorShot shot, String variantId) {
+    DirectorCharacter chosen = cast.stream().filter(c -> c.id().equals(variantId)).findFirst().orElse(null);
+    if (chosen == null) return shot;
+    Set<String> family = new HashSet<>();
+    for (DirectorCharacter c : cast) if (wardrobeRoot(c).equals(wardrobeRoot(chosen))) family.add(c.id());
+    List<String> ids = new ArrayList<>();
+    boolean inserted = false;
+    for (String id : shot.characterIds()) {
+      if (!family.contains(id)) ids.add(id);
+      else if (!inserted) { ids.add(variantId); inserted = true; }
+    }
+    if (!inserted) ids.add(variantId);
+    String tag = pictureTag(cast.indexOf(chosen) + 1);
+    Matcher matcher = PICTURE.matcher(shot.prompt());
+    StringBuffer prompt = new StringBuffer();
+    while (matcher.find()) {
+      String replacement = matcher.group();
+      try {
+        int index = Integer.parseInt(matcher.group(1)) - 1;
+        if (index >= 0 && index < cast.size() && family.contains(cast.get(index).id())) replacement = tag;
+      } catch (NumberFormatException ignored) {}
+      matcher.appendReplacement(prompt, Matcher.quoteReplacement(replacement));
+    }
+    matcher.appendTail(prompt);
+    String text = prompt.toString();
+    if (!text.contains(tag)) text = "本镜参考人物：" + tag + "。" + text;
+    return new DirectorShot(text, shot.frames(), ids, shot.transition());
+  }
+  private static String continuityLocation(String p) {
+    boolean outdoor = Pattern.compile("室外|门外|街头").matcher(p).find();
+    boolean indoor = Pattern.compile("室内|咖啡馆|房间|宾馆").matcher(p).find();
+    return outdoor == indoor ? "" : outdoor ? "out" : "in";
+  }
+  private static String directorTimePeriod(String prompt) {
+    Matcher matches = Pattern.compile("(夜晚|雨夜|深夜|黑夜|夜景|夜色|午夜|晚间|夜幕)|(黄昏|傍晚|日落|夕阳)|(清晨|早晨|上午|正午|中午|白天|日光|晴天|烈日)").matcher(prompt);
+    String period = "";
+    while (matches.find()) period = matches.group(1) != null ? "night" : matches.group(2) != null ? "dusk" : "day";
+    return period;
+  }
+  public static String appendDirectorTimeAnchor(String prompt, String anchor) {
+    String text = Objects.toString(prompt, "").trim();
+    if (anchor == null || anchor.isEmpty() || text.contains(anchor)) return text;
+    String cleaned = text.replaceAll("[，、,；;：:]+$", "").trim();
+    return cleaned.isEmpty() ? anchor : cleaned + (Pattern.compile("[。！？.!?]$").matcher(cleaned).find() ? "" : "。") + "\n" + anchor;
+  }
+  private static String[] directorTimeAnchor(String period) {
+    return switch (period) {
+      case "night" -> new String[]{"夜晚/雨夜", "窗外保持漆黑夜色与湿润街灯，延续同一夜晚时段。", "室内窗外变白天"};
+      case "dusk" -> new String[]{"黄昏/傍晚", "窗外保持黄昏暮色与夕阳余光，延续同一傍晚时段。", "室内窗外骤亮或骤暗"};
+      default -> new String[]{"白天/日光", "窗外保持自然日光与白天天色，延续同一白天时段。", "室内窗外变黑夜"};
+    };
+  }
+  public static boolean isCutawayShot(DirectorShot shot, List<DirectorCharacter> cast) {
+    String prompt = Objects.toString(shot.prompt(), "");
+    // Previous-shot atmosphere is not a description of an empty current shot.
+    if (!shot.characterIds().isEmpty())
+      prompt = prompt.replaceAll("(?:承接|紧接|延续|接续)上镜\\s*(?:的\\s*)?(?:特写|环境|场景)?空镜(?:氛围)?", "");
+    return Pattern.compile("(?:特写|环境|场景)?空镜|无人物入画").matcher(prompt).find()
+        || !cast.isEmpty() && shot.characterIds().isEmpty();
+  }
+  public static List<ContinuityFinding> analyzeDirectorContinuity(List<DirectorCharacter> cast,
+      List<DirectorShot> shots, List<MediaProtocol.LoraSelection> loras) {
+    List<ContinuityFinding> findings = new ArrayList<>();
+    boolean variants = cast.stream().anyMatch(WorkflowProtocol::variant), imageBacked = cast.stream().anyMatch(c -> c.image() != null);
+    String establishedTime = "";
+    boolean pendingLowerWear = false;
+    for (int i = 0; i < shots.size(); i++) {
+      DirectorShot shot = shots.get(i);
+      Map<String,List<DirectorCharacter>> groups = new LinkedHashMap<>();
+      for (DirectorCharacter c : cast) if (shot.characterIds().contains(c.id()))
+        groups.computeIfAbsent(wardrobeRoot(c), k -> new ArrayList<>()).add(c);
+      for (List<DirectorCharacter> group : groups.values()) if (group.size() > 1) {
+        DirectorCharacter latest = null;
+        for (DirectorCharacter c : group) if (variant(c)) latest = c;
+        if (latest != null) findings.add(new ContinuityFinding("warn", "variant_conflict", i,
+            "同一角色绑定了多个造型，建议仅保留「" + latest.name() + "」。", new ContinuityAction("keep_variant", i, latest.id())));
+      }
+      String p = Objects.toString(shot.prompt(), ""), previous = i > 0 ? continuityLocation(Objects.toString(shots.get(i-1).prompt(), "")) : "", current = continuityLocation(p);
+      boolean cutawayChange = i > 0 && isCutawayShot(shots.get(i-1), cast) != isCutawayShot(shot, cast);
+      if (cutawayChange && !"cut".equals(shot.transition()))
+        findings.add(new ContinuityFinding("warn", "transition_mismatch", i, "空镜与人物镜头切换建议使用切镜，避免 22 帧连续重叠导致人物生硬淡入或停顿。", new ContinuityAction("set_transition", i, "cut")));
+      else if (i > 0 && !"cut".equals(shot.transition()) && (Pattern.compile("切到|镜头切至|片刻后|随后在|来到|进入|推门而出|走出|步出|回到室外|走上街头").matcher(p).find() ||
+          !previous.isEmpty() && !current.isEmpty() && !previous.equals(current)))
+        findings.add(new ContinuityFinding("warn", "transition_mismatch", i, "描述可能包含场景或时间跳跃，建议切镜。", new ContinuityAction("set_transition", i, "cut")));
+      else if (i > 0 && "cut".equals(shot.transition()) && !cutawayChange && Pattern.compile("^\\s*(承接上镜|紧接上镜|延续上镜)").matcher(p).find())
+        findings.add(new ContinuityFinding("warn", "transition_mismatch", i, "描述明确承接上镜，建议连续。", new ContinuityAction("set_transition", i, "continue")));
+      String period = directorTimePeriod(p);
+      boolean timeSkip = Pattern.compile("次日|第二天|翌晨|天亮后|天黑后|到了晚上|入夜后").matcher(p).find();
+      if (i > 0 && "cut".equals(shot.transition()) && !establishedTime.isEmpty() && !timeSkip && !period.equals(establishedTime)) {
+        String[] anchor = directorTimeAnchor(establishedTime);
+        findings.add(new ContinuityFinding("warn", "time_of_day_drift", i, "切镜未明确延续前段时段（如「" + anchor[0] +
+            "」），跨组并行渲染容易出现" + anchor[2] + "等天色穿帮。", new ContinuityAction("append_time_anchor", i, anchor[1])));
+      } else if (timeSkip || !period.isEmpty()) establishedTime = period;
+      if (Pattern.compile("绝非|不要|不能出现|别出现|没有").matcher(p).find())
+        findings.add(new ContinuityFinding("info", "negative_prompt_pitfall", i, "画面描述含否定/反向词，建议改写为正向可见特征（如「领口敞开清爽」），避免激活错误先验。", null));
+      if (imageBacked && !variants && Pattern.compile("脱下|脱去|取下|摘下|换上|解开外套|只剩").matcher(p).find())
+        findings.add(new ContinuityFinding("info", "wardrobe_no_variant", i, "检测到服装状态变化，可使用「派生造型」固定变化后的外观。", null));
+      // Do not mistake a separate shirt-removal clause for removal of pants.
+      boolean removedLower = Pattern.compile("(?:脱下|脱去|褪下|脱掉|换下|解开|拉下)(?:(?![，、。；,.!！?？：:\\r\\n]|衬衫|上衣|外套|夹克|围巾).){0,8}(?:裤|裙)|(?:裤|裙)(?:(?![，、。；,.!！?？：:\\r\\n]|衬衫|上衣|外套|夹克|围巾).){0,8}(?:滑落|褪下|脱下|脱去|脱掉)").matcher(p).find();
+      boolean outerLower = Pattern.compile("长裤|牛仔裤|休闲裤|西裤|短裤|长裙|短裙|半身裙|连衣裙").matcher(p).find();
+      boolean innerLower = Pattern.compile("内裤|平角内裤|三角内裤|蕾丝内裤|只剩内衣|两件套内衣").matcher(p).find();
+      if (removedLower) pendingLowerWear = false;
+      if (i > 0 && pendingLowerWear && innerLower) {
+        findings.add(new ContinuityFinding("warn", "garment_step_gap", i, "前镜仍穿着下装，但中间未交代脱下裤/裙的步骤即过渡到内层衣物，容易导致下装凭空消失，建议补写下装脱卸步骤。", null));
+        pendingLowerWear = false;
+      }
+      // Discarded lowerwear mentioned alongside underwear is not a new worn state.
+      if (outerLower && !removedLower && !innerLower && !isCutawayShot(shot, cast)) pendingLowerWear = true;
+    }
+    if (!cast.isEmpty() && loras != null && (loras.stream().mapToDouble(MediaProtocol.LoraSelection::strength).sum() > 1.2 || loras.stream().anyMatch(l -> l.strength() > 0.9)))
+      findings.add(new ContinuityFinding("warn", "lora_face_drift", -1, "LoRA 权重可能引起脸部漂移，建议「试拍此镜」或将单个 LoRA 权重降至 0.4–0.8。", null));
+    return List.copyOf(findings);
+  }
+  public static JSONObject buildDirectorShotTestJob(List<DirectorCharacter> cast, List<DirectorShot> shots, int index,
+      int width, int height, Long seed, String videoModel, List<MediaProtocol.LoraSelection> loras) throws JSONException {
+    if (index < 0 || index >= shots.size()) throw new IllegalArgumentException("镜头无效");
+    DirectorShot s = shots.get(index);
+    List<DirectorCharacter> active = activeCast(cast, s.characterIds());
+    if (active.size() != new HashSet<>(s.characterIds()).size()) throw new IllegalArgumentException("镜头包含未添加的角色");
+    return buildDirectorJob(active, List.of(new DirectorShot(remapPictures(s.prompt(), cast, active), s.frames(), s.characterIds())),
+        width, height, seed, videoModel, loras);
   }
   /** Turn a script's narrative asset description into a standalone image prompt. */
   public static String buildScriptAssetImagePrompt(String type, String prompt) {
@@ -78,6 +216,17 @@ public final class WorkflowProtocol {
       · 构图安全：默认使用建立空间的全景、中远景或中景，主体头部和身体合理完整入画，保留头部空间（headroom）；仅在叙事需要时少量使用特写，避免连续极端局部特写、切头或主体被画面边缘截断。
       · 居中构图与防边缘漂移：单人主体或核心角色默认位于画面中央区域；道具、台灯、家具仅为次要背景元素，不得占据半幅画面或把主体挤到左右边缘。连续镜头中摄像机轻柔横摇或平移跟随主体，保持主体居中、完整头部与充足头部空间，不切头、不在画面边缘裁切主体。
       · 精确服装延续：每次换装或脱下衣物必须逐步呈现并实际完成，外衣、裙装不得在镜头之间无故消失，交代脱下衣物的去向。换装完成或处于内层衣物/内衣状态后，直到下一次有依据且完整呈现的换装，每一后续镜头必须逐件明确重述准确的颜色、面料/材质和衣物款式，并保持外衣去向一致；例如成人角色剧情已明确的服装状态可写为「身穿黑色蕾丝胸罩与配套黑色蕾丝内裤，外衣与裙装已脱下置于身侧」，不得缩写成「仅余内衣」或省略服装细节。不凭空增加换装或脱衣情节，儿童故事保持安全适龄。
+      · 涉及上下身多件外衣换装或脱卸（如衬衫与长裤/裙装）时，须逐件写出每件外衣的完整脱卸步骤与放置去向（先脱上衣再解扣褪下长裤或裙装），严禁只演上衣脱卸而让下装在镜间凭空消失。
+      · 插入无人空镜（环境或静物特写）时，进入空镜与从空镜切回人物镜头均须使用 transition: cut，避免 22 帧连续重叠导致人物在空镜中生硬淡入或停顿。
+      · 原生对白与声景：凡包含人物交谈/说话的镜头，必须用引号「…」写出简短自然、贴合当前画面与秒数预算的中文台词并标明说话人（每 4 秒约 8–15 字），禁止只写「两人交谈/边喝边聊」而不给具体台词；无需说话的镜头明确写「安静无对白，仅自然环境声（如雨声、脚步声、室内轻柔环境音）」。
+      · 已用 <Picture k> 指代角色时，直接写 <Picture k> 接动作，不要紧跟重复拼写角色中文名（如写「<Picture 1> 走下台阶」而非「<Picture 1> 林夏走下台阶」），避免原生音频误把角色名当台词反复念出。
+      · 行走与运动方向锁定：凡涉及行走、奔跑或移动镜头，必须显式锁定人物朝向与前进方向矢量（如「面向画面右侧自然迈步向前行走」「背对镜头沿街道向前走去」「正面迎向镜头缓步向前走近，镜头同步平稳后退跟拍」），相邻 continue 镜头保持一致行进方向，禁止在单镜内混写互相矛盾的移动方向，步态自然朝前迈步。
+      · 资产语义：assets 中 type 为 wardrobe 专指已有角色在剧情换装、脱外衣或摘下醒目配饰后的新阶段人物造型（供同脸图生图派生，如「林夏·室内无围巾」「周远·室内脱夹克白内搭」），单独静物衣物/围巾标为 prop 而非 wardrobe；assets.shots 仅填写实际需要该资产的镜头号（如雨停收伞后的镜头不绑定撑开的雨伞）。
+      · 空间左右归属：脱下的外衣、围巾、随身物品须写清左右归属与具体落点（如「左侧角色身后椅背」「右侧角色椅背」），跨镜不互换左右。
+      · 正向视觉表达（禁用否定词）：每镜画面 shot.prompt 严禁使用「不要XX」「绝非XX」「没有XX」等否定/反向词，避免扩散模型激活错误先验；一律用正向可见视觉特征定义目标状态，例如「领口敞开清爽」「漆黑午夜窗玻璃映出暖黄吊灯」，而非「不要围巾」「绝非白天」。
+      · 环境因果与可观察物理细节：凡与剧情、道具或情绪相关的天气、风雪雨雾、冷暖光影、空间材质与环境声景，写明可观察的物理表现与交互反馈，例如逆光斜落雨丝、伞面水花、地面反光涟漪、风吹发丝衣摆、玻璃水珠、自然环境声，使人物持用道具和动作的因果在画面上成立。
+      · 跨镜环境与切镜首帧锚定：同一空间锁定建筑结构、门窗方位、家具摆位、主光方向/色温与窗外时段天色。跨 cut 切镜重述时段与窗外天色；每次切入新场景或跨时段时，首句即正向锁定新空间的整体色调、光线明暗、背景布局与窗外天色（如窗外漆黑夜色与街灯），避免纯色人物参考图把新镜首帧拉灰；真正时间跳跃须明示新时段。优先在 assets 中建议对切镜连续性最关键的无人空镜（scene）与阶段造型（wardrobe）参考图。
+      · 构图安全与道具尺度一致：一坐一站或有明显身高差的多人镜头优先使用中远景或全景，明确站立角色头顶留足空间、不切头，画面 prompt 用完整入画等正向描述；跨镜延续的随身道具与衣物须写明真实相对尺度与放置位置（如手持物相对手掌、身体的尺寸），避免尺度突变或凭空变化。
       只输出严格的单一 JSON 对象（title、bible、assets、shots、notes），不得输出 Markdown、代码围栏或正文之外的解释。
       """.stripTrailing();
   public static String directorScriptSystemPrompt() { return DIRECTOR_SCRIPT_SYSTEM; }
@@ -109,6 +258,17 @@ public final class WorkflowProtocol {
       · 构图安全：默认使用建立空间的全景、中远景或中景，主体头部和身体合理完整入画，保留头部空间（headroom）；仅在叙事需要时少量使用特写，避免连续极端局部特写、切头或主体被画面边缘截断。
       · 居中构图与防边缘漂移：单人主体或核心角色默认位于画面中央区域；道具、台灯、家具仅为次要背景元素，不得占据半幅画面或把主体挤到左右边缘。连续镜头中摄像机轻柔横摇或平移跟随主体，保持主体居中、完整头部与充足头部空间，不切头、不在画面边缘裁切主体。
       · 精确服装延续：每次换装或脱下衣物必须逐步呈现并实际完成，外衣、裙装不得在镜头之间无故消失，交代脱下衣物的去向。换装完成或处于内层衣物/内衣状态后，直到下一次有依据且完整呈现的换装，每一后续镜头必须逐件明确重述准确的颜色、面料/材质和衣物款式，并保持外衣去向一致；例如成人角色剧情已明确的服装状态可写为「身穿黑色蕾丝胸罩与配套黑色蕾丝内裤，外衣与裙装已脱下置于身侧」，不得缩写成「仅余内衣」或省略服装细节。不凭空增加换装或脱衣情节，儿童故事保持安全适龄。
+      · 涉及上下身多件外衣换装或脱卸（如衬衫与长裤/裙装）时，须逐件写出每件外衣的完整脱卸步骤与放置去向（先脱上衣再解扣褪下长裤或裙装），严禁只演上衣脱卸而让下装在镜间凭空消失。
+      · 插入无人空镜（环境或静物特写）时，进入空镜与从空镜切回人物镜头均须使用 transition: cut，避免 22 帧连续重叠导致人物在空镜中生硬淡入或停顿。
+      · 原生对白与声景：凡包含人物交谈/说话的镜头，必须用引号「…」写出简短自然、贴合当前画面与秒数预算的中文台词并标明说话人（每 4 秒约 8–15 字），禁止只写「两人交谈/边喝边聊」而不给具体台词；无需说话的镜头明确写「安静无对白，仅自然环境声（如雨声、脚步声、室内轻柔环境音）」。
+      · 已用 <Picture k> 指代角色时，直接写 <Picture k> 接动作，不要紧跟重复拼写角色中文名（如写「<Picture 1> 走下台阶」而非「<Picture 1> 林夏走下台阶」），避免原生音频误把角色名当台词反复念出。
+      · 行走与运动方向锁定：凡涉及行走、奔跑或移动镜头，必须显式锁定人物朝向与前进方向矢量（如「面向画面右侧自然迈步向前行走」「背对镜头沿街道向前走去」「正面迎向镜头缓步向前走近，镜头同步平稳后退跟拍」），相邻 continue 镜头保持一致行进方向，禁止在单镜内混写互相矛盾的移动方向，步态自然朝前迈步。
+      · 资产语义：assets 中 type 为 wardrobe 专指已有角色在剧情换装、脱外衣或摘下醒目配饰后的新阶段人物造型（供同脸图生图派生，如「林夏·室内无围巾」「周远·室内脱夹克白内搭」），单独静物衣物/围巾标为 prop 而非 wardrobe；assets.shots 仅填写实际需要该资产的镜头号（如雨停收伞后的镜头不绑定撑开的雨伞）。
+      · 空间左右归属：脱下的外衣、围巾、随身物品须写清左右归属与具体落点（如「左侧角色身后椅背」「右侧角色椅背」），跨镜不互换左右。
+      · 正向视觉表达（禁用否定词）：每镜画面 shot.prompt 严禁使用「不要XX」「绝非XX」「没有XX」等否定/反向词，避免扩散模型激活错误先验；一律用正向可见视觉特征定义目标状态，例如「领口敞开清爽」「漆黑午夜窗玻璃映出暖黄吊灯」，而非「不要围巾」「绝非白天」。
+      · 环境因果与可观察物理细节：凡与剧情、道具或情绪相关的天气、风雪雨雾、冷暖光影、空间材质与环境声景，写明可观察的物理表现与交互反馈，例如逆光斜落雨丝、伞面水花、地面反光涟漪、风吹发丝衣摆、玻璃水珠、自然环境声，使人物持用道具和动作的因果在画面上成立。
+      · 跨镜环境与切镜首帧锚定：同一空间锁定建筑结构、门窗方位、家具摆位、主光方向/色温与窗外时段天色。跨 cut 切镜重述时段与窗外天色；每次切入新场景或跨时段时，首句即正向锁定新空间的整体色调、光线明暗、背景布局与窗外天色（如窗外漆黑夜色与街灯），避免纯色人物参考图把新镜首帧拉灰；真正时间跳跃须明示新时段。优先在 assets 中建议对切镜连续性最关键的无人空镜（scene）与阶段造型（wardrobe）参考图。
+      · 构图安全与道具尺度一致：一坐一站或有明显身高差的多人镜头优先使用中远景或全景，明确站立角色头顶留足空间、不切头，画面 prompt 用完整入画等正向描述；跨镜延续的随身道具与衣物须写明真实相对尺度与放置位置（如手持物相对手掌、身体的尺寸），避免尺度突变或凭空变化。
       只输出严格单一 JSON 对象（title、bible、assets、acts），无 Markdown、无额外解释。
       """.stripTrailing();
   public static String scriptOutlineSystemPrompt() { return SCRIPT_OUTLINE_SYSTEM; }
@@ -170,19 +330,20 @@ public final class WorkflowProtocol {
     return 39 + 17 * (int)Math.round((Math.max(39, Math.min(243, frames)) - 39) / 17d);
   }
 
-  /** For a fixed shot count, every achievable total is 39*k + 17*n.
-   * Auto mode balances duration accuracy and shot length (roughly four seconds for short clips, ten for long stories). */
+  /** For a fixed shot count, net frames are 39*k + 17*n - 22*(k-1).
+   * Auto mode balances net duration accuracy and raw shot length (96/175 frames). */
   public static List<Integer> planShotFrames(int targetDurationSec, int requestedShots) {
     long target = Math.max(39L, Math.min(MAX_DIRECTOR_FRAMES, 24L * Math.max(5, Math.min(MAX_DIRECTOR_SECONDS, targetDurationSec))));
-    int preferred = Math.max(1, Math.min(MAX_DIRECTOR_SHOTS, (int)Math.round(target / (targetDurationSec > 30 ? 230d : 96d))));
+    int preferred = Math.max(1, Math.min(MAX_DIRECTOR_SHOTS, (int)Math.round((target - 22) / (targetDurationSec > 30 ? 175d - 22 : 96d - 22))));
     int first = requestedShots <= 0 ? 1 : Math.max(1, Math.min(MAX_DIRECTOR_SHOTS, requestedShots));
     int last = requestedShots <= 0 ? MAX_DIRECTOR_SHOTS : first;
     int count = first, steps = 0;
     long error = Long.MAX_VALUE;
     for (int k = first; k <= last; k++) {
-      int n = (int)Math.round((target - 39L * k) / 17d);
+      long overlap = 22L * (k - 1);
+      int n = (int)Math.round((target + overlap - 39L * k) / 17d);
       n = Math.max(0, Math.min(Math.min(12 * k, (MAX_DIRECTOR_FRAMES - 39 * k) / 17), n));
-      long delta = Math.abs(target - (39L * k + 17L * n)) + (targetDurationSec > 30 ? 2L * Math.abs(k - preferred) : 0);
+      long delta = Math.abs(target - (39L * k + 17L * n - overlap)) + (targetDurationSec > 30 ? 2L * Math.abs(k - preferred) : 0);
       if (delta < error || delta == error && Math.abs(k - preferred) < Math.abs(count - preferred)) {
         count = k; steps = n; error = delta;
       }
@@ -240,7 +401,7 @@ public final class WorkflowProtocol {
     }
     out.append("\n目标 ").append(seconds).append(" 秒，24fps；使用 ").append(plan.size())
         .append(" 个镜头，逐镜帧数 ").append(new JSONArray(plan))
-        .append("。仅使用 5+17n 的帧数（39..243），1..120 镜，总帧数 <= 14400。")
+        .append("。逐镜帧数为原始帧预算，净时长按非首镜 continue 每次扣除 22 帧计算，cut 不扣帧。仅使用 5+17n 的帧数（39..243），1..120 镜，总帧数 <= 14400。")
         .append("\n逐镜时长预算：");
     for (int i = 0; i < plan.size(); i++) {
       if (i != 0) out.append("；");
@@ -251,7 +412,7 @@ public final class WorkflowProtocol {
         .append(characters.isEmpty() ? "无参考角色，不要虚构参考图。"
             : "最终必须在每镜 shot.prompt 正文里直接用上方全局编号 <Picture k> 指代已有参考角色，不能只写角色名；characters 只填本镜所用参考角色的名称。若附有参考图片，按图片名称中的编号核对身份和外观。若创意中的角色名与参考角色槽位名称略有出入，以该槽位的 <Picture k> 为唯一规范身份，characters 使用槽位名称，不混用两个名字。")
         .append("\n可建议至多 ").append(Math.max(0, 8 - characters.size()))
-        .append(" 张补充资产，assets 每项含 type（scene/prop/wardrobe）、name、prompt（独立可绘制描述）、shots（适用镜头序号数组，1 起算）；未加入的资产仅用自然语言描述，不得预先写成 <Picture k>。assets 中 type 为 scene 的 prompt 只描述空镜环境（空间、布局、材质、光线），prop 只描述独立静物（形状、颜色、材质），不写使用者、手或人与物品互动。两类资产 prompt 严禁出现「人物」「角色」「背景虚化」「适合人物居中」或 <Picture k>，不得包含面向人的构图；场景必须完全无人、无动物，道具必须独立展示。").toString();
+        .append(" 张补充资产，assets 每项含 type（scene/prop/wardrobe）、name、prompt（独立可绘制描述）、shots（适用镜头序号数组，1 起算）；未加入的资产仅用自然语言描述，不得预先写成 <Picture k>。资产语义：assets 中 type 为 wardrobe 专指已有角色在剧情换装、脱外衣或摘下醒目配饰后的新阶段人物造型（供同脸图生图派生，如「林夏·室内无围巾」「周远·室内脱夹克白内搭」），单独静物衣物/围巾标为 prop 而非 wardrobe；assets.shots 仅填写实际需要该资产的镜头号（如雨停收伞后的镜头不绑定撑开的雨伞）。空间左右归属：脱下的外衣、围巾、随身物品须写清左右归属与具体落点（如「左侧角色身后椅背」「右侧角色椅背」），跨镜不互换左右。assets 中 type 为 scene 的 prompt 只描述空镜环境（空间、布局、材质、光线），prop 只描述独立静物（形状、颜色、材质），不写使用者、手或人与物品互动。两类资产 prompt 严禁出现「人物」「角色」「背景虚化」「适合人物居中」或 <Picture k>，不得包含面向人的构图；场景必须完全无人、无动物，道具必须独立展示。").toString();
   }
   static String scriptPrompt(String instruction, String premise, List<DirectorCharacter> characters,
       int seconds, int count, String style) {
@@ -283,7 +444,7 @@ public final class WorkflowProtocol {
   public static String buildScriptFromOutlinePrompt(String premise, List<DirectorCharacter> characters,
       int seconds, int count, String style, boolean kids, Map<String,String> descriptions, ScriptOutline outline) {
     return scriptPrompt(scriptInstruction(kids), premise, characters, seconds, count, style, descriptions)
-        + "\n阶段 2：以下是阶段 1 的全局圣经、资产与分幕大纲。保留核心故事、锁定的 bible 和 assets，按原帧数预算逐镜展开；不要另起炉灶、漏镜或改变锁定的连续性状态。同场景连续镜头使用 transition: continue，仅真正场景或时间跳跃使用 cut；每个 continue 镜头开头明确状态延续：精确承接上镜结束时的服装、配饰、身体姿势/位置及道具状态。主动审查并重写大纲中的重复节拍、无依据的空间回退，去重并补齐遗漏的服装与物理过渡步骤；不得脱去用户要求保留的衣物。按目标时长与创意体量自适应扩写或压缩，确保每镜有具体的新视觉推进，不复用相同句子或静态动作/情绪循环。默认全景、中远景或中景，保留头部空间，少量有目的地使用特写，避免切头和连续极端局部特写。居中构图与防边缘漂移：单人主体或核心角色默认位于画面中央区域；道具、台灯、家具仅为次要背景元素，不得占据半幅画面或把主体挤到左右边缘。连续镜头中摄像机轻柔横摇或平移跟随主体，保持主体居中、完整头部与充足头部空间，不切头、不在画面边缘裁切主体。精确服装延续：每次换装或脱下衣物必须逐步呈现并实际完成，外衣、裙装不得在镜头之间无故消失，交代脱下衣物的去向。换装完成或处于内层衣物/内衣状态后，直到下一次有依据且完整呈现的换装，每一后续镜头必须逐件明确重述准确的颜色、面料/材质和衣物款式，并保持外衣去向一致；例如成人角色剧情已明确的服装状态可写为「身穿黑色蕾丝胸罩与配套黑色蕾丝内裤，外衣与裙装已脱下置于身侧」，不得缩写成「仅余内衣」或省略服装细节。不凭空增加换装或脱衣情节，儿童故事保持安全适龄。最终仍只输出剧本 JSON（不是 acts 大纲）。\n"
+        + "\n阶段 2：以下是阶段 1 的全局圣经、资产与分幕大纲。保留核心故事、锁定的 bible 和 assets，按原帧数预算逐镜展开；不要另起炉灶、漏镜或改变锁定的连续性状态。同场景连续镜头使用 transition: continue，仅真正场景或时间跳跃使用 cut；每个 continue 镜头开头明确状态延续：精确承接上镜结束时的服装、配饰、身体姿势/位置及道具状态。主动审查并重写大纲中的重复节拍、无依据的空间回退，去重并补齐遗漏的服装与物理过渡步骤；不得脱去用户要求保留的衣物。按目标时长与创意体量自适应扩写或压缩，确保每镜有具体的新视觉推进，不复用相同句子或静态动作/情绪循环。默认全景、中远景或中景，保留头部空间，少量有目的地使用特写，避免切头和连续极端局部特写。居中构图与防边缘漂移：单人主体或核心角色默认位于画面中央区域；道具、台灯、家具仅为次要背景元素，不得占据半幅画面或把主体挤到左右边缘。连续镜头中摄像机轻柔横摇或平移跟随主体，保持主体居中、完整头部与充足头部空间，不切头、不在画面边缘裁切主体。精确服装延续：每次换装或脱下衣物必须逐步呈现并实际完成，外衣、裙装不得在镜头之间无故消失，交代脱下衣物的去向。换装完成或处于内层衣物/内衣状态后，直到下一次有依据且完整呈现的换装，每一后续镜头必须逐件明确重述准确的颜色、面料/材质和衣物款式，并保持外衣去向一致；例如成人角色剧情已明确的服装状态可写为「身穿黑色蕾丝胸罩与配套黑色蕾丝内裤，外衣与裙装已脱下置于身侧」，不得缩写成「仅余内衣」或省略服装细节。不凭空增加换装或脱衣情节，儿童故事保持安全适龄。正向视觉表达（禁用否定词）：每镜画面 shot.prompt 严禁使用「不要XX」「绝非XX」「没有XX」等否定/反向词，避免扩散模型激活错误先验；一律用正向可见视觉特征定义目标状态，例如「领口敞开清爽」「漆黑午夜窗玻璃映出暖黄吊灯」，而非「不要围巾」「绝非白天」。环境因果与可观察物理细节：凡与剧情、道具或情绪相关的天气、风雪雨雾、冷暖光影、空间材质与环境声景，写明可观察的物理表现与交互反馈，例如逆光斜落雨丝、伞面水花、地面反光涟漪、风吹发丝衣摆、玻璃水珠、自然环境声，使人物持用道具和动作的因果在画面上成立。跨镜环境与切镜首帧锚定：同一空间锁定建筑结构、门窗方位、家具摆位、主光方向/色温与窗外时段天色。跨 cut 切镜重述时段与窗外天色；每次切入新场景或跨时段时，首句即正向锁定新空间的整体色调、光线明暗、背景布局与窗外天色（如窗外漆黑夜色与街灯），避免纯色人物参考图把新镜首帧拉灰；真正时间跳跃须明示新时段。优先在 assets 中建议对切镜连续性最关键的无人空镜（scene）与阶段造型（wardrobe）参考图。构图安全与道具尺度一致：一坐一站或有明显身高差的多人镜头优先使用中远景或全景，明确站立角色头顶留足空间、不切头，画面 prompt 用完整入画等正向描述；跨镜延续的随身道具与衣物须写明真实相对尺度与放置位置（如手持物相对手掌、身体的尺寸），避免尺度突变或凭空变化。原生对白与声景：凡包含人物交谈/说话的镜头，必须用引号「…」写出简短自然、贴合当前画面与秒数预算的中文台词并标明说话人（每 4 秒约 8–15 字），禁止只写「两人交谈/边喝边聊」而不给具体台词；无需说话的镜头明确写「安静无对白，仅自然环境声（如雨声、脚步声、室内轻柔环境音）」。已用 <Picture k> 指代角色时，直接写 <Picture k> 接动作，不要紧跟重复拼写角色中文名（如写「<Picture 1> 走下台阶」而非「<Picture 1> 林夏走下台阶」），避免原生音频误把角色名当台词反复念出。行走与运动方向锁定：凡涉及行走、奔跑或移动镜头，必须显式锁定人物朝向与前进方向矢量（如「面向画面右侧自然迈步向前行走」「背对镜头沿街道向前走去」「正面迎向镜头缓步向前走近，镜头同步平稳后退跟拍」），相邻 continue 镜头保持一致行进方向，禁止在单镜内混写互相矛盾的移动方向，步态自然朝前迈步。资产语义：assets 中 type 为 wardrobe 专指已有角色在剧情换装、脱外衣或摘下醒目配饰后的新阶段人物造型（供同脸图生图派生，如「林夏·室内无围巾」「周远·室内脱夹克白内搭」），单独静物衣物/围巾标为 prop 而非 wardrobe；assets.shots 仅填写实际需要该资产的镜头号（如雨停收伞后的镜头不绑定撑开的雨伞）。空间左右归属：脱下的外衣、围巾、随身物品须写清左右归属与具体落点（如「左侧角色身后椅背」「右侧角色椅背」），跨镜不互换左右。涉及上下身多件外衣换装或脱卸（如衬衫与长裤/裙装）时，须逐件写出每件外衣的完整脱卸步骤与放置去向（先脱上衣再解扣褪下长裤或裙装），严禁只演上衣脱卸而让下装在镜间凭空消失。插入无人空镜（环境或静物特写）时，进入空镜与从空镜切回人物镜头均须使用 transition: cut，避免 22 帧连续重叠导致人物在空镜中生硬淡入或停顿。最终仍只输出剧本 JSON（不是 acts 大纲）。\n"
         + (outline == null ? "" : outline.structured() ? outline.planJson() : outline.raw());
   }
 
@@ -472,22 +633,41 @@ public final class WorkflowProtocol {
     return false;
   }
 
+  private static final Pattern DIALOGUE = Pattern.compile("「[^」]*(?:」|$)|『[^』]*(?:』|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|\"(?:\\\\.|[^\"\\\\])*(?:\"|$)|(?<![A-Za-z0-9])'(?:\\\\.|[^'\\\\])*(?:'|$)");
+  private static String mapOutsideDialogue(String prompt, java.util.function.UnaryOperator<String> fn) {
+    Matcher quotes = DIALOGUE.matcher(prompt);
+    StringBuilder out = new StringBuilder();
+    int start = 0;
+    while (quotes.find()) {
+      out.append(fn.apply(prompt.substring(start, quotes.start()))).append(quotes.group());
+      start = quotes.end();
+    }
+    return out.append(fn.apply(prompt.substring(start))).toString();
+  }
+  private static boolean hasUnquotedPicture(String prompt, int k) {
+    boolean[] found = {false};
+    mapOutsideDialogue(prompt, part -> { found[0] |= part.contains(pictureTag(k)); return part; });
+    return found[0];
+  }
+
   private static String bindNames(String prompt, List<DirectorCharacter> cast, List<String> ids) {
     for (int i = 0; i < cast.size(); i++) {
       DirectorCharacter c = cast.get(i);
       String tag = pictureTag(i + 1);
-      if (!ids.contains(c.id()) || prompt.contains(tag)) continue;
+      if (!ids.contains(c.id()) || hasUnquotedPicture(prompt, i + 1)) continue;
       Pattern pattern = namePattern(c.name());
       if (pattern == null) continue;
       // Only replace prose, never parts of existing Picture markers.
-      Matcher pictures = PICTURE.matcher(prompt);
-      StringBuilder out = new StringBuilder();
-      int start = 0;
-      while (pictures.find()) {
-        out.append(pattern.matcher(prompt.substring(start, pictures.start())).replaceAll(tag)).append(pictures.group());
-        start = pictures.end();
-      }
-      prompt = out.append(pattern.matcher(prompt.substring(start)).replaceAll(tag)).toString();
+      prompt = mapOutsideDialogue(prompt, part -> {
+        Matcher pictures = PICTURE.matcher(part);
+        StringBuilder out = new StringBuilder();
+        int start = 0;
+        while (pictures.find()) {
+          out.append(pattern.matcher(part.substring(start, pictures.start())).replaceAll(tag)).append(pictures.group());
+          start = pictures.end();
+        }
+        return out.append(pattern.matcher(part.substring(start)).replaceAll(tag)).toString();
+      });
     }
     return prompt;
   }
@@ -504,9 +684,25 @@ public final class WorkflowProtocol {
   public static String bindDirectorPrompt(String prompt, List<DirectorCharacter> cast, List<String> shotCharacterIds) {
     if (cast.isEmpty() || shotCharacterIds.isEmpty()) return prompt;
     List<DirectorCharacter> active = activeCast(cast, shotCharacterIds);
-    prompt = bindNames(remapPictures(prompt, cast, active), active, active.stream().map(DirectorCharacter::id).toList());
+    prompt = bindNames(mapOutsideDialogue(prompt, part -> remapPictures(part, cast, active)), active, active.stream().map(DirectorCharacter::id).toList());
+    prompt = mapOutsideDialogue(prompt, part -> {
+      for (int i = 0; i < active.size(); i++) {
+        Pattern name = namePattern(active.get(i).name());
+        if (name == null) continue;
+        Matcher redundant = Pattern.compile("(" + Pattern.quote(pictureTag(i + 1)) + ")([ \\t]*)" + name.pattern(), name.flags()).matcher(part);
+        StringBuffer out = new StringBuffer();
+        while (redundant.find()) {
+          String next = redundant.end() < part.length() ? part.substring(redundant.end(), redundant.end() + 1) : "";
+          String space = !next.isEmpty() && !next.matches("[\\s，。！？、：；,.!?:;]") ? redundant.group(2) : "";
+          redundant.appendReplacement(out, Matcher.quoteReplacement(redundant.group(1) + space));
+        }
+        redundant.appendTail(out);
+        part = out.toString();
+      }
+      return part;
+    });
     List<String> missing = new ArrayList<>();
-    for (int i = 0; i < active.size(); i++) if (!prompt.contains(pictureTag(i + 1))) missing.add(pictureTag(i + 1));
+    for (int i = 0; i < active.size(); i++) if (!hasUnquotedPicture(prompt, i + 1)) missing.add(pictureTag(i + 1));
     return missing.isEmpty() ? prompt : "本镜参考人物：" + String.join("、", missing) + "。" + prompt;
   }
 

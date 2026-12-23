@@ -97,7 +97,7 @@ public class WorkflowHistoryTest {
     s.text.codex.model = "known"; s.text.codex.manual = true; s.text.codex.effort = "high";
     s.text.maxTokens = 4096; s.text.thinking = true;
     s.characters.add(new DirectorCharacter("hero", "Landiy", lib, "lib"));
-    s.characters.add(new DirectorCharacter("friend", "Manping", custom, null));
+    s.characters.add(new DirectorCharacter("friend", "Manping", custom, null, "hero"));
     s.descriptions.put("friend", "description");
     WorkflowHistory.Snapshot snapshot = WorkflowHistory.script(s);
     assertEquals(Set.of("cast1"), snapshot.files().keySet());
@@ -118,6 +118,7 @@ public class WorkflowHistoryTest {
     assertEquals(lib, s.characters.get(0).image());
     File restoredImage = s.characters.get(1).image();
     assertDetached(custom, restoredImage);
+    assertEquals("hero", s.characters.get(1).baseCharacterId());
     assertEquals("description", s.descriptions.get("friend")); assertEquals("Velvet Tides", s.parsed.title());
     assertEquals(List.of("hero", "friend"), s.parsed.shots().get(0).characterIds());
     assertEquals(j.result.optString("text"), s.raw); assertEquals(s.characters, s.generatedCharacters);

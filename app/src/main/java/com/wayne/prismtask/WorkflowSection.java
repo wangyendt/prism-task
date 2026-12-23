@@ -470,14 +470,14 @@ final class WorkflowSection {
       gap(c);
       ui.edit(c, UiKit.safe(character.name()), "角色名称", false, v -> {
         DirectorCharacter current = characters.get(index);
-        characters.set(index, new DirectorCharacter(current.id(), v, current.image(), current.libraryId()));
+        characters.set(index, new DirectorCharacter(current.id(), v, current.image(), current.libraryId(), current.baseCharacterId()));
         onNameChange.run();
       });
       if (editImage) btn(c, "替换图片", () -> imageSource(file -> {
         int current = indexOf(characters, character.id());
         if (current >= 0) {
           DirectorCharacter old = characters.get(current);
-          characters.set(current, new DirectorCharacter(old.id(), old.name(), file, null));
+          characters.set(current, new DirectorCharacter(old.id(), old.name(), file, null, old.baseCharacterId()));
         }
         refresh();
       }));
@@ -743,7 +743,7 @@ final class WorkflowSection {
     for (int i = 0; i < draft.size(); i++) {
       DirectorCharacter old = draft.get(i);
       for (DirectorCharacter ref : refs) if (Objects.equals(old.libraryId(), ref.id()) || old.id().startsWith("legacy-cast-") && old.name().equalsIgnoreCase(ref.name())) {
-        draft.set(i, new DirectorCharacter(old.id(), old.name(), ref.image(), ref.id()));
+        draft.set(i, new DirectorCharacter(old.id(), old.name(), ref.image(), ref.id(), old.baseCharacterId()));
         break;
       }
     }
@@ -1137,7 +1137,7 @@ final class WorkflowSection {
         storyChoice(cast, k, ch.id(), ch.name(), ch.image());
         btn(cast, "补充 / 替换参考图", () -> imageSource(file -> {
           int index = indexOf(k.temporary, ch.id());
-          if (index >= 0) { k.temporary.set(index, new DirectorCharacter(ch.id(), ch.name(), file, null)); k.clearShots(); }
+          if (index >= 0) { k.temporary.set(index, new DirectorCharacter(ch.id(), ch.name(), file, null, ch.baseCharacterId())); k.clearShots(); }
           refresh();
         }));
       }

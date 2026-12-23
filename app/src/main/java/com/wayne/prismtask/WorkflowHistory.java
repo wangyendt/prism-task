@@ -45,6 +45,7 @@ final class WorkflowHistory {
     for (int i = 0; i < chars.size(); i++) {
       DirectorCharacter c = chars.get(i);
       JSONObject item = new JSONObject().put("id", c.id()).put("name", c.name()).put("libraryId", c.libraryId());
+      if (c.baseCharacterId() != null && !c.baseCharacterId().isEmpty()) item.put("baseCharacterId", c.baseCharacterId());
       if (director) item.put("slot", "ref" + i);
       else if (c.image() != null && (c.libraryId() == null || c.image().getName().startsWith("reference-"))) {
         String slot = "cast" + i;
@@ -240,7 +241,7 @@ final class WorkflowHistory {
           image = staged.draftReferences().get(object(object(retry, "draftReferences"), extra.optString("draftSlot")).optString("filename"));
       }
       if (id.isBlank()) id = "cast-" + result.size();
-      result.add(new DirectorCharacter(id, name, image, libId));
+      result.add(new DirectorCharacter(id, name, image, libId, extra.optString("baseCharacterId", null)));
     }
     return result;
   }
