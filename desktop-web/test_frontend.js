@@ -176,6 +176,18 @@ test('H3 plans always meet the frame lattice and budget',()=>{
   }
 });
 
+test('60s and 180s plans target net duration with snappier 175-frame raw pacing',()=>{
+  const fixtures=[[60,[192,192,...Array(7).fill(175)]],[180,[192,...Array(27).fill(175)]]];
+  for(const [seconds,expected] of fixtures){
+    const frames=Array.from(run('planFrames('+seconds+')')),raw=frames.reduce((a,b)=>a+b,0);
+    assert.deepEqual(frames,expected);
+    assert.ok(Math.abs((raw-22*(frames.length-1))/24-seconds)<=3);
+    assert.ok(raw<=14400);
+    const fixed=Array.from(run('planFrames('+seconds+','+frames.length+')'));
+    assert.deepEqual(fixed,frames);
+  }
+});
+
 test('script parser handles fenced JSON, role names and plain-text scenes',()=>{
   const raw='前言\n```json\n{"title":"森林","shots":[{"prompt":"小鹿跑过森林","frames":243,"characters":["小鹿"]},{"prompt":"森林","frames":243},{"prompt":"<Picture 1>","frames":243}]}\n```';
   const result=run('parseScript('+JSON.stringify(raw)+',[{id:"deer",name:"小鹿"}],20)');
@@ -206,6 +218,18 @@ test('director binding remaps once in active order, binds literal names and guar
   assert.equal(parsed.shots[0].prompt,'<Picture 2> walks');
   assert.equal(bind(parsed.shots[0].prompt,['m']),'<Picture 1> walks');
   assert.match(run(`scriptPrompt('story',${JSON.stringify(cast)},10)`),/"prompt":"中景：<Picture 1> 和 <Picture 2>/);
+});
+
+test('director binding removes redundant own-tag names but preserves dialogue and other prose',()=>{
+  const cast=[{id:'x',name:'林夏'},{id:'z',name:'周远'},{id:'a',name:'Al'}];
+  const bind=(prompt,ids=['x'])=>run('bindDirectorPrompt('+JSON.stringify(prompt)+','+JSON.stringify(cast)+','+JSON.stringify(ids)+')');
+  assert.equal(bind('<Picture 1> 林夏走下台阶'),'<Picture 1> 走下台阶');
+  assert.equal(bind('<Picture 1>林夏的围巾，林夏抬头'),'<Picture 1>的围巾，林夏抬头');
+  assert.equal(bind('<Picture 1> 林夏'),'<Picture 1>');
+  assert.equal(bind('<Picture 2> 周远说「林夏，等你好久了」，<Picture 1>林夏走近',['z','x']),'<Picture 1> 说「林夏，等你好久了」，<Picture 2>走近');
+  assert.equal(bind('「林夏，等你好久了」'),'本镜参考人物：<Picture 1>。「林夏，等你好久了」');
+  assert.equal(bind('<Picture 1>说「<Picture 1> 林夏」；“林夏”'),'<Picture 1>说「<Picture 1> 林夏」；“林夏”');
+  assert.equal(bind('<Picture 3> Aladdin turns, then <Picture 3> AL walks',['a']),'<Picture 1> Aladdin turns, then <Picture 1> walks');
 });
 
 test('character prompt uses visual description for Codex and keeps names for local or empty appearance',()=>{
@@ -2024,7 +2048,7 @@ async function withPhaseHarness(callback){
     };
     await callback({calls,prepared,configure,respond:fn=>{respond=fn;}});
   }finally{
-    context.phaseOld=old;run("api=phaseOld.api;pollAll=phaseOld.poll;imagePrepared=phaseOld.prepare;state=phaseOld.state;page=phaseOld.page;workflowTab=phaseOld.tab;Object.assign(script,phaseOld.script);Object.assign(kids,phaseOld.kids);Object.assign(director,phaseOld.director);Object.assign(assetImageSettings,phaseOld.assetSettings);scriptRuns.clear();assetRun=null;closeDialog()");
+    context.phaseOld=old;run("api=phaseOld.api;pollAll=phaseOld.poll;imagePrepared=phaseOld.prepare;state=phaseOld.state;page=phaseOld.page;workflowTab=phaseOld.tab;Object.assign(script,phaseOld.script);Object.assign(kids,phaseOld.kids);Object.assign(director,phaseOld.director);Object.assign(assetImageSettings,phaseOld.assetSettings);scriptRuns.clear();assetRuns.clear();closeDialog()");
     context.FileReader=old.reader;context.window.scrollTo=old.scroll;
   }
 }
@@ -2095,7 +2119,7 @@ test('shot editor toggle stays in the header, flips both ways and leaves other s
   const headers=()=>cls(byId('workspace'),'shot-header');
   assert.equal(headers().length,2);
   const toggle=i=>findClass(headers()[i],'shot-transition');
-  assert.deepEqual(headers()[0].children.map(n=>n.textContent),['镜头 1','首镜','↑','↓','删除']);
+  assert.deepEqual(headers()[0].children.map(n=>n.textContent),['镜头 1','首镜','↑','↓','删除','试拍此镜']);
   assert.equal(toggle(0).disabled,true);
   assert.equal(toggle(0).title,'首镜无衔接');
   assert.equal(toggle(1).textContent,'切镜');
@@ -2113,6 +2137,200 @@ test('shot editor toggle stays in the header, flips both ways and leaves other s
     {prompt:'Second',frames:124,characterIds:[],transition:'cut'}]);
   assert.equal(run('script.shots[0].transition'),undefined);
 }));
+
+test('wardrobe derivation uses image edit, retains family identity and replaces only target shots',()=>withPhaseHarness(async({calls,configure,respond})=>{
+  configure('script');
+  run("script.shots=[{prompt:'<Picture 1>室内',frames:73,characterIds:['cat']},{prompt:'<Picture 1>换上蓝衣',frames:73,characterIds:['cat']}]");
+  const prompt=run('buildWardrobeVariantPrompt(" 猫 "," 蓝衣 ")');
+  assert.equal(prompt,'以参考图中的「猫」为唯一主体进行图生图编辑。严格保持完全相同的脸部、身份、年龄、发型和身体比例，仅改变指定服装、配饰与状态：蓝衣。单人居中构图，干净清晰的光线，无其他人物，无文字水印。');
+  assert.equal(caption(run('castPicker(script)'),'派生造型').length,1);
+  respond(()=>({status:'completed',artifacts:[{kind:'image',url:'/media/artifacts/variant.png',filename:'variant.png'}]}));
+  await run("generateWardrobeVariant(script,script.cast[0],{name:'蓝衣猫',description:'蓝衣',engine:'media',profile:preferredWardrobeProfile(),shots:'2'})");
+  const first=calls.at(-1).body;
+  assert.equal(first.job.capability,'image_to_image');assert.equal(first.job.profile,'qwen');assert.equal(first.job.prompt,prompt);assert.ok(first.files.image);
+  assert.equal(run('script.cast[1].baseCharacterId'),'cat');
+  assert.deepEqual(plain(run('script.shots.map(s=>s.characterIds)')),[['cat'],[run('script.cast[1].id')]]);
+  assert.equal(run('script.shots[1].prompt'),'<Picture 2>换上蓝衣');
+  assert.match(run('castPicker(script)').text(),/同脸造型 · <Picture 1>/);
+  await run("generateWardrobeVariant(script,script.cast[1],{name:'红衣猫',description:'红衣',engine:'codex',model:'known',shots:'2'})");
+  assert.equal(calls.at(-1).body.mode,'image');assert.equal(calls.at(-1).body.images.length,1);
+  assert.equal(run('script.cast[2].baseCharacterId'),'cat');
+  assert.equal(run('script.shots[1].prompt'),'<Picture 3>换上蓝衣');
+  assert.equal(run("replaceWardrobeVariant(script.cast,{prompt:'换上红衣',frames:73,characterIds:[script.cast[1].id]},script.cast[2].id).prompt"),'本镜参考人物：<Picture 3>。换上红衣');
+  assert.equal((await run('textWorkflowDraft(script)')).workflowDraft.cast[2].baseCharacterId,'cat');
+  await assert.rejects(run("generateWardrobeVariant(script,script.cast[0],{name:'错',description:'错',engine:'media',profile:'qwen',shots:'9'})"),/镜头编号/);
+}));
+
+test('wardrobe script assets select a base and replace sibling outfits; explicit fallback is text-to-image',()=>withPhaseHarness(async({calls,configure,respond})=>{
+  configure('script');
+  run("script.cast.push({...script.cast[0],id:'old',name:'旧造型',baseCharacterId:'cat'});script.shots=[{prompt:'<Picture 1>与<Picture 2>切换',frames:73,characterIds:['cat','old']}];script.assets=[{type:'wardrobe',name:'新造型',prompt:'红衣',shots:[1]},{type:'wardrobe',name:'摆件造型',prompt:'蓝衣',shots:[1],baseCharacterId:''}]");
+  assert.equal(run('wardrobeAssetBase(script.assets[0],script.cast)'),'cat');
+  assert.match(run('scriptMetadata(script,true)').text(),/同脸参考角色/);
+  respond(()=>({status:'completed',artifacts:[{kind:'image',url:'/media/artifacts/variant.png',filename:'variant.png'}]}));
+  run("assetImageSettings.engine='media'");
+  await run('generateScriptAsset(script.assets[0])');
+  assert.equal(calls.at(-1).body.job.capability,'image_to_image');assert.ok(calls.at(-1).body.files.image);
+  assert.equal(run('script.cast[2].baseCharacterId'),'cat');
+  assert.deepEqual(plain(run('script.shots[0].characterIds')),[run('script.cast[2].id')]);
+  assert.equal(run('script.shots[0].prompt'),'<Picture 3>与<Picture 3>切换');
+  await run('generateScriptAsset(script.assets[1])');
+  assert.equal(calls.at(-1).body.job.capability,'text_to_image');assert.equal(run('script.cast[3].baseCharacterId'),undefined);
+}));
+
+test('Director quick test sends only active shot and refs, no transition or upscale; bible and family survive history',()=>withPhaseHarness(async({calls,configure,respond})=>{
+  configure('script');
+  run("script.cast.push({...script.cast[0],id:'variant',name:'造型',baseCharacterId:'cat'});script.shots=[{prompt:'<Picture 1>室内',frames:73,characterIds:['cat']},{prompt:'<Picture 2>室外',frames:124,characterIds:['variant'],transition:'cut'}];script.bible={setting:'室内'};script.notes='保持一致';toDirector(script.cast,script.shots,null,script);Object.assign(director,{videoModel:'h3_eros',width:832,height:480,seed:'42',upscale:true,loras:[{name:'test.safetensors',strength:0.6}]})");
+  assert.match(run('directorView()').text(),/全局连续性圣经（对照参考）/);
+  respond(()=>({status:'queued'}));await run('submitDirectorShotTest(director,1)');
+  let b=calls.at(-1).body;
+  assert.equal(b.taskLabel,'导演试拍 · 镜 2');assert.equal(b.job.profile,'h3md_ref_eros');assert.equal(b.job.seed,42);
+  assert.deepEqual(b.job.loras,[{name:'test.safetensors',strength:0.6}]);assert.equal(b.job.width,832);assert.equal(b.job.height,480);
+  assert.deepEqual(b.job.shots,[{prompt:'<Picture 1>室外',frames:124,images:['variant']}]);
+  assert.deepEqual(Object.keys(b.files),['ref0']);assert.equal(b.upscale,undefined);assert.equal(b.workflowDraft.upscale,false);
+  assert.equal(run('director.shots[1].transition'),'cut');
+  await run('submitDirector(director,"导演模式")');b=calls.at(-1).body;
+  assert.deepEqual(b.workflowDraft.bible,{setting:'室内'});assert.equal(b.workflowDraft.notes,'保持一致');assert.equal(b.workflowDraft.cast[1].baseCharacterId,'cat');
+  context.contHistory={kind:'media',taskLabel:'导演模式',workflowDraft:b.workflowDraft,retry:{job:b.job}};
+  await run('continueJob(contHistory)');assert.equal(run('director.cast[1].baseCharacterId'),'cat');assert.equal(run('director.bible.setting'),'室内');assert.equal(run('director.notes'),'保持一致');
+  delete context.contHistory;
+}));
+
+test('continuity preflight flags all four rules and exposes safe one-click fixes',()=>withPhaseHarness(async({configure})=>{
+  configure('director');
+  run("director.cast.push({...director.cast[0],id:'v1',name:'蓝衣',baseCharacterId:'cat'},{...director.cast[0],id:'v2',name:'红衣',baseCharacterId:'cat'});director.shots=[{prompt:'室内 <Picture 1> <Picture 2> <Picture 3>',frames:73,characterIds:['cat','v1','v2']},{prompt:'街头',frames:73,characterIds:['v2']},{prompt:'承接上镜',frames:73,transition:'cut',characterIds:['v2']}];director.loras=[{name:'a',strength:0.7},{name:'b',strength:0.6}]");
+  const findings=plain(run('analyzeDirectorContinuity(director.cast,director.shots,director.loras)'));
+  assert.deepEqual(findings.map(f=>f.code),['variant_conflict','transition_mismatch','transition_mismatch','lora_face_drift']);
+  assert.deepEqual(findings.slice(0,3).map(f=>f.action.value),['v2','cut','continue']);
+  const preflight=run('directorContinuityCard(director).node');
+  await caption(preflight,'保留最新造型')[0].listeners.click();
+  assert.deepEqual(plain(run('director.shots[0].characterIds')),['v2']);assert.equal(run('director.shots[0].prompt'),'室内 <Picture 3> <Picture 3> <Picture 3>');
+  await caption(preflight,'改为切镜')[0].listeners.click();assert.equal(run('director.shots[1].transition'),'cut');
+  await caption(preflight,'改为连续')[0].listeners.click();assert.equal(run('director.shots[2].transition'),'continue');
+  assert.equal(run("analyzeDirectorContinuity([{id:'cat',image:{}}],[{prompt:'脱下外套',characterIds:['cat']}],[])[0].code"),'wardrobe_no_variant');
+  assert.equal(run("analyzeDirectorContinuity([{id:'v1',baseCharacterId:'cat'},{id:'v2',baseCharacterId:'cat'}],[{prompt:'同场景',characterIds:['v1','v2']}],[])[0].code"),'variant_conflict');
+  assert.equal(run("analyzeDirectorContinuity([{id:'cat',image:{}}],[{prompt:'室内',characterIds:['cat']}],[{strength:0.91}])[0].code"),'lora_face_drift');
+  assert.equal(run("analyzeDirectorContinuity([{id:'cat'}],[{prompt:'室内',characterIds:['cat']}],[{strength:0.9},{strength:0.3}]).length"),0);
+}));
+
+test('cross-cut time-of-day checks retain established periods, allow explicit jumps and append anchors in place',()=>withPhaseHarness(async({configure})=>{
+  configure('director',{cast:[],loras:[]});
+  run("director.shots=[{prompt:'雨夜街头',frames:73,characterIds:[]},{prompt:'人物走近',frames:73,characterIds:[]},{prompt:'室内房间，',frames:124,characterIds:[],transition:'cut'}]");
+  const drift=()=>plain(run("analyzeDirectorContinuity(director.cast,director.shots,director.loras).filter(f=>f.code==='time_of_day_drift')"));
+  const value='窗外保持漆黑夜色与湿润街灯，延续同一夜晚时段。';
+  assert.deepEqual(drift(),[{level:'warn',code:'time_of_day_drift',shotIndex:2,message:'切镜未明确延续前段时段（如「夜晚/雨夜」），跨组并行渲染容易出现室内窗外变白天等天色穿帮。',action:{type:'append_time_anchor',shotIndex:2,value}}]);
+  const card=run('directorContinuityCard(director).node');
+  await caption(card,'补全时段锚点')[0].listeners.click();
+  assert.equal(run('director.shots[2].prompt'),'室内房间。\n'+value);
+  assert.equal(run('director.shots[2].transition'),'cut');assert.equal(run('director.shots[2].frames'),124);
+  assert.deepEqual(drift(),[]);
+  assert.equal(run('appendDirectorTimeAnchor(director.shots[2].prompt,'+JSON.stringify(value)+')'),'室内房间。\n'+value);
+  const cases=[
+    ['雨夜','窗外漆黑夜色',null],['夜晚','白天的房间','night'],['雨夜','次日进入房间',null],
+    ['夜晚','第二天早晨',null],['黄昏','咖啡馆','dusk'],['白天','室内房间','day']
+  ];
+  for(const [first,last,expected] of cases){
+    context.timeShots=[{prompt:first,characterIds:[]},{prompt:last,transition:'cut',characterIds:[]}];
+    const findings=plain(run("analyzeDirectorContinuity([],timeShots,[]).filter(f=>f.code==='time_of_day_drift')"));
+    assert.equal(findings.length,expected?1:0);
+    if(expected)assert.match(findings[0].action.value,expected==='night'?/夜晚/:expected==='dusk'?/黄昏/:/白天/);
+  }
+  // A following cut without an anchor still inherits the last established
+  // consistent period, and the append action resolves an explicit mismatch.
+  run("director.shots[2].prompt='白天的房间'");
+  assert.equal(drift().length,1);
+  await caption(run('directorContinuityCard(director).node'),'补全时段锚点')[0].listeners.click();
+  assert.deepEqual(drift(),[]);
+  run("director.shots[2].prompt='次日进入房间';director.shots.push({prompt:'咖啡馆',transition:'cut',characterIds:[]})");
+  assert.deepEqual(drift(),[]);
+  delete context.timeShots;
+}));
+
+test('Director and both outline stages require positive visual prompting and universal environmental continuity',()=>{
+  const prompts=[run('DIRECTOR_SCRIPT_SYSTEM'),run('SCRIPT_OUTLINE_SYSTEM'),run('scriptExpandFromOutlinePrompt("寻宝",[],10,2,"",false,parseScriptOutline("大纲"))')];
+  for(const p of prompts)for(const rule of ['正向视觉表达（禁用否定词）','每镜画面 shot.prompt 严禁','领口敞开清爽','环境因果与可观察物理细节','可观察的物理表现与交互反馈','风吹发丝衣摆','自然环境声','同一空间锁定建筑结构、门窗方位、家具摆位、主光方向/色温','跨 cut 切镜重述时段与窗外天色','首句即正向锁定新空间的整体色调、光线明暗、背景布局与窗外天色','避免纯色人物参考图把新镜首帧拉灰','无人空镜（scene）与阶段造型（wardrobe）','一坐一站或有明显身高差的多人镜头','站立角色头顶留足空间、不切头','真实相对尺度与放置位置','避免尺度突变'])assert.ok(p.includes(rule),rule);
+});
+
+test('Director scripting requires native dialogue, forward movement, and shot-specific wardrobe ownership',()=>{
+  const prompts=[run('DIRECTOR_SCRIPT_SYSTEM'),run('SCRIPT_OUTLINE_SYSTEM'),run('scriptExpandFromOutlinePrompt("寻宝",[],10,2,"",false,parseScriptOutline("大纲"))')];
+  const dialogue=['原生对白与声景','每 4 秒约 8–15 字','安静无对白，仅自然环境声','直接写 <Picture k> 接动作','不要紧跟重复拼写角色中文名','人物朝向与前进方向矢量','镜头同步平稳后退跟拍','相邻 continue 镜头保持一致行进方向'];
+  const assets=['type 为 wardrobe 专指已有角色在剧情换装','单独静物衣物/围巾标为 prop 而非 wardrobe','assets.shots 仅填写实际需要该资产的镜头号','左侧角色身后椅背','右侧角色椅背','跨镜不互换左右'];
+  for(const p of prompts)for(const rule of [...dialogue,...assets])assert.ok(p.includes(rule),rule);
+  const context=run('scriptContext("寻宝",[],60,0,"",false)');
+  for(const rule of assets)assert.ok(context.includes(rule),rule);
+  assert.match(context,/非首镜 continue 每次扣除 22 帧计算，cut 不扣帧/);
+});
+
+test('indoor-to-outdoor exit cues advise a cut without changing the shot',()=>{
+  for(const cue of ['推门而出','走出','步出','回到室外','走上街头']){
+    const shot={prompt:cue,characterIds:[],transition:'continue'};
+    const input=[{prompt:'咖啡馆',characterIds:[]},shot];
+    const result=plain(run('analyzeDirectorContinuity([],'+JSON.stringify(input)+',[])'));
+    assert.equal(result[0].code,'transition_mismatch');
+    assert.deepEqual(result[0].action,{type:'set_transition',shotIndex:1,value:'cut'});
+    shot.transition='cut';
+    assert.deepEqual(plain(run('analyzeDirectorContinuity([],'+JSON.stringify(input)+',[])')),[]);
+  }
+});
+
+test('lower garment step gap warns once per missing transition and respects removal in either shot',()=>{
+  const check=prompts=>plain(run("analyzeDirectorContinuity([],"+JSON.stringify(prompts.map(prompt=>({prompt,characterIds:[]})))+",[]).filter(f=>f.code==='garment_step_gap')"));
+  const gap=check(['身穿长裤和衬衫，脱下衬衫置于椅背','黑色蕾丝内裤','环境空镜，长裤放在椅背','黑色蕾丝内裤，长裤放在椅背']);
+  assert.deepEqual(gap,[{level:'warn',code:'garment_step_gap',shotIndex:1,message:'前镜仍穿着下装，但中间未交代脱下裤/裙的步骤即过渡到内层衣物，容易导致下装凭空消失，建议补写下装脱卸步骤。'}]);
+  assert.deepEqual(check(['身穿长裤和衬衫，脱下衬衫，褪下长裤','黑色蕾丝内裤']),[]);
+  assert.deepEqual(check(['身穿长裤和衬衫，脱下衬衫','褪下长裤置于椅背，黑色蕾丝内裤']),[]);
+  assert.deepEqual(check(['身穿长裙','长裙滑落置于椅背','平角内裤']),[]);
+  assert.equal(check(['穿着长裤并把衬衫脱下','黑色蕾丝内裤']).length,1);
+  assert.deepEqual(check(['长裤','内裤','内裤，长裤放在椅背','换上西裤','三角内裤']).map(f=>f.shotIndex),[1,4]);
+});
+
+test('empty cutaways enter and return with one-click cut fixes without ping-pong',()=>withPhaseHarness(async({configure})=>{
+  configure('director');
+  run("director.shots=[{prompt:'人物坐在椅上',frames:73,characterIds:['cat']},{prompt:'特写空镜：玻璃水珠，无人物入画',frames:73,characterIds:[],transition:'continue'},{prompt:'承接上镜空镜氛围，人物起身',frames:73,characterIds:['cat'],transition:'continue'}];director.loras=[]");
+  const findings=()=>plain(run("analyzeDirectorContinuity(director.cast,director.shots,[]).filter(f=>f.code==='transition_mismatch')"));
+  assert.deepEqual(findings().map(f=>f.action),[
+    {type:'set_transition',shotIndex:1,value:'cut'},{type:'set_transition',shotIndex:2,value:'cut'}]);
+  assert.equal(findings()[1].message,'空镜与人物镜头切换建议使用切镜，避免 22 帧连续重叠导致人物生硬淡入或停顿。');
+  await caption(run('directorContinuityCard(director).node'),'改为切镜')[0].listeners.click();
+  assert.deepEqual(findings().map(f=>f.shotIndex),[2]);
+  await caption(run('directorContinuityCard(director).node'),'改为切镜')[0].listeners.click();
+  assert.deepEqual(findings(),[]);
+  assert.equal(run('isCutawayShot(director.shots[2],director.cast)'),false);
+  assert.equal(run("isCutawayShot({prompt:'玻璃水珠',characterIds:[]},director.cast)"),true);
+  assert.equal(run("isCutawayShot({prompt:'场景空镜',characterIds:[]},[])"),true);
+  assert.deepEqual(plain(run("analyzeDirectorContinuity([],[{prompt:'桌子',characterIds:[]},{prompt:'窗户',characterIds:[],transition:'continue'}],[])")),[]);
+}));
+
+test('Director and outline prompts specify each garment step and both cutaway boundaries',()=>{
+  const prompts=[run('DIRECTOR_SCRIPT_SYSTEM'),run('SCRIPT_OUTLINE_SYSTEM'),run('scriptExpandFromOutlinePrompt("寻宝",[],10,2,"",false,parseScriptOutline("大纲"))')];
+  for(const p of prompts)for(const rule of ['逐件写出每件外衣的完整脱卸步骤与放置去向','先脱上衣再解扣褪下长裤或裙装','严禁只演上衣脱卸而让下装在镜间凭空消失','进入空镜与从空镜切回人物镜头均须使用 transition: cut','避免 22 帧连续重叠导致人物在空镜中生硬淡入或停顿'])assert.ok(p.includes(rule),rule);
+});
+
+// Local trial output is ignored by git; when present, verify it without editing it.
+const wardrobeCutbackFixture=path.join(__dirname,'..','outputs','wardrobe-cutback-trial','script_parsed.json');
+test('real wardrobe-cutback trial detects Shot 2 garment gap and Shot 4 return cut',{skip:!fs.existsSync(wardrobeCutbackFixture)},()=>{
+  const raw=fs.readFileSync(wardrobeCutbackFixture),{shots}=JSON.parse(raw.toString('utf8'));
+  const cast=[...new Set(shots.flatMap(s=>s.characterIds))].map(id=>({id,name:id}));
+  const findings=plain(run('analyzeDirectorContinuity('+JSON.stringify(cast)+','+JSON.stringify(shots)+',[])'));
+  assert.deepEqual(findings.filter(f=>f.code==='garment_step_gap').map(f=>f.shotIndex),[1]);
+  assert.ok(findings.some(f=>f.code==='transition_mismatch'&&f.shotIndex===3&&f.action?.value==='cut'));
+  assert.deepEqual(fs.readFileSync(wardrobeCutbackFixture),raw);
+});
+
+test('preflight advises positive wording for negative visual prompts without changing shot or time-anchor fixes',()=>{
+  const analyze=shots=>plain(run('analyzeDirectorContinuity([],'+JSON.stringify(shots)+',[])'));
+  const bad=['绝非白天','不要出现灰色背景','不能出现多余人物','别出现围巾','不要围巾','没有围巾'];
+  for(const prompt of bad){
+    const shot={prompt,frames:73,transition:'continue',characterIds:[]};
+    assert.deepEqual(analyze([shot]),[{level:'info',code:'negative_prompt_pitfall',shotIndex:0,message:'画面描述含否定/反向词，建议改写为正向可见特征（如「领口敞开清爽」），避免激活错误先验。'}]);
+  }
+  assert.deepEqual(analyze([{prompt:'领口敞开清爽，漆黑午夜窗玻璃映出暖黄吊灯',characterIds:[]}]),[]);
+  const shots=[{prompt:'雨夜街头',characterIds:[]},{prompt:'不要出现灰色背景',transition:'cut',characterIds:[]}];
+  const findings=analyze(shots);
+  assert.deepEqual(findings.map(f=>f.code),['time_of_day_drift','negative_prompt_pitfall']);
+  assert.equal(findings[0].action.value,'窗外保持漆黑夜色与湿润街灯，延续同一夜晚时段。');
+  assert.doesNotMatch(findings[0].action.value,/绝非|不要|不能出现|别出现|没有/);
+  assert.equal(shots[1].prompt,'不要出现灰色背景');
+});
 
 test('both premise composers render just one cast-name bar, insert at caret or append in preview, and track renames',()=>withPhaseHarness(async({configure})=>{
   try{
@@ -2317,9 +2535,9 @@ test('one-click Stage 2 restores either composer and references, skips planning 
     assert.equal(caption(run(target==='script'?'scriptView()':'kidsStory()'),'基于已有规划继续阶段 2').length,0);
     run(target==='script'?'scriptRuns.set(script,{})':'scriptRuns.set(kids,{})');
     await assert.rejects(run('continueStage2FromJob(phaseHistory)'),/等待当前/);
-    run('scriptRuns.clear();assetRun={}');
+    run('scriptRuns.clear();assetRuns.add({})');
     await assert.rejects(run('continueStage2FromJob(phaseHistory)'),/等待当前/);
-    run('assetRun=null');
+    run('assetRuns.clear()');
     assert.equal(calls.length,before+1);
   }
 }));
@@ -2519,7 +2737,72 @@ test('failed reference image generation leaves cast and shots unchanged',()=>wit
   await assert.rejects(run('generateScriptAsset(script.assets[0])'),/生图失败/);
   assert.equal(calls.length,1);assert.equal(run('script.cast.length'),1);
   assert.deepEqual(plain(run('script.shots[0].characterIds')),['cat']);
-  assert.equal(run('assetRun'),null);
+  assert.equal(run('assetRuns.size'),0);
+}));
+
+test('reference assets reserve slots synchronously and serialize only submissions while inference runs in parallel',()=>withPhaseHarness(async({configure,respond,calls})=>{
+  configure('script');
+  run("script.cast.push(...Array.from({length:5},(_,i)=>({id:'ref'+i,name:'角色'+i})));script.assets=[{name:'房间',type:'scene',prompt:'暖光木房间',shots:[1]},{name:'钥匙',type:'prop',prompt:'铜钥匙',shots:[2]},{name:'床',type:'prop',prompt:'木床',shots:[1]}];script.shots=[{prompt:'<Picture 1>走进房间',frames:73,characterIds:['cat']},{prompt:'<Picture 1>找钥匙',frames:73,characterIds:['cat']}];assetImageSettings.engine='media'");
+  const until=async predicate=>{for(let i=0;i<50&&!predicate();i++)await new Promise(resolve=>setImmediate(resolve));assert.ok(predicate());};
+  let releaseFirst;
+  respond(()=>calls.length===1?new Promise(resolve=>{releaseFirst=resolve;}):{status:'queued'});
+  const first=run('generateScriptAsset(script.assets[0])');
+  assert.equal(run('assetRuns.size'),1);
+  assert.equal(run('remainingAssetSlots()'),1);
+  const activeView=run('scriptMetadata(script,true)');
+  assert.equal(caption(activeView,'正在生成…').length,1);
+  assert.equal(caption(activeView,'正在生成…')[0].disabled,true);
+  assert.equal(caption(activeView,'生成并加入参考槽位').filter(b=>!b.disabled).length,2);
+  assert.match(activeView.text(),/正在并行生成 1 张参考图/);
+  const second=run('generateScriptAsset(script.assets[1])');
+  assert.equal(run('assetRuns.size'),2);assert.equal(run('remainingAssetSlots()'),0);
+  await assert.rejects(run('generateScriptAsset(script.assets[2])'),/最多八个/);
+  await assert.rejects(run('generateScriptAsset(script.assets[1])'),/请等待/);
+  assert.throws(()=>run("addCast(script,{id:'extra',name:'多余'})"),/最多八位/);
+  await until(()=>calls.length===1&&typeof releaseFirst==='function');
+  assert.equal(run('submitRunning'),true);
+  releaseFirst({status:'queued'});
+  await until(()=>calls.length===2&&run("waiting.has('phase-1')&&waiting.has('phase-2')"));
+  assert.equal(run('submitRunning'),false);
+  assert.equal(run('script.cast.length'),6); // Both accepted, neither inference completed.
+  assert.equal(calls[0].body.job.prompt,run('buildScriptAssetImagePrompt("scene","暖光木房间")'));
+  assert.equal(calls[1].body.job.prompt,run('buildScriptAssetImagePrompt("prop","铜钥匙")'));
+  // Finish out of order; reservations and Picture tags must follow actual append order.
+  context.assetCompleted={localId:'phase-2',status:'completed',artifacts:[{kind:'image',url:'/media/artifacts/second.png'}]};
+  run("rememberJob(assetCompleted);{const cb=waiting.get(assetCompleted.localId);waiting.delete(assetCompleted.localId);cb(assetCompleted)}");
+  await second;
+  assert.equal(run('script.cast.length'),7);assert.equal(run('assetRuns.size'),1);
+  assert.match(run('script.shots[1].prompt'),/<Picture 7>/);
+  context.assetCompleted={localId:'phase-1',status:'completed',artifacts:[{kind:'image',url:'/media/artifacts/first.png'}]};
+  run("rememberJob(assetCompleted);{const cb=waiting.get(assetCompleted.localId);waiting.delete(assetCompleted.localId);cb(assetCompleted)}");
+  await first;
+  assert.equal(run('script.cast.length'),8);assert.equal(run('assetRuns.size'),0);
+  assert.match(run('script.shots[0].prompt'),/<Picture 8>/);
+  assert.equal(run('script.shots[0].characterIds.includes(script.assets[0].castId)'),true);
+  assert.equal(run('script.shots[1].characterIds.includes(script.assets[1].castId)'),true);
+  assert.equal(run('script.assets[2].castId'),undefined);assert.equal(calls.length,2);
+  delete context.assetCompleted;
+}));
+
+test('parallel generate-all caps at available slots and reports partial failure without losing successful wardrobe binding',()=>withPhaseHarness(async({configure,respond,calls})=>{
+  configure('script');
+  run("script.cast.push(...Array.from({length:5},(_,i)=>({id:'ref'+i,name:'角色'+i})));script.assets=[{name:'窗户',type:'scene',prompt:'木窗',shots:[1]},{name:'蓝衣',type:'wardrobe',prompt:'蓝色衬衣',shots:[2],baseCharacterId:'cat'},{name:'钥匙',type:'prop',prompt:'铜钥匙',shots:[1]}];script.shots=[{prompt:'<Picture 1>看窗户',frames:73,characterIds:['cat']},{prompt:'<Picture 1>站立',frames:73,characterIds:['cat']}];assetImageSettings.engine='media'");
+  respond(()=>{if(calls.length===1)throw Error('提交失败');return {status:'completed',artifacts:[{kind:'image',url:'/media/artifacts/variant.png'}]};});
+  const view=run('scriptMetadata(script,true)');
+  const batch=caption(view,'一键并行生成全部（2 张）')[0];
+  assert.ok(batch&&!batch.disabled);
+  await batch.listeners.click();
+  assert.equal(calls.length,2); // HTTP submission failure must release the next waiter.
+  assert.equal(calls[1].body.job.capability,'image_to_image');
+  assert.equal(run('script.cast.length'),7);
+  assert.equal(run('assetRuns.size'),0);assert.equal(run('remainingAssetSlots()'),1);
+  assert.equal(run('script.assets[0].castId'),undefined);
+  assert.equal(run('script.assets[2].castId'),undefined);
+  assert.equal(run('script.cast[6].baseCharacterId'),'cat');
+  assert.deepEqual(plain(run('script.shots[1].characterIds')),[run('script.assets[1].castId')]);
+  assert.match(run('script.shots[1].prompt'),/<Picture 7>/);
+  assert.match(byId('toast').textContent,/并行生成完成：成功 1 张，失败 1 张/);
+  assert.equal(caption(run('scriptMetadata(script,true)'),'一键并行生成全部（1 张）').length,1);
 }));
 
 test('fitDimensions matches common source ratios and stays within the dimension lattice',()=>{
